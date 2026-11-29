@@ -72,7 +72,8 @@ the same notes.
   that is missing, damaged or out of date is ignored and the graph built. See
   [Sparse and multi-vector indexes](docs/Vectors.md#sparse-and-multi-vector-indexes).
 - SHA-256, HMAC and base64 in the server and the CLI now use the `sha2`, `hmac` and
-  `base64` crates instead of their own code. Hashes, tokens and encodings are unchanged.
+  `base64` crates instead of their own code, and constant-time comparison of secrets the
+  `subtle` crate. Hashes, tokens and encodings are unchanged.
 
 ## 0.6.0 — 2026-11-27
 

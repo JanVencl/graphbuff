@@ -561,8 +561,7 @@ type Req<'a> = (&'a Ctx, Client<'a>);
 
 /// Compares in constant time, so the response time does not reveal a matching prefix.
 pub(crate) fn same_secret(given: &str, secret: &str) -> bool {
-    let (a, b) = (given.as_bytes(), secret.as_bytes());
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    crypto::same_bytes(given.as_bytes(), secret.as_bytes())
 }
 
 fn percent_decode(s: &str) -> String {
