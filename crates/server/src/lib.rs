@@ -77,6 +77,12 @@ pub mod fuzzing {
         crate::http::fuzz_read_requests(data);
     }
 
+    /// Reads `data` as an HTTP/1.1 response to the web client (`fetch`): status line,
+    /// headers, and a `Content-Length` or chunked body.
+    pub fn fetch_response(data: &[u8]) {
+        crate::fetch::fuzz_response(data);
+    }
+
     /// Decodes `data` as a Bolt message and converts its fields to query values.
     pub fn bolt_message(data: &[u8]) {
         crate::bolt::fuzz_message(data);
