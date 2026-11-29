@@ -71,6 +71,8 @@ the same notes.
   are, so the first query after a restart loads it instead of building it again. A file
   that is missing, damaged or out of date is ignored and the graph built. See
   [Sparse and multi-vector indexes](docs/Vectors.md#sparse-and-multi-vector-indexes).
+- SHA-256, HMAC and base64 in the server and the CLI now use the `sha2`, `hmac` and
+  `base64` crates instead of their own code. Hashes, tokens and encodings are unchanged.
 
 ## 0.6.0 — 2026-11-27
 

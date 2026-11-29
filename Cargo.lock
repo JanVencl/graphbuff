@@ -2656,7 +2656,7 @@ dependencies = [
  "curve25519-dalek",
  "ed25519",
  "serde",
- "sha2 0.11.1",
+ "sha2 0.11.2",
  "signature",
  "subtle",
  "zeroize",
@@ -3377,6 +3377,7 @@ dependencies = [
 name = "graphbuff-cli"
 version = "0.6.0"
 dependencies = [
+ "base64 0.23.1",
  "graphbuff",
  "graphbuff-server",
  "rustls",
@@ -3419,10 +3420,13 @@ name = "graphbuff-server"
 version = "0.6.0"
 dependencies = [
  "argon2",
+ "base64 0.23.1",
  "graphbuff",
  "graphbuff-embed",
+ "hmac 0.13.0",
  "rustls",
  "rustls-rustcrypto",
+ "sha2 0.11.2",
 ]
 
 [[package]]
@@ -4864,7 +4868,7 @@ dependencies = [
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2 0.11.1",
+ "sha2 0.11.2",
 ]
 
 [[package]]
@@ -4878,7 +4882,7 @@ dependencies = [
  "fiat-crypto",
  "primefield",
  "primeorder",
- "sha2 0.11.1",
+ "sha2 0.11.2",
 ]
 
 [[package]]
@@ -5725,7 +5729,7 @@ dependencies = [
  "pkcs1",
  "pkcs8",
  "rand_core 0.10.1",
- "sha2 0.11.1",
+ "sha2 0.11.2",
  "signature",
  "spki",
  "zeroize",
@@ -5852,7 +5856,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "sec1",
- "sha2 0.11.1",
+ "sha2 0.11.2",
  "signature",
  "x25519-dalek",
 ]
@@ -6070,9 +6074,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.1"
+version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
+checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",

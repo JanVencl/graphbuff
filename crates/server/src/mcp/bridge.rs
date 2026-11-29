@@ -232,10 +232,8 @@ fn header_value(v: &str) -> String {
     if v.bytes().all(|b| (0x20..0x7f).contains(&b)) && v.trim() == v {
         v.to_string()
     } else {
-        let mut b64 = crate::crypto::base64_encode(v.as_bytes());
-        while !b64.len().is_multiple_of(4) {
-            b64.push('=');
-        }
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(v.as_bytes());
         format!("=?base64?{b64}?=")
     }
 }
