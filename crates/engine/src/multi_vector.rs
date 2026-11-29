@@ -3,11 +3,14 @@
 //! exact index scores every token vector against every query vector; an approximate one
 //! takes candidates from a graph (HNSW) of all token vectors, the nearest few of each
 //! query vector, and scores those entities. That graph is kept in a file, as the graph of a
-//! dense approximate index is (see `hnsw/file.rs`).
+//! dense approximate index is (see `hnsw/file.rs`). A compressed one keeps each token
+//! vector as a centroid and a few bits per dimension (see `plaid.rs`), and takes
+//! candidates from the centroids nearest to each query vector.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
 use graphbuff_core::{
     Changes, Error, GraphStore, IndexDef, IndexEntity, IndexKind, Result, Value, VectorRows, VectorScores,
@@ -16,6 +19,7 @@ use graphbuff_core::{
 
 use crate::filter_column::{FilterColumn, Predicate, Selection};
 use crate::hnsw::{Bounds, Graph, Loaded, Metric};
+use crate::plaid::{Codebook, assign, auto_centroids};
 use crate::procedures::ProcedureContext;
 use crate::vector::{
     FREE, LOAD_DROPPED_SHARE, MIN_SAVED, Method, Nearest, SAVE_EDITS, SAVE_SHARE, SUBSET_ROWS, SUBSET_SHARE, VectorIndex,
@@ -153,6 +157,108 @@ enum Tokens {
         zero: Vec<bool>,
         max_norm: f64,
     },
+    /// Compressed: a centroid and residual codes each.
+    Compressed(Box<Compressed>),
+}
+
+/// The token vectors of a compressed index: rows of a centroid, a norm and residual codes,
+/// plus rows not in use, taken again by the next vectors added.
+#[derive(Clone)]
+struct Compressed {
+    book: Arc<Codebook>,
+    centroid: Vec<u16>,
+    norms: Vec<f32>,
+    /// [`Codebook::code_bytes`] each.
+    codes: Vec<u8>,
+    /// The slot of each row; [`NONE`] for one not in use.
+    owner: Vec<u32>,
+    free: Vec<u32>,
+    /// The rows of each centroid.
+    cells: Vec<Vec<u32>>,
+    /// Of each slot: at least how far each of its vectors is from what its row stands for.
+    error: Vec<f32>,
+    /// Of each slot: whether it has a zero vector (no row).
+    zero: Vec<bool>,
+    max_norm: f64,
+    /// The rows in use when the centroids were trained.
+    trained: usize,
+}
+
+impl Compressed {
+    fn new(book: Codebook, trained: usize) -> Compressed {
+        Compressed {
+            cells: vec![Vec::new(); book.len()],
+            book: Arc::new(book),
+            centroid: Vec::new(),
+            norms: Vec::new(),
+            codes: Vec::new(),
+            owner: Vec::new(),
+            free: Vec::new(),
+            error: Vec::new(),
+            zero: Vec::new(),
+            max_norm: 0.0,
+            trained,
+        }
+    }
+
+    fn live(&self) -> usize {
+        self.owner.len() - self.free.len()
+    }
+
+    /// Writes direction `unit` (of norm `norm`, nearest centroid `c`) of slot `slot` into a
+    /// row; the row.
+    fn insert(&mut self, slot: u32, unit: &[f32], norm: f64, c: u16) -> u32 {
+        let width = self.book.code_bytes();
+        let mut codes = Vec::with_capacity(width);
+        let err = self.book.encode(unit, c, &mut codes) * norm;
+        let row = match self.free.pop() {
+            Some(r) => {
+                self.codes[r as usize * width..(r as usize + 1) * width].copy_from_slice(&codes);
+                self.centroid[r as usize] = c;
+                self.norms[r as usize] = norm as f32;
+                self.owner[r as usize] = slot;
+                r
+            }
+            None => {
+                self.codes.extend_from_slice(&codes);
+                self.centroid.push(c);
+                self.norms.push(norm as f32);
+                self.owner.push(slot);
+                self.owner.len() as u32 - 1
+            }
+        };
+        self.cells[usize::from(c)].push(row);
+        // Rounded up (f32 has 24 bits).
+        let e = &mut self.error[slot as usize];
+        *e = e.max((err * (1.0 + 1e-6)) as f32);
+        self.max_norm = self.max_norm.max(norm);
+        row
+    }
+
+    /// The approximate MaxSim of the rows `mine` (and a zero vector if `zero`) against the
+    /// query vectors of `tables` ([`Codebook::centroid_scores`]); with only the centroids
+    /// if `centroids_only`.
+    fn score(&self, mine: &[u32], zero: bool, q: &[Vec<f64>], tables: &[Vec<f64>], centroids_only: bool) -> f64 {
+        let width = self.book.code_bytes();
+        let total: f64 = q
+            .iter()
+            .zip(tables)
+            .map(|(a, t)| {
+                let start = if zero { 0.0 } else { f64::NEG_INFINITY };
+                mine.iter()
+                    .map(|&r| {
+                        let r = r as usize;
+                        let mut s = t[usize::from(self.centroid[r])];
+                        if !centroids_only {
+                            s += self.book.residual_dot(&self.codes[r * width..(r + 1) * width], a);
+                        }
+                        f64::from(self.norms[r]) * s
+                    })
+                    .fold(start, f64::max)
+            })
+            .sum();
+        total / q.len() as f64
+    }
 }
 
 /// A multi-vector index of one committed state. Each indexed entity has a slot and its
@@ -182,7 +288,24 @@ impl MultiIndex {
     pub fn build(store: &dyn GraphStore, def: &IndexDef, interrupt: &dyn Fn() -> Result<()>) -> Result<MultiIndex> {
         let docs = read_docs(store, def, interrupt)?;
         let d = dimensions(def);
+        // The nearest centroid of each vector that is not zero, of a compressed index.
+        let mut assigned = Vec::new().into_iter();
         let tokens = match def.kind {
+            IndexKind::MultiVector { compression: Some(c), .. } => {
+                let units: Vec<f32> = docs
+                    .iter()
+                    .flat_map(|(_, doc)| doc.vectors.chunks_exact(d).filter_map(direction).flat_map(|(u, _)| u))
+                    .collect();
+                let n = units.len() / d;
+                let count = match c.centroids {
+                    0 => auto_centroids(n),
+                    c => (c as usize).min(n),
+                };
+                let book = Codebook::train(&units, d, count, c.bits, interrupt)?;
+                interrupt()?;
+                assigned = assign(book.centroids(), d, &units).into_iter();
+                Tokens::Compressed(Box::new(Compressed::new(book, n)))
+            }
             IndexKind::MultiVector { hnsw: Some(h), .. } => Tokens::Graph {
                 graph: Graph::new(d, Metric::Cosine, usize::from(h.m), usize::from(h.ef_construction)),
                 owner: Vec::new(),
@@ -210,7 +333,7 @@ impl MultiIndex {
             if n % 256 == 255 {
                 interrupt()?;
             }
-            ix.add(id, doc, &mut writes);
+            ix.add(id, doc, &mut writes, &mut assigned);
         }
         ix.write(writes);
         Ok(ix)
@@ -221,12 +344,14 @@ impl MultiIndex {
         match &self.tokens {
             Tokens::Flat { rows, free, .. } => rows.len() - free.len(),
             Tokens::Graph { graph, .. } => graph.live(),
+            Tokens::Compressed(c) => c.live(),
         }
     }
 
     /// Gives entity `id` a new slot with `doc`; rows to write go to `writes` (a flat
-    /// index has enough free rows).
-    fn add(&mut self, id: u64, doc: Doc, writes: &mut BTreeMap<u32, Vec<f32>>) {
+    /// index has enough free rows). A compressed index takes the centroids of the vectors
+    /// that are not zero from `assigned`, or finds them if it runs out.
+    fn add(&mut self, id: u64, doc: Doc, writes: &mut BTreeMap<u32, Vec<f32>>, assigned: &mut impl Iterator<Item = u16>) {
         let slot = self.ids.len() as u32;
         self.ids.push(id);
         self.slot_of.insert(id, slot);
@@ -260,6 +385,18 @@ impl MultiIndex {
                     mine.push(node);
                 }
             }
+            Tokens::Compressed(c) => {
+                c.zero.push(false);
+                c.error.push(0.0);
+                for v in doc.vectors.chunks_exact(d) {
+                    let Some((unit, norm)) = direction(v) else {
+                        c.zero[slot as usize] = true;
+                        continue;
+                    };
+                    let centroid = assigned.next().unwrap_or_else(|| assign(c.book.centroids(), d, &unit)[0]);
+                    mine.push(c.insert(slot, &unit, norm, centroid));
+                }
+            }
         }
         self.vectors_of.push(mine);
     }
@@ -287,6 +424,19 @@ impl MultiIndex {
                     graph.remove(node);
                     owner[node as usize] = NONE;
                     self.edits += 1;
+                }
+            }
+            Tokens::Compressed(c) => {
+                c.zero[slot as usize] = false;
+                // Rows taken out of each centroid's cell.
+                let mut gone: BTreeMap<u16, HashSet<u32>> = BTreeMap::new();
+                for r in mine {
+                    c.owner[r as usize] = NONE;
+                    c.free.push(r);
+                    gone.entry(c.centroid[r as usize]).or_default().insert(r);
+                }
+                for (centroid, rows) in gone {
+                    c.cells[usize::from(centroid)].retain(|r| !rows.contains(r));
                 }
             }
         }
@@ -346,12 +496,22 @@ impl MultiIndex {
         if updates.is_empty() {
             return Ok(());
         }
+        let d = dimensions(&self.def);
+        let wanted: usize = updates.iter().filter_map(|(_, doc)| doc.as_ref()).map(|doc| doc.vectors.len() / d).sum();
+        if let Tokens::Compressed(c) = &self.tokens
+            && c.book.len() == 0
+            && wanted > 0
+        {
+            // No centroids yet (there were no vectors to train them on).
+            let edits = self.edits;
+            *self = MultiIndex::build(store, &self.def, interrupt)?;
+            self.edits += edits;
+            return Ok(());
+        }
         let mut writes = BTreeMap::new();
         for (id, _) in &updates {
             self.remove(*id, &mut writes);
         }
-        let d = dimensions(&self.def);
-        let wanted: usize = updates.iter().filter_map(|(_, doc)| doc.as_ref()).map(|doc| doc.vectors.len() / d).sum();
         if let Tokens::Flat { free, .. } = &self.tokens
             && free.len() < wanted
         {
@@ -360,15 +520,23 @@ impl MultiIndex {
         }
         for (id, doc) in updates {
             if let Some(doc) = doc {
-                self.add(id, doc, &mut writes);
+                self.add(id, doc, &mut writes, &mut std::iter::empty());
             }
         }
         self.write(writes);
         let removed_nodes = match &self.tokens {
             Tokens::Graph { graph, .. } => graph.removed(),
-            Tokens::Flat { .. } => 0,
+            Tokens::Flat { .. } | Tokens::Compressed(_) => 0,
         };
-        if (self.dead > 64 && self.dead > self.slot_of.len()) || (removed_nodes > 64 && removed_nodes > self.live_vectors()) {
+        // Twice the vectors the centroids were trained on: trained again.
+        let outgrown = match &self.tokens {
+            Tokens::Compressed(c) => c.live() > 64 && c.live() > 2 * c.trained,
+            _ => false,
+        };
+        if (self.dead > 64 && self.dead > self.slot_of.len())
+            || (removed_nodes > 64 && removed_nodes > self.live_vectors())
+            || outgrown
+        {
             let edits = self.edits;
             *self = MultiIndex::build(store, &self.def, interrupt)?;
             self.edits += edits;
@@ -379,7 +547,7 @@ impl MultiIndex {
     /// What a saved graph of index `def` must be of (not the filter properties: their
     /// values are read from the store). Unlike a dense index's, it starts with `multi`.
     fn key(def: &IndexDef) -> Vec<u8> {
-        let IndexKind::MultiVector { dimensions, hnsw: Some(h) } = def.kind else { unreachable!("an approximate index") };
+        let IndexKind::MultiVector { dimensions, hnsw: Some(h), .. } = def.kind else { unreachable!("an approximate index") };
         let mut key = format!("multi|{}|{dimensions}|{}|{}", def.entity.text(), h.m, h.ef_construction);
         for s in [&def.name, &def.label, &def.properties[0]] {
             key += &format!("|{}:{s}", s.len());
@@ -420,7 +588,7 @@ impl MultiIndex {
     pub fn save_due(&self, unsaved: u64) -> bool {
         match &self.tokens {
             Tokens::Graph { graph, .. } => unsaved >= SAVE_EDITS.max(graph.live() as u64 / SAVE_SHARE),
-            Tokens::Flat { .. } => false,
+            Tokens::Flat { .. } | Tokens::Compressed(_) => false,
         }
     }
 
@@ -520,7 +688,7 @@ impl MultiIndex {
             if n % 256 == 255 {
                 interrupt()?;
             }
-            ix.add(id, doc, &mut writes);
+            ix.add(id, doc, &mut writes, &mut std::iter::empty());
         }
         Ok(Some(ix))
     }
@@ -544,6 +712,7 @@ impl MultiIndex {
                             .map(|&n| f64::from(norms[n as usize]) * vector_row_score(graph.vector(n), a, Similarity::Cosine))
                             .fold(start, f64::max)
                     }
+                    Tokens::Compressed(_) => unreachable!("scored by `compressed_scores`"),
                 };
                 best
             })
@@ -559,6 +728,7 @@ impl MultiIndex {
         let (max_norm, factor) = match &self.tokens {
             Tokens::Flat { rows, .. } => (rows.max_norm(), 1.0),
             Tokens::Graph { max_norm, .. } => (*max_norm, 4.0),
+            Tokens::Compressed(c) => (c.max_norm, 4.0),
         };
         let unit = VectorScores { values: Vec::new(), f32_terms }.error_bound(Similarity::Cosine, 1.0, 1.0);
         let norms: f64 = q.iter().map(|a| a.iter().map(|x| x * x).sum::<f64>().sqrt()).sum::<f64>() / q.len() as f64;
@@ -651,6 +821,125 @@ impl MultiIndex {
     }
 }
 
+impl MultiIndex {
+    /// The approximate scores of `slots` of a compressed index, each with how far it may be
+    /// from the exact score: the error of the slot's vectors (as [`Compressed::insert`]
+    /// keeps it) times the query vectors' mean norm, plus roundoff as [`tolerance`](Self::tolerance).
+    fn compressed_scores(
+        &self,
+        q: &[Vec<f64>],
+        tables: &[Vec<f64>],
+        slots: impl Iterator<Item = u32>,
+        interrupt: &dyn Fn() -> Result<()>,
+    ) -> Result<Vec<(f64, f64, u64)>> {
+        let Tokens::Compressed(c) = &self.tokens else { unreachable!("a compressed index") };
+        let roundoff = self.tolerance(q, 0);
+        let norms: f64 = q.iter().map(|a| a.iter().map(|x| x * x).sum::<f64>().sqrt()).sum::<f64>() / q.len() as f64;
+        let mut out = Vec::new();
+        for (n, slot) in slots.enumerate() {
+            if n % 64 == 63 {
+                interrupt()?;
+            }
+            let i = slot as usize;
+            if self.ids[i] != FREE {
+                let score = c.score(&self.vectors_of[i], c.zero[i], q, tables, false);
+                out.push((score, f64::from(c.error[i]) * norms * (1.0 + 1e-9) + roundoff, self.ids[i]));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The candidates of a compressed index (in `selected`, if given), with their
+    /// approximate scores as [`compressed_scores`](Self::compressed_scores) gives them:
+    /// the entities with a vector in the cells of the [`probes`]`(k)` centroids nearest
+    /// to each query vector; if more than [`ranked`]`(k)`, those with the best MaxSim by
+    /// their vectors' centroids alone (PLAID's centroid interaction).
+    fn centroid_candidates(
+        &self,
+        q: &[Vec<f64>],
+        k: usize,
+        selected: Option<&Selection>,
+        interrupt: &dyn Fn() -> Result<()>,
+    ) -> Result<Vec<(f64, f64, u64)>> {
+        let Tokens::Compressed(c) = &self.tokens else { unreachable!("a compressed index") };
+        let tables: Vec<Vec<f64>> = q.iter().map(|a| c.book.centroid_scores(a)).collect();
+        interrupt()?;
+        let accept = |slot: u32| selected.is_none_or(|s| s.contains(slot));
+        let mut found = HashSet::new();
+        let probes = probes(k, c.book.len());
+        for (a, t) in q.iter().zip(&tables) {
+            if a.iter().all(|x| *x == 0.0) {
+                continue;
+            }
+            let mut order: Vec<usize> = (0..t.len()).collect();
+            if probes < order.len() {
+                order.select_nth_unstable_by(probes, |x, y| t[*y].total_cmp(&t[*x]));
+                order.truncate(probes);
+            }
+            for cell in order {
+                found.extend(c.cells[cell].iter().map(|&r| c.owner[r as usize]).filter(|&slot| accept(slot)));
+            }
+        }
+        // An entity with a zero vector scores at least 0 for every query vector.
+        found.extend((0..c.zero.len() as u32).filter(|&slot| c.zero[slot as usize] && accept(slot)));
+        let mut found: Vec<u32> = found.into_iter().collect();
+        let ranked = ranked(k);
+        if found.len() > ranked {
+            let mut by_centroid = Vec::with_capacity(found.len());
+            for (n, slot) in found.into_iter().enumerate() {
+                if n % 256 == 255 {
+                    interrupt()?;
+                }
+                let i = slot as usize;
+                by_centroid.push((c.score(&self.vectors_of[i], c.zero[i], q, &tables, true), slot));
+            }
+            by_centroid.select_nth_unstable_by(ranked, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            found = by_centroid[..ranked].iter().map(|(_, slot)| *slot).collect();
+        }
+        found.sort_unstable();
+        self.compressed_scores(q, &tables, found.into_iter(), interrupt)
+    }
+}
+
+/// How many of its `centroids` nearest to each query vector a search of a compressed index
+/// for `k` entities takes candidates from (PLAID's `ncells`): a sixteenth, at least 8 (more
+/// for a large `k`). Scoring candidates by their centroids alone is cheap (a lookup per
+/// vector and query vector), so this takes more than PLAID does: on clustered vectors few
+/// enough cells lose about a tenth of the best.
+fn probes(k: usize, centroids: usize) -> usize {
+    (k / 8).clamp(8, 64).max(centroids / 16).min(centroids)
+}
+
+/// How many candidates of a compressed index are scored with their residuals (PLAID's
+/// `ndocs`).
+fn ranked(k: usize) -> usize {
+    k.saturating_mul(8).max(256)
+}
+
+/// How many of those a search of a compressed index scores exactly at most.
+fn rescored(k: usize) -> usize {
+    k.saturating_mul(4).max(64)
+}
+
+/// The ids of `scored` (approximate score, how far from the exact one it may be, id) that
+/// may be among the best `k`: whose score may be as high as the `k`-th lowest bound; of
+/// those, at most `cap` with the best approximate scores, if given.
+fn within_bounds(mut scored: Vec<(f64, f64, u64)>, k: usize, cap: Option<usize>) -> Vec<u64> {
+    if scored.len() > k {
+        let mut low: Vec<f64> = scored.iter().map(|(s, t, _)| s - t).collect();
+        let i = low.len() - k;
+        let cut = *low.select_nth_unstable_by(i, f64::total_cmp).1;
+        scored.retain(|(s, t, _)| s + t >= cut);
+    }
+    if let Some(cap) = cap
+        && scored.len() > cap
+    {
+        scored.select_nth_unstable_by(cap, |a, b| b.0.total_cmp(&a.0).then(a.2.cmp(&b.2)));
+        scored.truncate(cap);
+    }
+    scored.into_iter().map(|(_, _, id)| id).collect()
+}
+
 /// Flat tokens of `n` rows of `d` in use, plus room (an eighth more, at least 16), all
 /// free.
 fn flat_rows(d: usize, n: usize) -> Tokens {
@@ -666,7 +955,8 @@ fn flat_rows(d: usize, n: usize) -> Tokens {
 /// highest `vector.maxSim(q, …)`. Exact, except for an approximate index on a committed
 /// state: the entities of the [`search_width`]`(k)` vectors its graph finds nearest to
 /// each query vector are scored, so one whose vectors are each a little less near can be
-/// missed.
+/// missed; and for a compressed one, whose candidates come from its centroids
+/// ([`MultiIndex::centroid_candidates`]). The scores returned are always exact.
 pub(crate) fn nearest(
     ctx: &ProcedureContext<'_>,
     def: &IndexDef,
@@ -701,6 +991,30 @@ pub(crate) fn nearest(
         let vectors: usize = s.iter().map(|slot| ix.vectors_of[slot as usize].len()).sum();
         vectors <= SUBSET_ROWS.max(ix.live_vectors() / SUBSET_SHARE)
     };
+    // The exact scores of `ids`, from the stored vectors.
+    let rescore = |ids: &mut dyn Iterator<Item = u64>| -> Result<Vec<(f64, u64)>> {
+        let mut best = Vec::new();
+        for (n, id) in ids.enumerate() {
+            if n % 64 == 63 {
+                interrupt()?;
+            }
+            if let Some(score) = property(store, def, id, &def.properties[0])?.and_then(|v| exact(q, &v, d)) {
+                best.push((score, id));
+            }
+        }
+        Ok(best)
+    };
+    if let Tokens::Compressed(c) = &ix.tokens {
+        let (scored, cap, method) = match &selected {
+            Some(s) if few(s) => {
+                let tables: Vec<Vec<f64>> = q.iter().map(|a| c.book.centroid_scores(a)).collect();
+                (ix.compressed_scores(q, &tables, s.iter(), &interrupt)?, None, Method::Matches)
+            }
+            s => (ix.centroid_candidates(q, k, s.as_ref(), &interrupt)?, Some(rescored(k)), Method::Centroids),
+        };
+        let best = rescore(&mut within_bounds(scored, k, cap).into_iter())?;
+        return Ok((best_k(best, k), Some(method)));
+    }
     let ((approx, tolerance), method) = match (&ix.tokens, &selected) {
         (_, Some(s)) if few(s) => (ix.score_slots(q, s.iter(), &interrupt)?, Method::Matches),
         (Tokens::Flat { .. }, s) => (ix.score_all(q, s.as_ref(), &*ctx.kernels(), &interrupt)?, Method::All),
@@ -708,17 +1022,10 @@ pub(crate) fn nearest(
             let slots = ix.candidates(q, search_width(k), s.as_ref(), &interrupt)?;
             (ix.score_slots(q, slots.into_iter(), &interrupt)?, Method::Graph)
         }
+        (Tokens::Compressed(_), _) => unreachable!("searched above"),
     };
-    // The exact scores of those near the cut, from the stored vectors.
-    let mut best = Vec::new();
-    for (n, id) in near_the_cut(&approx, tolerance, k).enumerate() {
-        if n % 64 == 63 {
-            interrupt()?;
-        }
-        if let Some(score) = property(store, def, id, &def.properties[0])?.and_then(|v| exact(q, &v, d)) {
-            best.push((score, id));
-        }
-    }
+    // The exact scores of those near the cut.
+    let best = rescore(&mut near_the_cut(&approx, tolerance, k))?;
     Ok((best_k(best, k), Some(method)))
 }
 
@@ -763,11 +1070,11 @@ mod tests {
 
     #[test]
     fn rows_follow_commits() {
-        for hnsw in [false, true] {
+        for how in ["`vector.hnsw.enabled`: false", "`vector.hnsw.enabled`: true", "`vector.compression.enabled`: true"] {
             let db = crate::Database::in_memory();
             db.execute(&format!(
                 "CREATE VECTOR INDEX m FOR (d:D) ON d.v OPTIONS {{indexConfig: {{`vector.type`: 'multi', \
-                 `vector.dimensions`: 2, `vector.hnsw.enabled`: {hnsw}}}}}"
+                 `vector.dimensions`: 2, {how}}}}}"
             ))
             .unwrap();
             db.execute("UNWIND range(1, 100) AS i CREATE (:D {k: i, v: [1, 0, 0, i]})").unwrap();
@@ -793,5 +1100,47 @@ mod tests {
             assert_eq!(top(&db), ["40", "39"]);
             assert_eq!(index(&db, "m").slot_of.len(), 90);
         }
+    }
+
+    /// The trained of a compressed index, and its number of centroids.
+    fn trained(ix: &MultiIndex) -> (usize, usize) {
+        let Tokens::Compressed(c) = &ix.tokens else { panic!("a compressed index") };
+        (c.trained, c.book.len())
+    }
+
+    #[test]
+    fn compressed_trains_again() {
+        let db = crate::Database::in_memory();
+        db.execute(
+            "CREATE VECTOR INDEX m FOR (d:D) ON d.v OPTIONS {indexConfig: {`vector.type`: 'multi', \
+             `vector.dimensions`: 2, `vector.compression.enabled`: true}}",
+        )
+        .unwrap();
+        let q = "CALL db.index.vector.queryNodes('m', 1, [[1, 0]]) YIELD node RETURN node.k";
+        let top = |db: &crate::Database| db.execute(q).unwrap().rows.iter().map(|r| r[0].to_string()).collect::<Vec<_>>();
+        // Built empty: no centroids, until there are vectors.
+        assert!(top(&db).is_empty());
+        assert_eq!(trained(&index(&db, "m")), (0, 0));
+        db.execute("CREATE (:D {k: 0, v: [0, 0, 1, 0]})").unwrap();
+        assert_eq!(top(&db), ["0"]);
+        assert_eq!(trained(&index(&db, "m")), (1, 1));
+        // New vectors go to the centroids there are, until there are twice as many as they
+        // were trained on (at least 64). The second vector of these is zero: no row.
+        db.execute("UNWIND range(1, 40) AS i CREATE (:D {k: i, v: [cos(i), sin(i), 0, 0]})").unwrap();
+        assert_eq!(top(&db), ["0"]);
+        let ix = index(&db, "m");
+        assert_eq!((trained(&ix).0, ix.live_vectors()), (1, 41));
+        db.execute("UNWIND range(41, 100) AS i CREATE (:D {k: i, v: [cos(i), sin(i)]})").unwrap();
+        assert_eq!(top(&db), ["0"]);
+        let ix = index(&db, "m");
+        let (n, centroids) = trained(&ix);
+        assert_eq!((n, ix.live_vectors()), (101, 101));
+        assert_eq!(centroids, auto_centroids(101));
+        // A zero vector scores 0, as `vector.maxSim` scores it.
+        db.execute("MATCH (d:D) WHERE d.k > 0 SET d.v = [-1, 0]").unwrap();
+        db.execute("CREATE (:D {k: -1, v: [0, 0]})").unwrap();
+        let q = "CALL db.index.vector.queryNodes('m', 2, [[1, 0]]) YIELD node, score RETURN node.k, score";
+        let rows: Vec<String> = db.execute(q).unwrap().rows.iter().map(|r| format!("{} {}", r[0], r[1])).collect();
+        assert_eq!(rows, ["0 1.0", "-1 0.0"]);
     }
 }

@@ -668,6 +668,9 @@ const MODEL_FLAG: u8 = 0x40;
 const SPARSE_FLAG: u8 = 0x20;
 /// Set in the similarity byte of a multi-vector index ([`IndexKind::MultiVector`]).
 const MULTI_FLAG: u8 = 0x10;
+/// Set in the similarity byte of a compressed multi-vector index; its number of centroids
+/// and bits per dimension follow the HNSW settings.
+const COMPRESSED_FLAG: u8 = 0x08;
 
 /// How vectors are compared. Scores are normalized to [0, 1] as Neo4j does, higher
 /// meaning more similar: cosine `(1 + cos) / 2`, euclidean `1 / (1 + d²)`.
@@ -803,6 +806,25 @@ impl HnswConfig {
     }
 }
 
+/// The settings of a compressed multi-vector index (PLAID): token vectors are kept as the
+/// nearest of `centroids` centroids (k-means; 0: as many as the number of token vectors
+/// calls for) and their difference from it, `bits` per dimension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CompressionConfig {
+    pub centroids: u32,
+    pub bits: u8,
+}
+
+impl CompressionConfig {
+    pub const DEFAULT: CompressionConfig = CompressionConfig { centroids: 0, bits: 2 };
+    /// The most centroids (a token's centroid is kept in 16 bits).
+    pub const MAX_CENTROIDS: u32 = 1 << 16;
+
+    pub fn is_valid(self) -> bool {
+        matches!(self.bits, 1 | 2 | 4 | 8) && self.centroids <= Self::MAX_CENTROIDS
+    }
+}
+
 /// What an index is: a property index answering seeks, a vector index answering
 /// nearest-neighbour queries over one list-of-numbers property, a full-text index
 /// answering text queries over string properties, or a point index answering distance
@@ -826,6 +848,8 @@ pub enum IndexKind {
         dimensions: u32,
         /// Candidates from a graph of all token vectors (HNSW); `None`: every one is scored.
         hnsw: Option<HnswConfig>,
+        /// Token vectors kept compressed, candidates from their centroids; never with `hnsw`.
+        compression: Option<CompressionConfig>,
     },
     Fulltext {
         analyzer: Analyzer,
@@ -942,9 +966,17 @@ impl IndexDef {
         dimensions: u32,
     ) -> IndexDef {
         IndexDef {
-            kind: IndexKind::MultiVector { dimensions, hnsw: None },
+            kind: IndexKind::MultiVector { dimensions, hnsw: None, compression: None },
             ..IndexDef::vector(name, entity, label, property, dimensions, VectorSimilarity::Cosine)
         }
+    }
+
+    /// The same multi-vector index, its token vectors compressed with `compression`.
+    pub fn with_compression(mut self, compression: CompressionConfig) -> IndexDef {
+        if let IndexKind::MultiVector { compression: c, .. } = &mut self.kind {
+            *c = Some(compression);
+        }
+        self
     }
 
     /// The same vector index, recording `model` as the embedding model of its vectors.
@@ -1146,7 +1178,20 @@ impl IndexDef {
         } else if self.properties.is_empty() {
             return Err(Error::Semantic("an index needs at least one property".into()));
         }
-        if let IndexKind::Vector { dimensions, hnsw, .. } | IndexKind::MultiVector { dimensions, hnsw } = self.kind {
+        if let IndexKind::MultiVector { hnsw, compression: Some(c), .. } = self.kind {
+            if hnsw.is_some() {
+                return Err(Error::Semantic(
+                    "a multi-vector index takes candidates from an HNSW graph or from centroids, not both".into(),
+                ));
+            }
+            if !c.is_valid() {
+                return Err(Error::Semantic(format!(
+                    "compression needs `vector.compression.bits` 1, 2, 4 or 8 and at most {} `vector.compression.centroids`",
+                    CompressionConfig::MAX_CENTROIDS
+                )));
+            }
+        }
+        if let IndexKind::Vector { dimensions, hnsw, .. } | IndexKind::MultiVector { dimensions, hnsw, .. } = self.kind {
             if hnsw.is_some_and(|h| !h.is_valid()) {
                 return Err(Error::Semantic(format!(
                     "HNSW needs `vector.hnsw.m` from 2 to {} and `vector.hnsw.ef_construction` from 1 to {}",
@@ -1263,8 +1308,12 @@ impl IndexDef {
     /// [`MODEL_FLAG`] and ends with the model's name. Filter properties follow the vector
     /// property in the definition's properties. 0.5 and older refuse an index with filter
     /// properties or a model. A sparse index sets [`SPARSE_FLAG`] (dimensions 0), a
-    /// multi-vector one [`MULTI_FLAG`] (similarity cosine); 0.6 and older refuse both.
+    /// multi-vector one [`MULTI_FLAG`] (similarity cosine); 0.6 and older refuse both. A
+    /// compressed multi-vector index sets [`COMPRESSED_FLAG`] and follows the HNSW settings
+    /// (it has none) with its number of centroids and bits; 0.6, and builds from before it
+    /// was added, refuse it (an unknown similarity).
     pub(crate) fn encode_vector(&self, e: &mut Encoder) {
+        let mut compression = None;
         let (dimensions, code, hnsw) = match self.kind {
             IndexKind::Vector { dimensions, similarity, hnsw } => (
                 dimensions,
@@ -1275,7 +1324,10 @@ impl IndexDef {
                 hnsw,
             ),
             IndexKind::SparseVector => (0, 1 | SPARSE_FLAG, None),
-            IndexKind::MultiVector { dimensions, hnsw } => (dimensions, 1 | MULTI_FLAG, hnsw),
+            IndexKind::MultiVector { dimensions, hnsw, compression: c } => {
+                compression = c;
+                (dimensions, 1 | MULTI_FLAG | if c.is_some() { COMPRESSED_FLAG } else { 0 }, hnsw)
+            }
             _ => unreachable!("encode_vector of another index"),
         };
         self.encode(e);
@@ -1289,6 +1341,10 @@ impl IndexDef {
                 e.u32(u32::from(h.ef_construction));
             }
         }
+        if let Some(c) = compression {
+            e.u32(c.centroids);
+            e.u8(c.bits);
+        }
         if let Some(m) = &self.embedding_model {
             e.str(m);
         }
@@ -1299,7 +1355,7 @@ impl IndexDef {
         let dimensions = d.u32()?;
         let code = d.u8()?;
         let form = code & (SPARSE_FLAG | MULTI_FLAG);
-        let similarity = match code & !(HNSW_FLAG | MODEL_FLAG | SPARSE_FLAG | MULTI_FLAG) {
+        let similarity = match code & !(HNSW_FLAG | MODEL_FLAG | SPARSE_FLAG | MULTI_FLAG | COMPRESSED_FLAG) {
             1 => VectorSimilarity::Cosine,
             2 => VectorSimilarity::Euclidean,
             t => return Err(d.corrupt(format!("unknown vector similarity {t}"))),
@@ -1311,6 +1367,16 @@ impl IndexDef {
                 return Err(d.corrupt(format!("bad HNSW settings of vector index `{}`", def.name)));
             }
             Some(h)
+        } else {
+            None
+        };
+        let compression = if code & COMPRESSED_FLAG != 0 {
+            let (centroids, bits) = (d.u32()?, d.u8()?);
+            let c = CompressionConfig { centroids, bits };
+            if form != MULTI_FLAG || hnsw.is_some() || !c.is_valid() {
+                return Err(d.corrupt(format!("bad compression of vector index `{}`", def.name)));
+            }
+            Some(c)
         } else {
             None
         };
@@ -1327,7 +1393,7 @@ impl IndexDef {
                 def.kind = IndexKind::SparseVector;
                 return Ok(def);
             }
-            MULTI_FLAG if similarity == VectorSimilarity::Cosine => IndexKind::MultiVector { dimensions, hnsw },
+            MULTI_FLAG if similarity == VectorSimilarity::Cosine => IndexKind::MultiVector { dimensions, hnsw, compression },
             _ => return Err(bad(d, &def)),
         };
         if dimensions == 0 || dimensions > MAX_VECTOR_DIMENSIONS {
@@ -1770,4 +1836,54 @@ pub struct IndexStats {
     pub entries: usize,
     /// Distinct indexed values or value combinations (`1` and `1.0` count once).
     pub distinct: usize,
+}
+
+#[cfg(test)]
+mod vector_definition_tests {
+    use super::*;
+    use crate::codec::{Decoder, Encoder};
+
+    fn encoded(def: &IndexDef) -> Vec<u8> {
+        let mut e = Encoder::new();
+        def.encode_vector(&mut e);
+        e.buf
+    }
+
+    #[test]
+    fn compressed_multi_vector_definitions() {
+        let plain = IndexDef::multi_vector("m", IndexEntity::Node, "D", "v", 1024);
+        let compressed = plain.clone().with_compression(CompressionConfig { centroids: 512, bits: 4 }).with_model("bge-m3");
+        for def in [&plain, &compressed, &compressed.clone().with_filters(["g".to_string()])] {
+            let buf = encoded(def);
+            assert_eq!(&IndexDef::decode_vector(&mut Decoder::new(&buf, "test")).unwrap(), def);
+        }
+        // The similarity byte: builds that do not know the flag see an unknown similarity
+        // (0.6 knew HNSW and model only; builds since, also sparse and multi).
+        let mut head = Encoder::new();
+        plain.encode(&mut head);
+        let at = head.buf.len() + 4;
+        let byte = encoded(&compressed)[at];
+        assert_eq!(byte, 1 | MULTI_FLAG | COMPRESSED_FLAG | MODEL_FLAG);
+        assert!(!matches!(byte & !(HNSW_FLAG | MODEL_FLAG | SPARSE_FLAG | MULTI_FLAG), 1 | 2));
+        assert_eq!(encoded(&plain)[at], 1 | MULTI_FLAG, "an index without compression is encoded as before");
+        // Refused: compression of another form, with HNSW, or out of range.
+        let bad = |def: IndexDef, flags: u8, tail: &[u8]| {
+            let mut buf = encoded(&def);
+            buf[at] |= flags;
+            buf.extend_from_slice(tail);
+            IndexDef::decode_vector(&mut Decoder::new(&buf, "test")).unwrap_err().to_string()
+        };
+        let dense = IndexDef::vector("m", IndexEntity::Node, "D", "v", 1024, VectorSimilarity::Cosine);
+        assert!(bad(dense, COMPRESSED_FLAG, &[0, 0, 0, 0, 2]).contains("bad compression"));
+        let hnsw = plain.clone().with_hnsw(HnswConfig::DEFAULT);
+        assert!(bad(hnsw, COMPRESSED_FLAG, &[0, 0, 0, 0, 2]).contains("bad compression"));
+        assert!(bad(plain.clone(), COMPRESSED_FLAG, &[0, 0, 0, 0, 3]).contains("bad compression"));
+        let too_many = (CompressionConfig::MAX_CENTROIDS + 1).to_le_bytes();
+        assert!(bad(plain.clone(), COMPRESSED_FLAG, &[too_many[0], too_many[1], too_many[2], too_many[3], 2]).contains("bad compression"));
+        // A new index is checked the same.
+        let both = plain.clone().with_hnsw(HnswConfig::DEFAULT).with_compression(CompressionConfig::DEFAULT);
+        assert!(both.check_new(&[]).unwrap_err().to_string().contains("not both"));
+        let bits = plain.with_compression(CompressionConfig { centroids: 0, bits: 3 });
+        assert!(bits.check_new(&[]).unwrap_err().to_string().contains("1, 2, 4 or 8"));
+    }
 }

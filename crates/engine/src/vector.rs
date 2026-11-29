@@ -10,7 +10,7 @@ use std::io;
 use std::path::Path;
 
 use graphbuff_core::{
-    Changes, Error, GraphStore, HnswConfig, IndexDef, IndexEntity, IndexKind, Kernels, MAX_VECTOR_DIMENSIONS, NodeId,
+    Changes, CompressionConfig, Error, GraphStore, HnswConfig, IndexDef, IndexEntity, IndexKind, Kernels, MAX_VECTOR_DIMENSIONS, NodeId,
     RelId, Result, Value, VectorRows, VectorScores, VectorSimilarity as Similarity, vector_row_score,
 };
 use graphbuff_cypher::ast::IndexType;
@@ -72,6 +72,7 @@ pub fn index_kind(kind: IndexType, options: &BTreeMap<String, Value>) -> Result<
     };
     let (mut dimensions, mut similarity, mut similarity_given) = (None, Similarity::Cosine, false);
     let (mut enabled, mut m, mut ef) = (None, None, None);
+    let (mut compressed, mut bits, mut centroids) = (None, None, None);
     let hnsw_int = |k: &str, v: &Value, min: u16, max: u16| -> Result<u16> {
         match v {
             Value::Int(n) if (i64::from(min)..=i64::from(max)).contains(n) => Ok(*n as u16),
@@ -83,6 +84,25 @@ pub fn index_kind(kind: IndexType, options: &BTreeMap<String, Value>) -> Result<
             ("vector.hnsw.enabled", Value::Bool(b)) => enabled = Some(*b),
             ("vector.hnsw.enabled", o) => {
                 return Err(Error::Type(format!("`vector.hnsw.enabled` needs a BOOLEAN, not {}", o.type_name())));
+            }
+            ("vector.compression.enabled", Value::Bool(b)) => compressed = Some(*b),
+            ("vector.compression.enabled", o) => {
+                return Err(Error::Type(format!("`vector.compression.enabled` needs a BOOLEAN, not {}", o.type_name())));
+            }
+            ("vector.compression.bits", Value::Int(n)) if matches!(n, 1 | 2 | 4 | 8) => bits = Some(*n as u8),
+            ("vector.compression.bits", o) => {
+                return Err(Error::Semantic(format!("`vector.compression.bits` is 1, 2, 4 or 8, not {o}")));
+            }
+            ("vector.compression.centroids", Value::Int(n))
+                if (1..=i64::from(CompressionConfig::MAX_CENTROIDS)).contains(n) =>
+            {
+                centroids = Some(*n as u32);
+            }
+            ("vector.compression.centroids", o) => {
+                return Err(Error::Semantic(format!(
+                    "`vector.compression.centroids` needs an integer from 1 to {}, not {o}",
+                    CompressionConfig::MAX_CENTROIDS
+                )));
             }
             ("vector.hnsw.m", v) => m = Some(hnsw_int(k, v, 2, HnswConfig::MAX_M)?),
             ("vector.hnsw.ef_construction", v) => {
@@ -116,6 +136,24 @@ pub fn index_kind(kind: IndexType, options: &BTreeMap<String, Value>) -> Result<
             _ => return Err(Error::Semantic(format!("unknown index setting `{k}` for a vector index"))),
         }
     }
+    let compression = match compressed {
+        Some(false) if bits.is_some() || centroids.is_some() => {
+            return Err(Error::Semantic(
+                "`vector.compression.bits` and `vector.compression.centroids` need `vector.compression.enabled: true`".into(),
+            ));
+        }
+        Some(false) => None,
+        None if bits.is_none() && centroids.is_none() => None,
+        _ => Some(CompressionConfig {
+            centroids: centroids.unwrap_or(CompressionConfig::DEFAULT.centroids),
+            bits: bits.unwrap_or(CompressionConfig::DEFAULT.bits),
+        }),
+    };
+    if compression.is_some() && form != "multi" {
+        return Err(Error::Semantic(
+            "only a multi-vector index (`vector.type`: 'multi') takes `vector.compression.*`".into(),
+        ));
+    }
     if form == "sparse" {
         if dimensions.is_some() || similarity_given || enabled.is_some() || m.is_some() || ef.is_some() {
             return Err(Error::Semantic(
@@ -146,7 +184,14 @@ pub fn index_kind(kind: IndexType, options: &BTreeMap<String, Value>) -> Result<
         }),
     };
     if form == "multi" {
-        return Ok(IndexKind::MultiVector { dimensions, hnsw });
+        if hnsw.is_some() && compression.is_some() {
+            return Err(Error::Semantic(
+                "a multi-vector index takes candidates from an HNSW graph (`vector.hnsw.*`) or from centroids \
+                 (`vector.compression.*`), not both"
+                    .into(),
+            ));
+        }
+        return Ok(IndexKind::MultiVector { dimensions, hnsw, compression });
     }
     Ok(IndexKind::Vector { dimensions, similarity, hnsw })
 }
@@ -187,13 +232,21 @@ pub fn index_row(d: IndexDef) -> Vec<Value> {
         }
         IndexKind::SparseVector | IndexKind::MultiVector { .. } => {
             let mut config = BTreeMap::new();
-            if let IndexKind::MultiVector { dimensions, hnsw } = d.kind {
+            if let IndexKind::MultiVector { dimensions, hnsw, compression } = d.kind {
                 config.insert("vector.type".to_string(), Value::String("multi".into()));
                 config.insert("vector.dimensions".to_string(), Value::Int(i64::from(dimensions)));
                 config.insert("vector.hnsw.enabled".to_string(), Value::Bool(hnsw.is_some()));
                 if let Some(h) = hnsw {
                     config.insert("vector.hnsw.m".into(), Value::Int(i64::from(h.m)));
                     config.insert("vector.hnsw.ef_construction".into(), Value::Int(i64::from(h.ef_construction)));
+                }
+                config.insert("vector.compression.enabled".to_string(), Value::Bool(compression.is_some()));
+                if let Some(c) = compression {
+                    config.insert("vector.compression.bits".into(), Value::Int(i64::from(c.bits)));
+                    // Not shown when it follows the number of token vectors.
+                    if c.centroids != 0 {
+                        config.insert("vector.compression.centroids".into(), Value::Int(i64::from(c.centroids)));
+                    }
                 }
             } else {
                 config.insert("vector.type".to_string(), Value::String("sparse".into()));
@@ -1247,10 +1300,13 @@ pub(crate) enum Method {
     Store,
     /// Through the inverted index of a sparse index.
     Postings,
+    /// Through the centroids of a compressed multi-vector index.
+    Centroids,
 }
 
 impl Method {
-    pub const ALL: [Method; 5] = [Method::Graph, Method::Matches, Method::All, Method::Store, Method::Postings];
+    pub const ALL: [Method; 6] =
+        [Method::Graph, Method::Matches, Method::All, Method::Store, Method::Postings, Method::Centroids];
 
     fn text(self) -> &'static str {
         match self {
@@ -1259,6 +1315,7 @@ impl Method {
             Method::All => "all vectors",
             Method::Store => "scan of the store",
             Method::Postings => "inverted index",
+            Method::Centroids => "centroids",
         }
     }
 }

@@ -58,6 +58,7 @@ mod transaction;
 mod interrupt;
 mod unicode;
 mod multi_vector;
+mod plaid;
 mod sparse_vector;
 mod vector;
 #[cfg(test)]
