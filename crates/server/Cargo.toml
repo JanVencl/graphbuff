@@ -24,6 +24,8 @@ hmac = { version = "0.13", default-features = false }
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 # Constant-time comparison of secrets, tokens and hashes.
 subtle = { version = "2.6", default-features = false }
+# Random salts, secrets and tokens from the operating system.
+getrandom = { version = "0.4", default-features = false }
 
 [features]
 # HTTPS and Bolt over TLS (`ServerConfig::tls`) with rustls. `tls` uses the ring crypto

@@ -73,7 +73,10 @@ the same notes.
   [Sparse and multi-vector indexes](docs/Vectors.md#sparse-and-multi-vector-indexes).
 - SHA-256, HMAC and base64 in the server and the CLI now use the `sha2`, `hmac` and
   `base64` crates instead of their own code, and constant-time comparison of secrets the
-  `subtle` crate. Hashes, tokens and encodings are unchanged.
+  `subtle` crate. Hashes, tokens and encodings are unchanged. Salts for password hashes,
+  secrets, tokens and transaction ids come from the operating system through the
+  `getrandom` crate; salts and transaction ids were a hash of the process's random hash
+  keys, a counter and the clock before.
 
 ## 0.6.0 — 2026-11-27
 

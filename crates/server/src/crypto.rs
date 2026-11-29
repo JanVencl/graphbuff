@@ -1,11 +1,8 @@
 //! The little cryptography the server needs besides Argon2id (password hashes, from the
 //! `argon2` crate): SHA-256 and HMAC-SHA256 (from `sha2` and `hmac`; the cache of verified
 //! logins, API tokens, OAuth state), base64 (from `base64`; HTTP Basic authentication, PHC
-//! hash strings), constant-time comparison (from `subtle`), random salts and secrets.
-
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+//! hash strings), constant-time comparison (from `subtle`), and random salts and secrets
+//! (from `getrandom`).
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
@@ -82,63 +79,20 @@ pub(crate) fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-/// Random bytes for secrets, from the operating system's generator.
+/// Random bytes for secrets, from the operating system's generator (with `getrandom`).
 pub(crate) fn secret_bytes<const N: usize>() -> std::io::Result<[u8; N]> {
     let mut out = [0u8; N];
-    fill_secret(&mut out)?;
+    getrandom::fill(&mut out).map_err(std::io::Error::other)?;
     Ok(out)
 }
 
-#[cfg(unix)]
-fn fill_secret(out: &mut [u8]) -> std::io::Result<()> {
-    use std::io::Read;
-    std::fs::File::open("/dev/urandom")?.read_exact(out)
-}
-
-#[cfg(windows)]
-fn fill_secret(out: &mut [u8]) -> std::io::Result<()> {
-    const USE_SYSTEM_PREFERRED_RNG: u32 = 2;
-
-    #[link(name = "bcrypt")]
-    unsafe extern "system" {
-        fn BCryptGenRandom(algorithm: *mut std::ffi::c_void, buffer: *mut u8, length: u32, flags: u32) -> i32;
-    }
-
-    let len = u32::try_from(out.len()).map_err(std::io::Error::other)?;
-    // SAFETY: the buffer is valid for `len` bytes; no algorithm handle with this flag.
-    let status = unsafe { BCryptGenRandom(std::ptr::null_mut(), out.as_mut_ptr(), len, USE_SYSTEM_PREFERRED_RNG) };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!("BCryptGenRandom failed ({status:#x})")))
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn fill_secret(_: &mut [u8]) -> std::io::Result<()> {
-    Err(std::io::Error::other("no source of random secrets on this platform"))
-}
-
-/// Unpredictable bytes for salts: the process's random hash keys (from the operating
-/// system), a counter and the clock, hashed with SHA-256. Salts need to be unique, not
-/// secret; this is not meant for keys.
+/// Random bytes for salts, from the operating system's generator (with `getrandom`). Salts
+/// need to be unique, not secret. Panics if the generator fails, as the standard library's
+/// `RandomState` (which the salts came from before) does.
 pub(crate) fn random_bytes() -> [u8; 32] {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let mut h = Sha256::new();
-    for salt in 0..4u64 {
-        let mut k = RandomState::new().build_hasher();
-        k.write_u64(salt);
-        k.write_u64(n);
-        h.update(&k.finish().to_le_bytes());
-    }
-    h.update(&n.to_le_bytes());
-    h.update(&nanos.to_le_bytes());
-    h.update(&std::process::id().to_le_bytes());
-    h.finish()
+    let mut out = [0u8; 32];
+    getrandom::fill(&mut out).expect("random numbers from the operating system");
+    out
 }
 
 #[cfg(test)]
@@ -205,7 +159,8 @@ mod tests {
             assert_eq!(base64_encode(data), text);
             assert_eq!(base64_decode(text).unwrap(), data);
         }
-        assert_ne!(random_bytes(), random_bytes());
+        let (a, b) = (random_bytes(), random_bytes());
+        assert!(a != b && a != [0; 32] && b != [0; 32]);
         let (a, b) = (secret_bytes::<32>().unwrap(), secret_bytes::<32>().unwrap());
         assert!(a != b && a != [0; 32] && b != [0; 32]);
         assert_eq!(unhex::<32>(&hex(&a)), Some(a));
