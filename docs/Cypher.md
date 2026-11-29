@@ -126,7 +126,7 @@ feature are in [`integration-tests/tck`](../integration-tests/tck/README.md).
 * **Expressions:** integer literals in decimal, hexadecimal (`0x1F`) and octal (`0o17`), floats
   with or without integer digits (`.5`, `1e-3`), arithmetic, string concatenation, comparison chains, three-valued `AND/OR/XOR/NOT`,
   `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~` (Java-style regular expressions, whole-string
-  match, flags such as `(?i)`; no lookaround or backreferences), `IS [NOT] NULL`, `IS [NOT] [NFC|NFD|NFKC|NFKD] NORMALIZED`, indexing and slicing, maps, lists,
+  match, flags such as `(?i)`; no lookaround or backreferences; without `m`, `$` matches only at the very end), `IS [NOT] NULL`, `IS [NOT] [NFC|NFD|NFKC|NFKD] NORMALIZED`, indexing and slicing, maps, lists,
   `CASE`, list comprehensions, pattern comprehensions (`[(a)-[:KNOWS]->(b) WHERE b.age > 30 | b.name]`,
   also with a named path), map projections (`n {.name, .*, age: n.born + 1, other}` on nodes,
   relationships and maps; `null` stays `null`), `reduce(acc = init, x IN list | expr)`, `all/any/none/single`, parameters, `EXISTS { … }`, `COUNT { … }` and

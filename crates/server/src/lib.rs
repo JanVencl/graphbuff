@@ -45,8 +45,10 @@
 //! that runs out of time is rolled back and answers `408 Timeout`. Rolling back a
 //! transaction, and shutting down, cancel the statement it is running (`409 Cancelled`).
 //!
-//! The server uses only the standard library (and rustls for TLS): one thread per connection (two for Bolt), HTTP/1.1
-//! keep-alive, `Content-Length` or chunked request bodies.
+//! The server uses the standard library, a few small crates (Argon2, SHA-256, HMAC, base64,
+//! constant-time comparison, random numbers, `httparse` for request heads) and rustls for TLS: one thread
+//! per connection (two for Bolt), HTTP/1.1 keep-alive, `Content-Length` or chunked request
+//! bodies.
 //!
 //! ```no_run
 //! use std::sync::Arc;

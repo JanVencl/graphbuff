@@ -369,14 +369,8 @@ pub(crate) fn get_public(url: &str, hosts: &[String]) -> Result<String, String> 
     let mut stream = connect(&u, Deadline { tcp, at: deadline }).map_err(io)?;
     write!(
         stream,
-        "GET {} HTTP/1.1
-Host: {}
-User-Agent: graphbuff-server/{}
-Accept: application/json
-         Accept-Encoding: identity
-Connection: close
-
-",
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: graphbuff-server/{}\r\nAccept: application/json\r\n\
+         Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
         u.path,
         host_header(&u),
         env!("CARGO_PKG_VERSION")

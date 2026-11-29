@@ -1,5 +1,6 @@
 //! Minimal HTTP/1.1: reading requests (with keep-alive, `Content-Length` or chunked
-//! bodies, and `Expect: 100-continue`) and writing responses.
+//! bodies, and `Expect: 100-continue`; the request head and chunk sizes are parsed with
+//! `httparse`) and writing responses.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use crate::net::Stream;
@@ -150,8 +151,8 @@ impl<R: BufRead> Timed<'_, R> {
         self.r.fill_buf().map_err(|_| ReadError::Io)
     }
 
-    /// One line without its line ending.
-    fn line(&mut self) -> Result<String, ReadError> {
+    /// One line, with its line ending.
+    fn raw_line(&mut self) -> Result<Vec<u8>, ReadError> {
         let mut line = Vec::new();
         loop {
             let buf = self.fill()?;
@@ -169,9 +170,14 @@ impl<R: BufRead> Timed<'_, R> {
                 return Err(bad(431, "request line or header is too long"));
             }
             if done {
-                break;
+                return Ok(line);
             }
         }
+    }
+
+    /// One line without its line ending.
+    fn line(&mut self) -> Result<String, ReadError> {
+        let mut line = self.raw_line()?;
         while let Some(b'\n' | b'\r') = line.last() {
             line.pop();
         }
@@ -220,35 +226,45 @@ pub fn read_request(
         r: reader,
         deadline: Instant::now() + limits.request,
     };
-    let mut request_line = t.line()?;
-    if request_line.is_empty() {
-        request_line = t.line()?; // tolerate a stray CRLF between requests
-    }
-    let mut parts = request_line.split(' ');
-    let (Some(method), Some(target), Some(version), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(bad(400, "malformed request line"));
-    };
-    let http10 = match version {
-        "HTTP/1.1" => false,
-        "HTTP/1.0" => true,
-        _ => return Err(bad(505, "only HTTP/1.1 and HTTP/1.0 are supported")),
-    };
-
-    let mut headers = Vec::new();
+    // The request line and headers, up to the empty line, parsed with `httparse`.
+    let mut head = Vec::new();
+    let mut lines = 0;
     loop {
-        let line = t.line()?;
-        if line.is_empty() {
+        let line = t.raw_line()?;
+        let blank = matches!(line.as_slice(), b"\n" | b"\r\n");
+        if blank && lines == 0 && head.is_empty() {
+            head.push(b'\n'); // tolerate a stray CRLF between requests (`httparse` skips it)
+            continue;
+        }
+        head.extend_from_slice(&line);
+        if blank {
             break;
         }
-        if headers.len() == MAX_HEADERS {
+        lines += 1;
+        if lines > MAX_HEADERS + 1 {
             return Err(bad(431, "too many headers"));
         }
-        let Some((name, value)) = line.split_once(':') else {
+    }
+    let mut slots = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut parsed = httparse::Request::new(&mut slots);
+    match parsed.parse(&head) {
+        Ok(httparse::Status::Complete(_)) => {}
+        Ok(httparse::Status::Partial) => return Err(bad(400, "malformed request line")),
+        Err(httparse::Error::Version) => return Err(bad(505, "only HTTP/1.1 and HTTP/1.0 are supported")),
+        Err(httparse::Error::TooManyHeaders) => return Err(bad(431, "too many headers")),
+        Err(httparse::Error::HeaderName | httparse::Error::HeaderValue | httparse::Error::NewLine) => {
             return Err(bad(400, "malformed header"));
-        };
-        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+        }
+        Err(_) => return Err(bad(400, "malformed request line")),
+    }
+    let (Some(method), Some(target), Some(version)) = (parsed.method, parsed.path, parsed.version) else {
+        return Err(bad(400, "malformed request line"));
+    };
+    let http10 = version == 0;
+    let mut headers = Vec::with_capacity(parsed.headers.len());
+    for h in parsed.headers.iter() {
+        let value = std::str::from_utf8(h.value).map_err(|_| bad(400, "request head is not UTF-8"))?;
+        headers.push((h.name.to_ascii_lowercase(), value.trim().to_string()));
     }
     let header = |name: &str| {
         headers
@@ -287,10 +303,12 @@ pub fn read_request(
     let mut body = Vec::new();
     if chunked {
         loop {
-            let line = t.line()?;
-            let size = line.split(';').next().unwrap_or("").trim();
-            let size =
-                usize::from_str_radix(size, 16).map_err(|_| bad(400, "invalid chunk size"))?;
+            let line = t.raw_line()?;
+            let size = match httparse::parse_chunk_size(&line) {
+                Ok(httparse::Status::Complete((_, size))) => usize::try_from(size).ok(),
+                _ => None,
+            }
+            .ok_or_else(|| bad(400, "invalid chunk size"))?;
             if size == 0 {
                 // Trailers, up to the empty line.
                 while !t.line()?.is_empty() {}

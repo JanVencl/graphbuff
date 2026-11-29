@@ -1,5 +1,5 @@
-//! A small JSON reader and writer (RFC 8259), and the JSON form of query results and
-//! errors: the one the HTTP API of `graphbuff-server` sends.
+//! JSON reading (with `serde_json`) and writing (RFC 8259), and the JSON form of query
+//! results and errors: the one the HTTP API of `graphbuff-server` sends.
 //!
 //! Parsing produces [`Json`]; numbers keep whether they were written as integers, so
 //! `1` becomes a Cypher INTEGER and `1.0` a FLOAT. Writing goes straight to a `String`.
@@ -10,9 +10,6 @@ use std::fmt::Write;
 use crate::{
     Error, NodeData, PathData, PlanDescription, Point, QueryResult, QueryStats, RelData, ResultValue, Value,
 };
-
-/// Nesting limit for arrays and objects, so hostile input cannot overflow the stack.
-const MAX_DEPTH: usize = 128;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json {
@@ -51,232 +48,102 @@ impl std::fmt::Display for ParseError {
     }
 }
 
+/// Parses `text` (with `serde_json`'s tokenizer, straight into [`Json`]: no other types
+/// are built, whatever the input). Integers that fit in 64 bits become [`Json::Int`],
+/// other numbers [`Json::Float`]; a repeated key keeps its last value. `serde_json` refuses
+/// nesting deeper than 127 levels; the size is limited by the caller (the server's
+/// `max_body_bytes` for request bodies).
 pub fn parse(text: &str) -> Result<Json, ParseError> {
-    let mut p = Parser {
-        s: text.as_bytes(),
-        pos: 0,
+    let err = |e: serde_json::Error| ParseError {
+        message: message(&e),
+        offset: offset(text, e.line(), e.column()),
     };
-    p.ws();
-    let v = p.value(0)?;
-    p.ws();
-    if p.pos != p.s.len() {
-        return Err(p.err("unexpected data after the value"));
-    }
+    let mut de = serde_json::Deserializer::from_str(text);
+    let v = serde::Deserializer::deserialize_any(&mut de, JsonVisitor).map_err(err)?;
+    de.end().map_err(err)?; // nothing but whitespace after the value
     Ok(v)
 }
 
-struct Parser<'a> {
-    s: &'a [u8],
-    pos: usize,
+/// Builds a [`Json`] from what the tokenizer reads.
+struct JsonVisitor;
+
+impl<'de> serde::de::Visitor<'de> for JsonVisitor {
+    type Value = Json;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Json, E> {
+        Ok(Json::Null)
+    }
+
+    fn visit_bool<E>(self, b: bool) -> Result<Json, E> {
+        Ok(Json::Bool(b))
+    }
+
+    fn visit_i64<E>(self, i: i64) -> Result<Json, E> {
+        Ok(Json::Int(i))
+    }
+
+    fn visit_u64<E>(self, u: u64) -> Result<Json, E> {
+        Ok(i64::try_from(u).map_or(Json::Float(u as f64), Json::Int))
+    }
+
+    fn visit_f64<E>(self, f: f64) -> Result<Json, E> {
+        Ok(Json::Float(f))
+    }
+
+    fn visit_str<E>(self, s: &str) -> Result<Json, E> {
+        Ok(Json::String(s.to_string()))
+    }
+
+    fn visit_string<E>(self, s: String) -> Result<Json, E> {
+        Ok(Json::String(s))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
+        let mut items = Vec::new();
+        while let Some(v) = seq.next_element_seed(JsonSeed)? {
+            items.push(v);
+        }
+        Ok(Json::Array(items))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
+        let mut out = BTreeMap::new();
+        while let Some(k) = map.next_key::<String>()? {
+            let v = map.next_value_seed(JsonSeed)?;
+            out.insert(k, v);
+        }
+        Ok(Json::Object(out))
+    }
 }
 
-impl Parser<'_> {
-    fn err(&self, message: impl Into<String>) -> ParseError {
-        ParseError {
-            message: message.into(),
-            offset: self.pos,
-        }
-    }
+/// Reads a nested value with [`JsonVisitor`].
+struct JsonSeed;
 
-    fn ws(&mut self) {
-        while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.s.get(self.pos) {
-            self.pos += 1;
-        }
-    }
+impl<'de> serde::de::DeserializeSeed<'de> for JsonSeed {
+    type Value = Json;
 
-    fn peek(&self) -> Option<u8> {
-        self.s.get(self.pos).copied()
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Json, D::Error> {
+        d.deserialize_any(JsonVisitor)
     }
+}
 
-    fn expect(&mut self, lit: &str) -> Result<(), ParseError> {
-        if self.s[self.pos..].starts_with(lit.as_bytes()) {
-            self.pos += lit.len();
-            Ok(())
-        } else {
-            Err(self.err(format!("expected `{lit}`")))
-        }
+/// `serde_json`'s message without its ` at line … column …`.
+fn message(e: &serde_json::Error) -> String {
+    let text = e.to_string();
+    match text.rfind(" at line ") {
+        Some(i) => text[..i].to_string(),
+        None => text,
     }
+}
 
-    fn value(&mut self, depth: usize) -> Result<Json, ParseError> {
-        if depth > MAX_DEPTH {
-            return Err(self.err("nesting is too deep"));
-        }
-        match self.peek() {
-            None => Err(self.err("unexpected end of input")),
-            Some(b'n') => self.expect("null").map(|_| Json::Null),
-            Some(b't') => self.expect("true").map(|_| Json::Bool(true)),
-            Some(b'f') => self.expect("false").map(|_| Json::Bool(false)),
-            Some(b'"') => self.string().map(Json::String),
-            Some(b'[') => {
-                self.pos += 1;
-                let mut items = Vec::new();
-                self.ws();
-                if self.peek() == Some(b']') {
-                    self.pos += 1;
-                    return Ok(Json::Array(items));
-                }
-                loop {
-                    self.ws();
-                    items.push(self.value(depth + 1)?);
-                    self.ws();
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b']') => {
-                            self.pos += 1;
-                            return Ok(Json::Array(items));
-                        }
-                        _ => return Err(self.err("expected `,` or `]`")),
-                    }
-                }
-            }
-            Some(b'{') => {
-                self.pos += 1;
-                let mut map = BTreeMap::new();
-                self.ws();
-                if self.peek() == Some(b'}') {
-                    self.pos += 1;
-                    return Ok(Json::Object(map));
-                }
-                loop {
-                    self.ws();
-                    if self.peek() != Some(b'"') {
-                        return Err(self.err("expected a string key"));
-                    }
-                    let k = self.string()?;
-                    self.ws();
-                    self.expect(":")?;
-                    self.ws();
-                    let v = self.value(depth + 1)?;
-                    map.insert(k, v);
-                    self.ws();
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b'}') => {
-                            self.pos += 1;
-                            return Ok(Json::Object(map));
-                        }
-                        _ => return Err(self.err("expected `,` or `}`")),
-                    }
-                }
-            }
-            Some(b'-' | b'0'..=b'9') => self.number(),
-            Some(_) => Err(self.err("unexpected character")),
-        }
-    }
-
-    fn number(&mut self) -> Result<Json, ParseError> {
-        let start = self.pos;
-        let digits = |p: &mut Self| {
-            let s = p.pos;
-            while let Some(b'0'..=b'9') = p.peek() {
-                p.pos += 1;
-            }
-            p.pos - s
-        };
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        let int_start = self.pos;
-        let n = digits(self);
-        if n == 0 || (n > 1 && self.s[int_start] == b'0') {
-            return Err(self.err("invalid number"));
-        }
-        let mut integral = true;
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            integral = false;
-            if digits(self) == 0 {
-                return Err(self.err("expected digits after `.`"));
-            }
-        }
-        if let Some(b'e' | b'E') = self.peek() {
-            self.pos += 1;
-            integral = false;
-            if let Some(b'+' | b'-') = self.peek() {
-                self.pos += 1;
-            }
-            if digits(self) == 0 {
-                return Err(self.err("expected digits in the exponent"));
-            }
-        }
-        let text = std::str::from_utf8(&self.s[start..self.pos]).expect("ASCII");
-        if integral && let Ok(i) = text.parse::<i64>() {
-            return Ok(Json::Int(i));
-        }
-        // Fractions, exponents, and integers beyond 64 bits.
-        text.parse::<f64>()
-            .map(Json::Float)
-            .map_err(|_| self.err("invalid number"))
-    }
-
-    fn hex4(&mut self) -> Result<u32, ParseError> {
-        let h = self
-            .s
-            .get(self.pos..self.pos + 4)
-            .and_then(|h| std::str::from_utf8(h).ok())
-            .and_then(|h| u32::from_str_radix(h, 16).ok())
-            .ok_or_else(|| self.err("invalid \\u escape"))?;
-        self.pos += 4;
-        Ok(h)
-    }
-
-    fn string(&mut self) -> Result<String, ParseError> {
-        self.pos += 1; // opening quote
-        let mut out = String::new();
-        loop {
-            let start = self.pos;
-            while let Some(b) = self.peek() {
-                if b == b'"' || b == b'\\' || b < 0x20 {
-                    break;
-                }
-                self.pos += 1;
-            }
-            // The input came from a &str and we stopped at ASCII bytes, so this is UTF-8.
-            out.push_str(std::str::from_utf8(&self.s[start..self.pos]).expect("UTF-8"));
-            match self.peek() {
-                None => return Err(self.err("unterminated string")),
-                Some(b'"') => {
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                Some(b'\\') => {
-                    self.pos += 1;
-                    let c = self.peek().ok_or_else(|| self.err("unterminated escape"))?;
-                    self.pos += 1;
-                    match c {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let hi = self.hex4()?;
-                            let code = if (0xD800..0xDC00).contains(&hi) {
-                                // A surrogate pair: `\uD83D\uDE00`.
-                                self.expect("\\u")?;
-                                let lo = self.hex4()?;
-                                if !(0xDC00..0xE000).contains(&lo) {
-                                    return Err(self.err("invalid low surrogate"));
-                                }
-                                0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
-                            } else {
-                                hi
-                            };
-                            out.push(
-                                char::from_u32(code)
-                                    .ok_or_else(|| self.err("invalid code point"))?,
-                            );
-                        }
-                        _ => return Err(self.err("invalid escape")),
-                    }
-                }
-                Some(_) => return Err(self.err("control character in string")),
-            }
-        }
-    }
+/// The byte offset of a 1-based `line` and `column` (a byte count) in `text`.
+fn offset(text: &str, line: usize, column: usize) -> usize {
+    let start: usize = text.split_inclusive('\n').take(line.saturating_sub(1)).map(str::len).sum();
+    (start + column.saturating_sub(1)).min(text.len())
 }
 
 // ---- writing ------------------------------------------------------------------------------
@@ -675,6 +542,17 @@ mod tests {
         }
         let deep = "[".repeat(1000) + &"]".repeat(1000);
         assert!(parse(&deep).is_err());
+        // serde_json's nesting limit: 127 levels are read, 128 are not.
+        assert!(parse(&("[".repeat(127) + &"]".repeat(127))).is_ok());
+        assert!(parse(&("[".repeat(128) + &"]".repeat(128))).is_err());
+        // Numbers beyond the range of a float are refused; `-0` is a float.
+        assert!(parse("1e400").is_err());
+        assert!(matches!(parse("-0").unwrap(), Json::Float(f) if f == 0.0 && f.is_sign_negative()));
+        assert_eq!(parse("-0.0e0").unwrap(), parse("-0").unwrap());
+        // Errors give the byte offset.
+        let e = parse("{\"a\": [1,\n 2,]}").unwrap_err();
+        assert_eq!(e.offset, 13, "{e}");
+        assert!(e.to_string().starts_with("invalid JSON at byte 13: "), "{e}");
     }
 
     #[test]

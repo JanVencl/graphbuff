@@ -73,6 +73,15 @@ the same notes.
   embedding line with `device = "gpu"`. The embedding models' GPU is now set up at startup,
   so a machine without one stops the server with an error instead of failing the first
   `vector.embed`.
+- JSON is read with the `serde_json` crate, `=~` matches with the `regex` crate (the
+  engine still parses Java's syntax and gives the same errors), and the server parses
+  request heads with `httparse`. Most input reads as before. The differences: JSON nested
+  more than 127 levels, or with numbers beyond the range of a float (`1e400`), is
+  refused, and `-0` is a float; JSON error messages are worded differently. Without `m`,
+  `$` and `\Z` match only at the very end of the string, and `(?i)` folds case as Unicode's
+  simple case folding does (the Kelvin sign matches `k`). Malformed request heads that
+  were accepted before are refused with `400`: a space before the colon or in a header
+  name, control characters in header values, header lines that continue the one before.
 - The graph of an approximate multi-vector index (`vector.type: 'multi'` with
   `vector.hnsw.*`) is saved to a file in the database's directory, as dense HNSW graphs
   are, so the first query after a restart loads it instead of building it again. A file
@@ -84,6 +93,11 @@ the same notes.
   secrets, tokens and transaction ids come from the operating system through the
   `getrandom` crate; salts and transaction ids were a hash of the process's random hash
   keys, a counter and the clock before.
+
+### Fixed
+
+- The request for an OAuth client's metadata document (`mcp.oauth_client_hosts`) is sent
+  with `\r\n` line endings and no indented header line; a strict server could refuse it.
 
 ## 0.6.0 — 2026-11-27
 

@@ -191,7 +191,7 @@ scrape_configs:
 ## Implementation
 
 - Lives in `crates/server`: the standard library plus `argon2`, `sha2`, `hmac`, `base64`,
-  `subtle` and `getrandom`, and rustls behind a TLS feature.
+  `subtle`, `getrandom` and `httparse`, and rustls behind a TLS feature.
 - One thread per connection (`server.max_connections`, default 256), HTTP/1.1 keep-alive,
   `Content-Length` or chunked bodies, `Expect: 100-continue`.
 - `Server::start` embeds the server in a Rust program.

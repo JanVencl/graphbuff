@@ -421,6 +421,17 @@ fn oversized_and_malformed_requests() {
     let mut c = Client::connect(server.local_addr());
     c.send_raw(b"GET /health HTTP/2.0\r\n\r\n");
     assert_eq!(c.read_reply().status, 505);
+    // A space before the colon, or in a header name, is refused (RFC 9112), so that no
+    // proxy in front reads a different body length.
+    for head in [
+        "POST /query HTTP/1.1\r\nTransfer-Encoding : chunked\r\n\r\n",
+        "GET /health HTTP/1.1\r\nX Y: 1\r\n\r\n",
+        "GET /health HTTP/1.1\r\n folded\r\n\r\n",
+    ] {
+        let mut c = Client::connect(server.local_addr());
+        c.send_raw(head.as_bytes());
+        assert_eq!(c.read_reply().status, 400, "{head:?}");
+    }
 }
 
 #[test]
