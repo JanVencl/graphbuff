@@ -713,14 +713,8 @@ fn pkce_ok(verifier: &str, challenge: &str) -> bool {
     if !(43..=128).contains(&verifier.len()) || !verifier.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b)) {
         return false;
     }
-    let b64: String = crypto::base64_encode(&crypto::sha256(verifier.as_bytes()))
-        .chars()
-        .map(|c| match c {
-            '+' => '-',
-            '/' => '_',
-            c => c,
-        })
-        .collect();
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(crypto::sha256(verifier.as_bytes()));
     api_same(&b64, challenge)
 }
 

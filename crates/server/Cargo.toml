@@ -17,6 +17,11 @@ graphbuff-embed = { workspace = true, optional = true }
 # Argon2id password hashes. Only the hash function: the server writes and reads the PHC
 # strings and makes the salts itself.
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+# SHA-256 and HMAC-SHA256 (API and OAuth tokens, the cache of verified logins, OAuth state).
+sha2 = { version = "0.11", default-features = false }
+hmac = { version = "0.13", default-features = false }
+# Base64 for HTTP Basic authentication, PHC hash strings, OAuth state and PKCE.
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 
 [features]
 # HTTPS and Bolt over TLS (`ServerConfig::tls`) with rustls. `tls` uses the ring crypto
