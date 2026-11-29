@@ -65,6 +65,9 @@ the same notes.
   (pure Rust, also in the browser build) instead of the engine's own decoder. Files read
   as before, several members and trailing zero bytes included; a file whose header sets
   reserved flags is now refused, as RFC 1952 says.
+- CSV for `LOAD CSV` and bulk import is decoded with the `csv-core` crate. Records,
+  null and empty fields, line numbers and errors are as before; a UTF-8 BOM is now also
+  skipped when the first read from a file or URL returns fewer than 3 bytes.
 - The server logs the GPU adapter it uses at startup: `queries: graph kernels on the GPU
   (wgpu, AMD Radeon RX 5700 XT (Vulkan))` with `gpu = true`, and `device: gpu (…)` in the
   embedding line with `device = "gpu"`. The embedding models' GPU is now set up at startup,
