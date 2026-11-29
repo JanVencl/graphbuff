@@ -17,6 +17,8 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 # `serde_json` refuses nesting deeper than 127 levels; `float_roundtrip` reads floats
 # exactly.
 serde_json = { version = "1.0", default-features = false, features = ["std", "float_roundtrip"] }
+# Its traits, to read JSON straight into `json::Json`.
+serde = { version = "1.0", default-features = false, features = ["std"] }
 # Matching `=~` (the engine parses Java's syntax and translates it). `unicode-case` for
 # `(?i)`; `perf` for the fast matchers.
 regex = { version = "1.13", default-features = false, features = ["std", "perf", "unicode-case"] }

@@ -48,28 +48,86 @@ impl std::fmt::Display for ParseError {
     }
 }
 
-/// Parses `text` (with `serde_json`). Integers that fit in 64 bits become [`Json::Int`],
-/// other numbers [`Json::Float`]; a repeated key keeps its last value.
+/// Parses `text` (with `serde_json`'s tokenizer, straight into [`Json`]: no other types
+/// are built, whatever the input). Integers that fit in 64 bits become [`Json::Int`],
+/// other numbers [`Json::Float`]; a repeated key keeps its last value. `serde_json` refuses
+/// nesting deeper than 127 levels; the size is limited by the caller (the server's
+/// `max_body_bytes` for request bodies).
 pub fn parse(text: &str) -> Result<Json, ParseError> {
-    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| ParseError {
+    let err = |e: serde_json::Error| ParseError {
         message: message(&e),
         offset: offset(text, e.line(), e.column()),
-    })?;
-    Ok(from_serde(v))
+    };
+    let mut de = serde_json::Deserializer::from_str(text);
+    let v = serde::Deserializer::deserialize_any(&mut de, JsonVisitor).map_err(err)?;
+    de.end().map_err(err)?; // nothing but whitespace after the value
+    Ok(v)
 }
 
-fn from_serde(v: serde_json::Value) -> Json {
-    use serde_json::Value as V;
-    match v {
-        V::Null => Json::Null,
-        V::Bool(b) => Json::Bool(b),
-        V::Number(n) => match n.as_i64() {
-            Some(i) => Json::Int(i),
-            None => Json::Float(n.as_f64().unwrap_or(f64::NAN)),
-        },
-        V::String(s) => Json::String(s),
-        V::Array(a) => Json::Array(a.into_iter().map(from_serde).collect()),
-        V::Object(m) => Json::Object(m.into_iter().map(|(k, v)| (k, from_serde(v))).collect()),
+/// Builds a [`Json`] from what the tokenizer reads.
+struct JsonVisitor;
+
+impl<'de> serde::de::Visitor<'de> for JsonVisitor {
+    type Value = Json;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Json, E> {
+        Ok(Json::Null)
+    }
+
+    fn visit_bool<E>(self, b: bool) -> Result<Json, E> {
+        Ok(Json::Bool(b))
+    }
+
+    fn visit_i64<E>(self, i: i64) -> Result<Json, E> {
+        Ok(Json::Int(i))
+    }
+
+    fn visit_u64<E>(self, u: u64) -> Result<Json, E> {
+        Ok(i64::try_from(u).map_or(Json::Float(u as f64), Json::Int))
+    }
+
+    fn visit_f64<E>(self, f: f64) -> Result<Json, E> {
+        Ok(Json::Float(f))
+    }
+
+    fn visit_str<E>(self, s: &str) -> Result<Json, E> {
+        Ok(Json::String(s.to_string()))
+    }
+
+    fn visit_string<E>(self, s: String) -> Result<Json, E> {
+        Ok(Json::String(s))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
+        let mut items = Vec::new();
+        while let Some(v) = seq.next_element_seed(JsonSeed)? {
+            items.push(v);
+        }
+        Ok(Json::Array(items))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
+        let mut out = BTreeMap::new();
+        while let Some(k) = map.next_key::<String>()? {
+            let v = map.next_value_seed(JsonSeed)?;
+            out.insert(k, v);
+        }
+        Ok(Json::Object(out))
+    }
+}
+
+/// Reads a nested value with [`JsonVisitor`].
+struct JsonSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for JsonSeed {
+    type Value = Json;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Json, D::Error> {
+        d.deserialize_any(JsonVisitor)
     }
 }
 
