@@ -1,7 +1,7 @@
 //! The little cryptography the server needs besides Argon2id (password hashes, from the
 //! `argon2` crate): SHA-256 and HMAC-SHA256 (from `sha2` and `hmac`; the cache of verified
 //! logins, API tokens, OAuth state), base64 (from `base64`; HTTP Basic authentication, PHC
-//! hash strings), random salts, secrets and constant-time comparison.
+//! hash strings), constant-time comparison (from `subtle`), random salts and secrets.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -11,6 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use hmac::{KeyInit, Mac};
 use sha2::Digest;
+use subtle::ConstantTimeEq;
 
 /// A SHA-256 hash in progress.
 #[derive(Clone)]
@@ -41,9 +42,10 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(data).into()
 }
 
-/// Compares in constant time (for equal lengths), so timing reveals no matching prefix.
+/// Compares in constant time (for equal lengths; with `subtle`), so timing reveals no
+/// matching prefix. Different lengths are unequal at once.
 pub(crate) fn same_bytes(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.ct_eq(b).into()
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -213,5 +215,8 @@ mod tests {
         assert!(same_bytes(b"abc", b"abc"));
         assert!(!same_bytes(b"abc", b"abd"));
         assert!(!same_bytes(b"abc", b"ab"));
+        assert!(!same_bytes(b"ab", b"abc"));
+        assert!(same_bytes(b"", b""));
+        assert!(!same_bytes(b"", b"a"));
     }
 }

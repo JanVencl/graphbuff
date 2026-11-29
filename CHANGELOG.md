@@ -61,6 +61,10 @@ the same notes.
 
 ### Changed
 
+- Gzip files for `LOAD CSV` and bulk import are decompressed with the `flate2` crate
+  (pure Rust, also in the browser build) instead of the engine's own decoder. Files read
+  as before, several members and trailing zero bytes included; a file whose header sets
+  reserved flags is now refused, as RFC 1952 says.
 - The server logs the GPU adapter it uses at startup: `queries: graph kernels on the GPU
   (wgpu, AMD Radeon RX 5700 XT (Vulkan))` with `gpu = true`, and `device: gpu (…)` in the
   embedding line with `device = "gpu"`. The embedding models' GPU is now set up at startup,
@@ -81,7 +85,8 @@ the same notes.
   that is missing, damaged or out of date is ignored and the graph built. See
   [Sparse and multi-vector indexes](docs/Vectors.md#sparse-and-multi-vector-indexes).
 - SHA-256, HMAC and base64 in the server and the CLI now use the `sha2`, `hmac` and
-  `base64` crates instead of their own code. Hashes, tokens and encodings are unchanged.
+  `base64` crates instead of their own code, and constant-time comparison of secrets the
+  `subtle` crate. Hashes, tokens and encodings are unchanged.
 
 ### Fixed
 

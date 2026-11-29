@@ -3368,6 +3368,7 @@ dependencies = [
 name = "graphbuff"
 version = "0.6.0"
 dependencies = [
+ "flate2",
  "graphbuff-core",
  "graphbuff-cypher",
  "graphbuff-gpu",
@@ -3430,6 +3431,7 @@ dependencies = [
  "rustls",
  "rustls-rustcrypto",
  "sha2 0.11.2",
+ "subtle",
 ]
 
 [[package]]

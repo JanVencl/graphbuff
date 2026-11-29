@@ -22,6 +22,8 @@ sha2 = { version = "0.11", default-features = false }
 hmac = { version = "0.13", default-features = false }
 # Base64 for HTTP Basic authentication, PHC hash strings, OAuth state and PKCE.
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+# Constant-time comparison of secrets, tokens and hashes.
+subtle = { version = "2.6", default-features = false }
 # Parsing HTTP request heads and chunk sizes.
 httparse = { version = "1.10", default-features = false, features = ["std"] }
 
