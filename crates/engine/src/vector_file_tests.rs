@@ -622,3 +622,198 @@ fn the_embedding_model_is_kept() {
         }
     }
 }
+
+// Approximate multi-vector indexes: the graph of their token vectors is saved the same way.
+
+/// The token vectors of document `k`, `2 + k % 4` of them (one in fifty has a zero one
+/// besides), in one flat list.
+fn multi_vectors(rng: &mut Rng, k: usize) -> String {
+    let mut v: Vec<f64> = (0..2 + k % 4).flat_map(|_| rng.vector()).collect();
+    if k.is_multiple_of(50) {
+        v.extend([0.0; DIMS]);
+    }
+    format!("{v:?}")
+}
+
+/// The number of (not zero) token vectors of documents `ks`.
+fn multi_tokens(ks: impl Iterator<Item = usize>) -> u64 {
+    ks.map(|k| 2 + k as u64 % 4).sum()
+}
+
+fn create_multi_index(db: &Db, name: &str, label: &str, hnsw: bool) {
+    let graph = if hnsw { ", `vector.hnsw.m`: 8, `vector.hnsw.ef_construction`: 64" } else { "" };
+    run(
+        db,
+        &format!(
+            "CREATE VECTOR INDEX {name} FOR (n:{label}) ON n.v WITH [n.t] OPTIONS {{indexConfig: {{`vector.type`: 'multi', \
+             `vector.dimensions`: {DIMS}{graph}}}}}"
+        ),
+    );
+}
+
+/// `n` documents `(:M:Y {k, v, t})` with an approximate multi-vector index `m` on them and
+/// an exact one, `my`, through label `Y`: 1,400 token vectors for 400.
+fn fill_multi(db: &Db, n: usize, rng: &mut Rng) {
+    create_multi_index(db, "m", "M", true);
+    create_multi_index(db, "my", "Y", false);
+    let docs: Vec<String> = (0..n).map(|k| format!("{{k: {k}, t: {}, v: {}}}", k % 10, multi_vectors(rng, k))).collect();
+    run(db, &format!("UNWIND [{}] AS p CREATE (n:M:Y) SET n = p", docs.join(", ")));
+}
+
+/// As [`edits`], of index `name`.
+fn edits_of(db: &Db, name: &str) -> u64 {
+    use crate::index_cache::Cached;
+    db.vector_cache.entry(name).expect("used by a query").edits()
+}
+
+/// As [`edits`], of the multi-vector index `m`.
+fn multi_edits(db: &Db) -> u64 {
+    assert!(matches!(&*db.vector_cache.entry("m").expect("used by a query"), VectorIndex::Multi(_)));
+    edits_of(db, "m")
+}
+
+/// As [`check`], of `m` against `my`; gives the results of `m`.
+fn check_multi(db: &Db, what: &str, least: f64) -> Vec<Vec<String>> {
+    let mut rng = Rng(4343);
+    let (mut hits, mut total, mut all) = (0, 0, Vec::new());
+    for _ in 0..20 {
+        let q = format!("[{}, {}, {}]", rng.literal(), rng.literal(), rng.literal());
+        let nearest = |index: &str| {
+            run(db, &format!("CALL db.index.vector.queryNodes('{index}', 10, {q}) YIELD node, score RETURN id(node), score"))
+        };
+        let (got, want) = (nearest("m"), nearest("my"));
+        assert_eq!(got.len(), want.len(), "{what}");
+        hits += got.iter().filter(|g| want.contains(g)).count();
+        total += want.len();
+        let filtered = |index: &str| {
+            run(db, &format!("MATCH (n) SEARCH n IN (VECTOR INDEX {index} FOR {q} WHERE n.t = 3 LIMIT 5) SCORE AS s RETURN id(n), s"))
+        };
+        assert_eq!(filtered("m"), filtered("my"), "{what}: filtered");
+        all.push(got);
+    }
+    assert!(hits as f64 >= least * total as f64, "{what}: {hits} of {total} found");
+    all
+}
+
+#[test]
+fn a_multi_vector_graph_is_saved_and_loaded() {
+    for kind in KINDS {
+        let dir = Dir::new(kind);
+        let mut rng = Rng(21);
+        let db = open(kind, &dir.0);
+        fill_multi(&db, 400, &mut rng);
+        assert!(files(&dir.0).is_empty(), "{kind}: no query yet");
+        let before = check_multi(&db, "built", 0.9);
+        assert_eq!(multi_edits(&db), multi_tokens(0..400), "{kind}");
+        // Saved by the query that built it; only the approximate index has a file.
+        assert_eq!(files(&dir.0).len(), 1, "{kind}");
+        let saved = fs::read(dir.0.join(&files(&dir.0)[0])).unwrap();
+        drop(db);
+        for round in 0..2 {
+            let db = open(kind, &dir.0);
+            assert_eq!(check_multi(&db, "loaded", 0.9), before, "{kind}, {round}: the same graph gives the same results");
+            assert_eq!(multi_edits(&db), 0, "{kind}, {round}: loaded");
+        }
+
+        // Commits after the file was saved: 10 new (3 vectors each), 10 gone, 10 changed
+        // (to 2 vectors), and filter values. The process stops without closing the
+        // database: the file is the first one.
+        let db = open(kind, &dir.0);
+        let more: Vec<String> = (0..10).map(|i| format!("{{k: {}, t: 3, v: {}}}", 5000 + i, multi_vectors(&mut rng, 1))).collect();
+        run(&db, &format!("UNWIND [{}] AS p CREATE (n:M:Y) SET n = p", more.join(", ")));
+        run(&db, "MATCH (n:M) WHERE n.k < 10 DETACH DELETE n");
+        let changed: Vec<String> = (0..10).map(|_| multi_vectors(&mut rng, 4)).collect();
+        run(&db, &format!("WITH [{}] AS vs MATCH (n:M) WHERE 100 <= n.k < 110 SET n.v = vs[n.k - 100]", changed.join(", ")));
+        run(&db, "MATCH (n:M) WHERE n.k % 100 = 50 SET n.t = 3");
+        let kept_up = check_multi(&db, "kept up", 0.9);
+        db.checkpoint().unwrap();
+        let crash = Dir::new("multi-crash");
+        copy_dir(&dir.0, &crash.0);
+        fs::write(crash.0.join(&files(&dir.0)[0]), &saved).unwrap();
+        let after = open(kind, &crash.0);
+        check_multi(&after, "after a crash", 0.9);
+        // The vectors of those gone and changed taken out; the new and changed inserted.
+        assert_eq!(multi_edits(&after), multi_tokens(0..10) + multi_tokens(100..110) + 10 * 2 + 10 * 3, "{kind}");
+        drop(after);
+        let after = open(kind, &crash.0);
+        check_multi(&after, "after a crash and a close", 0.9);
+        assert_eq!(multi_edits(&after), 0, "{kind}");
+        drop(after);
+        // Closing saved the graph that kept up.
+        drop(db);
+        let db = open(kind, &dir.0);
+        assert_eq!(check_multi(&db, "reopened", 0.9), kept_up, "{kind}");
+        assert_eq!(multi_edits(&db), 0, "{kind}");
+
+        // Inside a transaction the index is searched exactly, as the transaction sees it.
+        let mut tx = db.begin().unwrap();
+        tx.execute("MATCH (n:M) WHERE n.k % 3 = 0 SET n.v = [x IN n.v | x + 0.5]").unwrap();
+        let mut search = |index: &str| {
+            let q = format!("CALL db.index.vector.queryNodes('{index}', 10, [[1, 0, 0, 0, 0, 0, 0, 0.5]]) YIELD node, score RETURN id(node), score");
+            let r = tx.execute(&q).unwrap();
+            r.rows.iter().map(|row| row.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")).collect::<Vec<_>>()
+        };
+        let (got, want) = (search("m"), search("my"));
+        assert_eq!(got, want, "{kind}: in a transaction");
+    }
+}
+
+#[test]
+fn multi_vector_graphs_that_cannot_be_used_are_built() {
+    for kind in KINDS {
+        let dir = Dir::new(kind);
+        let db = open(kind, &dir.0);
+        fill_multi(&db, 400, &mut Rng(22));
+        let before = check_multi(&db, "built", 0.9);
+        drop(db);
+        let path = dir.0.join(&files(&dir.0)[0]);
+        let good = fs::read(&path).unwrap();
+        let mut damaged = good.clone();
+        let middle = damaged.len() / 2;
+        damaged[middle] ^= 4;
+        for (what, bytes) in [("cut", &good[..good.len() / 3]), ("empty", &[]), ("damaged", &damaged[..]), ("text", b"hello, graph")] {
+            fs::write(&path, bytes).unwrap();
+            let db = open(kind, &dir.0);
+            assert_eq!(check_multi(&db, what, 0.9), before, "{kind}: {what}");
+            assert_eq!(multi_edits(&db), multi_tokens(0..400), "{kind}: {what}");
+            drop(db);
+            // And saved anew.
+            assert_eq!(fs::read(&path).unwrap(), good, "{kind}: {what}");
+        }
+        // Missing: built and saved.
+        fs::remove_file(&path).unwrap();
+        let db = open(kind, &dir.0);
+        assert_eq!(check_multi(&db, "missing", 0.9), before, "{kind}: missing");
+        assert_eq!(multi_edits(&db), multi_tokens(0..400), "{kind}: missing");
+        drop(db);
+        assert_eq!(fs::read(&path).unwrap(), good, "{kind}: missing");
+        // Stale: too many other vectors.
+        let db = open(kind, &dir.0);
+        let mut rng = Rng(23);
+        let vs: Vec<String> = (0..200).map(|k| multi_vectors(&mut rng, k)).collect();
+        run(&db, &format!("WITH [{}] AS vs MATCH (n:M) WHERE n.k < 200 SET n.v = vs[n.k]", vs.join(", ")));
+        drop(db);
+        fs::write(&path, &good).unwrap();
+        let db = open(kind, &dir.0);
+        check_multi(&db, "other vectors", 0.9);
+        assert_eq!(multi_edits(&db), multi_tokens(0..400), "{kind}: other vectors");
+        drop(db);
+        // The graph of a dense index of the same name is not used, nor the other way round.
+        let db = open(kind, &dir.0);
+        run(&db, "DROP INDEX m");
+        run(&db, &format!(
+            "CREATE VECTOR INDEX m FOR (n:M) ON n.e OPTIONS {{indexConfig: {{`vector.dimensions`: {DIMS}, `vector.hnsw.enabled`: true}}}}"
+        ));
+        run(&db, &format!("UNWIND {} AS e CREATE (:M {{k: -1, e: e}})", Rng(24).list(1100)));
+        fs::write(&path, &good).unwrap();
+        let q = "CALL db.index.vector.queryNodes('m', 3, [1, 0, 0, 0, 0, 0, 0, 0]) YIELD node RETURN count(node)";
+        assert_eq!(run(&db, q), ["3"]);
+        assert_eq!(edits_of(&db, "m"), 1100, "{kind}: a dense index");
+        let dense = fs::read(&path).unwrap();
+        run(&db, "DROP INDEX m");
+        create_multi_index(&db, "m", "M", true);
+        fs::write(&path, &dense).unwrap();
+        check_multi(&db, "the file of a dense index", 0.9);
+        assert_eq!(multi_edits(&db), multi_tokens(0..400), "{kind}: built");
+    }
+}

@@ -1016,15 +1016,15 @@ pub(crate) const SUBSET_SHARE: usize = 8;
 
 /// A saved graph is not used if more than one in this many of its vectors are no longer
 /// those of their entities: the search of a graph suffers from taking out many.
-const LOAD_DROPPED_SHARE: usize = 8;
+pub(crate) const LOAD_DROPPED_SHARE: usize = 8;
 
 /// Graphs of fewer vectors are not saved: building one takes a fraction of a second.
-const MIN_SAVED: usize = 1000;
+pub(crate) const MIN_SAVED: usize = 1000;
 
 /// A graph is saved while queries run once this many of its vectors (and one in
 /// [`SAVE_SHARE`]) were inserted or taken out since.
-const SAVE_EDITS: u64 = 1000;
-const SAVE_SHARE: u64 = 10;
+pub(crate) const SAVE_EDITS: u64 = 1000;
+pub(crate) const SAVE_SHARE: u64 = 10;
 
 /// Whether `name` is a file that graphs are saved in, or written to before.
 pub(crate) fn is_graph_file(name: &str) -> bool {
@@ -1075,9 +1075,12 @@ impl Cached for VectorIndex {
         }
     }
 
-    /// `hnsw-<hash of the index's name>.graph` for an approximate index.
+    /// `hnsw-<hash of the index's name>.graph` for an approximate index, dense or
+    /// multi-vector.
     fn file_name(def: &IndexDef) -> Option<String> {
-        let IndexKind::Vector { hnsw: Some(_), .. } = def.kind else { return None };
+        let (IndexKind::Vector { hnsw: Some(_), .. } | IndexKind::MultiVector { hnsw: Some(_), .. }) = def.kind else {
+            return None;
+        };
         // FNV-1a. (Another index with the same hash would only make both graphs be built:
         // the file says which index it is of.)
         let hash = def.name.bytes().fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3));
@@ -1090,7 +1093,12 @@ impl Cached for VectorIndex {
         def: &IndexDef,
         interrupt: &dyn Fn() -> Result<()>,
     ) -> Result<Option<VectorIndex>> {
-        Ok(Approximate::load(file, store, def, interrupt)?.map(VectorIndex::Approximate))
+        Ok(match def.kind {
+            IndexKind::MultiVector { .. } => {
+                crate::multi_vector::MultiIndex::load(file, store, def, interrupt)?.map(VectorIndex::Multi)
+            }
+            _ => Approximate::load(file, store, def, interrupt)?.map(VectorIndex::Approximate),
+        })
     }
 
     fn save(&self, file: &Path) -> io::Result<()> {
@@ -1102,20 +1110,23 @@ impl Cached for VectorIndex {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
                 _ => Ok(()),
             },
-            VectorIndex::Flat(_) | VectorIndex::Sparse(_) | VectorIndex::Multi(_) => Ok(()),
+            VectorIndex::Multi(m) => m.save(file),
+            VectorIndex::Flat(_) | VectorIndex::Sparse(_) => Ok(()),
         }
     }
 
     fn edits(&self) -> u64 {
         match self {
-            VectorIndex::Flat(_) | VectorIndex::Sparse(_) | VectorIndex::Multi(_) => 0,
+            VectorIndex::Flat(_) | VectorIndex::Sparse(_) => 0,
             VectorIndex::Approximate(a) => a.edits,
+            VectorIndex::Multi(m) => m.edits(),
         }
     }
 
     fn save_due(&self, unsaved: u64) -> bool {
         match self {
-            VectorIndex::Flat(_) | VectorIndex::Sparse(_) | VectorIndex::Multi(_) => false,
+            VectorIndex::Flat(_) | VectorIndex::Sparse(_) => false,
+            VectorIndex::Multi(m) => m.save_due(unsaved),
             VectorIndex::Approximate(a) => unsaved >= SAVE_EDITS.max(a.graph.live() as u64 / SAVE_SHARE),
         }
     }

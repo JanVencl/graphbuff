@@ -249,8 +249,12 @@ RETURN d.title, score;
 - `vector.hnsw.*` makes it approximate: a graph of all token vectors finds the
   `max(4 × k, 200)` nearest of each query vector, and the entities they belong to are
   scored (exactly). An entity whose vectors are each a little less near can be missed. The
-  graph is built on the first query and kept current by commits, but not saved to a file:
-  it is built again after a restart.
+  graph is built on the first query, kept current by commits, and saved to a file as the
+  graph of a dense HNSW index is ([after a restart](#approximate-indexes-hnsw), same rules:
+  `hnsw-<hash>.graph`, graphs of fewer than 1,000 token vectors are not saved). An entity
+  whose vectors are not all in the file as they are in the store has its vectors inserted
+  anew; a file that is damaged, of another index, or out of date by more than one in eight
+  of its vectors is ignored and the graph built.
 - Takes no `vector.similarity_function`: MaxSim compares by dot products (bge-m3's vectors
   have unit length, so they are cosines).
 
@@ -307,5 +311,5 @@ This is how an exact index works; for HNSW, see above.
 - Building a relationship vector index scans all relationships.
 - The Neo4j 2025 `VECTOR` value type, vector indexes on several labels, and `SEARCH` on
   full-text indexes are not supported.
-- The graph of an approximate multi-vector index is not saved to a file, and there is no
-  token pruning or compression of its vectors (as PLAID has): it keeps every token vector.
+- A multi-vector index has no token pruning or compression of its vectors (as PLAID has):
+  it keeps every token vector.

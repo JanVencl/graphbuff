@@ -49,6 +49,11 @@ the same notes.
   embedding line with `device = "gpu"`. The embedding models' GPU is now set up at startup,
   so a machine without one stops the server with an error instead of failing the first
   `vector.embed`.
+- The graph of an approximate multi-vector index (`vector.type: 'multi'` with
+  `vector.hnsw.*`) is saved to a file in the database's directory, as dense HNSW graphs
+  are, so the first query after a restart loads it instead of building it again. A file
+  that is missing, damaged or out of date is ignored and the graph built. See
+  [Sparse and multi-vector indexes](docs/Vectors.md#sparse-and-multi-vector-indexes).
 
 ## 0.6.0 — 2026-11-27
 
