@@ -61,6 +61,10 @@ the same notes.
 
 ### Changed
 
+- Gzip files for `LOAD CSV` and bulk import are decompressed with the `flate2` crate
+  (pure Rust, also in the browser build) instead of the engine's own decoder. Files read
+  as before, several members and trailing zero bytes included; a file whose header sets
+  reserved flags is now refused, as RFC 1952 says.
 - The server logs the GPU adapter it uses at startup: `queries: graph kernels on the GPU
   (wgpu, AMD Radeon RX 5700 XT (Vulkan))` with `gpu = true`, and `device: gpu (…)` in the
   embedding line with `device = "gpu"`. The embedding models' GPU is now set up at startup,

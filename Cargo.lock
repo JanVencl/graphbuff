@@ -3368,6 +3368,7 @@ dependencies = [
 name = "graphbuff"
 version = "0.6.0"
 dependencies = [
+ "flate2",
  "graphbuff-core",
  "graphbuff-cypher",
  "graphbuff-gpu",
