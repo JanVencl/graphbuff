@@ -1,0 +1,332 @@
+//! Values between PackStream and the engine: result encoding by protocol version, decoding of parameters.
+
+use super::*;
+
+/// Encodes result values for one protocol version.
+pub(super) struct Encoder {
+    /// Bolt 5: nodes and relationships carry string element ids too.
+    pub(super) element_ids: bool,
+    /// Date-times as UTC instants (`I`), not local seconds (`F`).
+    pub(super) utc: bool,
+}
+
+pub(super) fn structure(tag: u8, fields: Vec<PackValue>) -> PackValue {
+    PackValue::Struct { tag, fields }
+}
+
+impl Encoder {
+    pub(super) fn result(&self, v: &ResultValue) -> PackValue {
+        match v {
+            ResultValue::Null => PackValue::Null,
+            ResultValue::Bool(b) => PackValue::Bool(*b),
+            ResultValue::Int(i) => PackValue::Int(*i),
+            ResultValue::Float(f) => PackValue::Float(*f),
+            ResultValue::String(s) => PackValue::String(s.clone()),
+            ResultValue::List(items) => PackValue::List(items.iter().map(|x| self.result(x)).collect()),
+            ResultValue::Map(m) => PackValue::Map(m.iter().map(|(k, x)| (k.clone(), self.result(x))).collect()),
+            ResultValue::Node(n) => self.node(n),
+            ResultValue::Relationship(r) => self.relationship(r),
+            ResultValue::Path(p) => self.path(p),
+            ResultValue::Temporal(t) => self.temporal(t),
+            ResultValue::Point(p) => point(p),
+        }
+    }
+
+    pub(super) fn value(&self, v: &Value) -> PackValue {
+        match v {
+            Value::Null => PackValue::Null,
+            Value::Bool(b) => PackValue::Bool(*b),
+            Value::Int(i) => PackValue::Int(*i),
+            Value::Float(f) => PackValue::Float(*f),
+            Value::String(s) => PackValue::String(s.clone()),
+            Value::List(items) => PackValue::List(items.iter().map(|x| self.value(x)).collect()),
+            Value::Map(m) => self.props(m),
+            Value::Temporal(t) => self.temporal(t),
+            Value::Point(p) => point(p),
+            // Not storable as properties, so never part of a materialized result's.
+            Value::Node(_) | Value::Rel(_) | Value::Path(_) => PackValue::Null,
+        }
+    }
+
+    pub(super) fn props(&self, m: &BTreeMap<String, Value>) -> PackValue {
+        PackValue::Map(m.iter().map(|(k, x)| (k.clone(), self.value(x))).collect())
+    }
+
+    pub(super) fn node(&self, n: &NodeData) -> PackValue {
+        let mut fields = vec![
+            PackValue::Int(n.id.0 as i64),
+            PackValue::List(n.labels.iter().cloned().map(PackValue::String).collect()),
+            self.props(&n.properties),
+        ];
+        if self.element_ids {
+            fields.push(PackValue::String(node_element_id(n.id.0)));
+        }
+        structure(NODE, fields)
+    }
+
+    pub(super) fn relationship(&self, r: &RelData) -> PackValue {
+        let mut fields = vec![
+            PackValue::Int(r.id.0 as i64),
+            PackValue::Int(r.start.0 as i64),
+            PackValue::Int(r.end.0 as i64),
+            PackValue::String(r.rel_type.clone()),
+            self.props(&r.properties),
+        ];
+        if self.element_ids {
+            fields.push(PackValue::String(rel_element_id(r.id.0)));
+            fields.push(PackValue::String(node_element_id(r.start.0)));
+            fields.push(PackValue::String(node_element_id(r.end.0)));
+        }
+        structure(RELATIONSHIP, fields)
+    }
+
+    /// A path as its distinct nodes, distinct relationships (without endpoints) and a
+    /// sequence of indices: for each step, the relationship (1-based, negative when
+    /// walked against its direction) and the node it leads to.
+    pub(super) fn path(&self, p: &PathData) -> PackValue {
+        let mut nodes: Vec<&NodeData> = Vec::new();
+        let mut rels: Vec<&RelData> = Vec::new();
+        let mut indices = Vec::new();
+        if let Some(first) = p.nodes.first() {
+            nodes.push(first);
+        }
+        for (i, r) in p.relationships.iter().enumerate() {
+            let (Some(from), Some(to)) = (p.nodes.get(i), p.nodes.get(i + 1)) else {
+                break;
+            };
+            let ri = match rels.iter().position(|x| x.id == r.id) {
+                Some(k) => k as i64 + 1,
+                None => {
+                    rels.push(r);
+                    rels.len() as i64
+                }
+            };
+            let forward = r.start == from.id && r.end == to.id;
+            indices.push(PackValue::Int(if forward { ri } else { -ri }));
+            let ni = match nodes.iter().position(|m| m.id == to.id) {
+                Some(k) => k as i64,
+                None => {
+                    nodes.push(to);
+                    nodes.len() as i64 - 1
+                }
+            };
+            indices.push(PackValue::Int(ni));
+        }
+        let rels = rels
+            .into_iter()
+            .map(|r| {
+                let mut fields = vec![
+                    PackValue::Int(r.id.0 as i64),
+                    PackValue::String(r.rel_type.clone()),
+                    self.props(&r.properties),
+                ];
+                if self.element_ids {
+                    fields.push(PackValue::String(rel_element_id(r.id.0)));
+                }
+                structure(UNBOUND_RELATIONSHIP, fields)
+            })
+            .collect();
+        structure(
+            PATH,
+            vec![
+                PackValue::List(nodes.into_iter().map(|n| self.node(n)).collect()),
+                PackValue::List(rels),
+                PackValue::List(indices),
+            ],
+        )
+    }
+
+    pub(super) fn temporal(&self, t: &Temporal) -> PackValue {
+        let split = |ns: i128| {
+            (
+                PackValue::Int(ns.div_euclid(NANOS_PER_SECOND as i128) as i64),
+                PackValue::Int(ns.rem_euclid(NANOS_PER_SECOND as i128) as i64),
+            )
+        };
+        let local = |days: i64, nanos: i64| days as i128 * NANOS_PER_DAY as i128 + nanos as i128;
+        match *t {
+            Temporal::Date(d) => structure(DATE, vec![PackValue::Int(d)]),
+            Temporal::LocalTime(n) => structure(LOCAL_TIME, vec![PackValue::Int(n)]),
+            Temporal::Time { nanos, offset } => {
+                structure(TIME, vec![PackValue::Int(nanos), PackValue::Int(offset as i64)])
+            }
+            Temporal::LocalDateTime { days, nanos } => {
+                let (s, n) = split(local(days, nanos));
+                structure(LOCAL_DATE_TIME, vec![s, n])
+            }
+            Temporal::DateTime { days, nanos, offset, zone: Some(z) } => {
+                let mut ns = local(days, nanos);
+                let tag = if self.utc {
+                    ns -= offset as i128 * NANOS_PER_SECOND as i128;
+                    DATE_TIME_ZONE_ID
+                } else {
+                    DATE_TIME_ZONE_ID_LEGACY
+                };
+                let (s, n) = split(ns);
+                structure(tag, vec![s, n, PackValue::str(z.name())])
+            }
+            Temporal::DateTime { days, nanos, offset, zone: None } => {
+                let mut ns = local(days, nanos);
+                let tag = if self.utc {
+                    ns -= offset as i128 * NANOS_PER_SECOND as i128;
+                    DATE_TIME
+                } else {
+                    DATE_TIME_LEGACY
+                };
+                let (s, n) = split(ns);
+                structure(tag, vec![s, n, PackValue::Int(offset as i64)])
+            }
+            Temporal::Duration(d) => structure(
+                DURATION,
+                vec![
+                    PackValue::Int(d.months),
+                    PackValue::Int(d.days),
+                    PackValue::Int(d.seconds),
+                    PackValue::Int(d.nanos as i64),
+                ],
+            ),
+        }
+    }
+}
+
+pub(super) fn point(p: &Point) -> PackValue {
+    let mut fields = vec![PackValue::Int(p.crs().srid())];
+    fields.extend(p.coords().iter().map(|c| PackValue::Float(*c)));
+    structure(if fields.len() == 4 { POINT_3D } else { POINT_2D }, fields)
+}
+
+/// A parameter value sent by a client.
+pub(super) fn to_value(v: PackValue) -> Result<Value, Failure> {
+    Ok(match v {
+        PackValue::Null => Value::Null,
+        PackValue::Bool(b) => Value::Bool(b),
+        PackValue::Int(i) => Value::Int(i),
+        PackValue::Float(f) => Value::Float(f),
+        PackValue::String(s) => Value::String(s),
+        PackValue::Bytes(_) => {
+            return Err(Failure::new(NOT_SUPPORTED, "byte array parameters are not supported"));
+        }
+        PackValue::List(items) => Value::List(items.into_iter().map(to_value).collect::<Result<_, _>>()?),
+        PackValue::Map(m) => Value::Map(
+            m.into_iter()
+                .map(|(k, x)| Ok((k, to_value(x)?)))
+                .collect::<Result<_, Failure>>()?,
+        ),
+        PackValue::Struct { tag, fields } => structure_value(tag, &fields)?,
+    })
+}
+
+pub(super) fn structure_value(tag: u8, fields: &[PackValue]) -> Result<Value, Failure> {
+    let bad = |what: &str| Failure::new(TYPE_ERROR, format!("invalid {what} parameter"));
+    let ints = |n: usize, what: &str| -> Result<Vec<i64>, Failure> {
+        if fields.len() != n {
+            return Err(bad(what));
+        }
+        fields
+            .iter()
+            .map(|f| match f {
+                PackValue::Int(i) => Ok(*i),
+                _ => Err(bad(what)),
+            })
+            .collect()
+    };
+    let check_offset = |o: i64, what: &str| -> Result<i32, Failure> {
+        if o.abs() <= 18 * 3600 { Ok(o as i32) } else { Err(bad(what)) }
+    };
+    // Days and time of day from nanoseconds since the epoch, with the year in range.
+    let local = |ns: i128, what: &str| -> Result<(i64, i64), Failure> {
+        let days = i64::try_from(ns.div_euclid(NANOS_PER_DAY as i128)).map_err(|_| bad(what))?;
+        check_days(days).ok_or_else(|| bad(what))?;
+        Ok((days, ns.rem_euclid(NANOS_PER_DAY as i128) as i64))
+    };
+    let epoch = |s: i64, n: i64| s as i128 * NANOS_PER_SECOND as i128 + n as i128;
+    let t = match tag {
+        DATE => {
+            let v = ints(1, "date")?;
+            Temporal::Date(check_days(v[0]).ok_or_else(|| bad("date"))?)
+        }
+        LOCAL_TIME => {
+            let v = ints(1, "local time")?;
+            Temporal::LocalTime(time_of_day(v[0]).ok_or_else(|| bad("local time"))?)
+        }
+        TIME => {
+            let v = ints(2, "time")?;
+            Temporal::Time {
+                nanos: time_of_day(v[0]).ok_or_else(|| bad("time"))?,
+                offset: check_offset(v[1], "time")?,
+            }
+        }
+        LOCAL_DATE_TIME => {
+            let v = ints(2, "local date-time")?;
+            let (days, nanos) = local(epoch(v[0], v[1]), "local date-time")?;
+            Temporal::LocalDateTime { days, nanos }
+        }
+        DATE_TIME | DATE_TIME_LEGACY => {
+            let v = ints(3, "date-time")?;
+            let offset = check_offset(v[2], "date-time")?;
+            let mut ns = epoch(v[0], v[1]);
+            if tag == DATE_TIME {
+                ns += offset as i128 * NANOS_PER_SECOND as i128; // UTC to local
+            }
+            let (days, nanos) = local(ns, "date-time")?;
+            Temporal::DateTime { days, nanos, offset, zone: None }
+        }
+        DURATION => {
+            let v = ints(4, "duration")?;
+            let d = temporal::Duration::from_nanos(v[0], v[1], epoch(v[2], v[3])).map_err(|_| bad("duration"))?;
+            Temporal::Duration(d)
+        }
+        DATE_TIME_ZONE_ID | DATE_TIME_ZONE_ID_LEGACY => {
+            let (Some(PackValue::Int(s)), Some(PackValue::Int(n)), Some(PackValue::String(name)), 3) =
+                (fields.first(), fields.get(1), fields.get(2), fields.len())
+            else {
+                return Err(bad("date-time"));
+            };
+            let zone = graphbuff::Tz::find(name)
+                .ok_or_else(|| Failure::new(TYPE_ERROR, format!("unknown time zone `{name}`")))?;
+            let ns = epoch(*s, *n);
+            if tag == DATE_TIME_ZONE_ID {
+                Temporal::at_instant_in(ns, zone).map_err(|_| bad("date-time"))?
+            } else {
+                let (days, nanos) = local(ns, "date-time")?;
+                Temporal::in_zone(days, nanos, zone, None).map_err(|_| bad("date-time"))?
+            }
+        }
+        POINT_2D | POINT_3D => {
+            let dims = if tag == POINT_2D { 2 } else { 3 };
+            let (Some(PackValue::Int(srid)), coords) = (fields.first(), &fields[1.min(fields.len())..]) else {
+                return Err(bad("point"));
+            };
+            let coords: Vec<f64> = coords
+                .iter()
+                .map(|c| match c {
+                    PackValue::Float(f) => Ok(*f),
+                    PackValue::Int(i) => Ok(*i as f64),
+                    _ => Err(bad("point")),
+                })
+                .collect::<Result<_, _>>()?;
+            let crs = Crs::from_srid(*srid).filter(|c| c.dims() == dims).ok_or_else(|| bad("point"))?;
+            if coords.len() != dims {
+                return Err(bad("point"));
+            }
+            let p = Point::new(crs, &coords).map_err(|e| Failure::from_error(&e))?;
+            return Ok(Value::Point(p));
+        }
+        NODE | RELATIONSHIP | UNBOUND_RELATIONSHIP | PATH => {
+            return Err(Failure::new(TYPE_ERROR, "nodes, relationships and paths cannot be parameters"));
+        }
+        other => return Err(Failure::new(TYPE_ERROR, format!("unknown structure 0x{other:02X} in the parameters"))),
+    };
+    Ok(Value::Temporal(t))
+}
+
+pub(super) fn time_of_day(nanos: i64) -> Option<i64> {
+    (0..NANOS_PER_DAY).contains(&nanos).then_some(nanos)
+}
+
+/// `days` if its year is within the supported range.
+pub(super) fn check_days(days: i64) -> Option<i64> {
+    let lowest = temporal::days_from_civil(-temporal::MAX_YEAR, 1, 1);
+    let highest = temporal::days_from_civil(temporal::MAX_YEAR, 12, 31);
+    (lowest..=highest).contains(&days).then_some(days)
+}
