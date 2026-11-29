@@ -350,8 +350,22 @@ some.
 
 **Cost**: building assigns every token vector to its nearest centroid, `tokens × centroids
 × dimensions` multiplications (on all cores); a million bge-m3 tokens and 2,048 centroids
-should take minutes (an estimate from the multiplications, not measured). Set fewer `centroids` for a faster build and coarser cells. Nothing is
-saved to a file: the index is built again on its first query after a restart.
+should take minutes (an estimate from the multiplications, not measured). Set fewer
+`centroids` for a faster build and coarser cells.
+
+**After a restart**, the index need not be trained again: hybrid and persistent databases
+keep its centroids in a file in the database's directory, `plaid-<hash>.cells`, as they keep
+the graphs of HNSW indexes, and save it at the same times (on the query that built it, once
+enough commits changed it, and on close; not for fewer than 1,000 token vectors). The file
+holds the centroids and residual values and, for each token vector, its centroid and a hash
+of what it was kept as, but not the vectors or their codes: those are made again from the
+vectors read from the store, a pass over them as for an exact index (18 bytes per token
+vector on disk, whatever the dimensions). A vector whose codes then hash as saved
+keeps its centroid; one changed or added since is assigned its nearest again, so the file
+of an earlier or later state (a crash, a restored backup) is still used. A file that is
+damaged, of another index, or out of date by more than one in eight of the vectors, or one
+the index has outgrown (twice the vectors it was trained on), is ignored and the index
+built and saved again.
 
 0.6, and builds from before compression was added, cannot open a store with a compressed
 index (they refuse its definition); one without compression is stored as before.
@@ -396,4 +410,4 @@ This is how an exact index works; for HNSW, see above.
 - The Neo4j 2025 `VECTOR` value type, vector indexes on several labels, and `SEARCH` on
   full-text indexes are not supported.
 - A multi-vector index has no token pruning: it keeps every token vector (compressed, with
-  `vector.compression.*`). A compressed index is not saved to a file.
+  `vector.compression.*`).

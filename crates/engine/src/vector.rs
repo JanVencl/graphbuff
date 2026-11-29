@@ -1079,11 +1079,14 @@ pub(crate) const MIN_SAVED: usize = 1000;
 pub(crate) const SAVE_EDITS: u64 = 1000;
 pub(crate) const SAVE_SHARE: u64 = 10;
 
-/// Whether `name` is a file that graphs are saved in, or written to before.
+/// Whether `name` is a file that graphs (or the centroids of a compressed multi-vector
+/// index) are saved in, or written to before.
 pub(crate) fn is_graph_file(name: &str) -> bool {
-    name.strip_prefix("hnsw-").is_some_and(|rest| {
-        rest.strip_suffix(".graph").or(rest.strip_suffix(".tmp")).is_some_and(|hash| {
-            hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    [("hnsw-", ".graph"), ("plaid-", ".cells")].into_iter().any(|(prefix, suffix)| {
+        name.strip_prefix(prefix).is_some_and(|rest| {
+            rest.strip_suffix(suffix).or(rest.strip_suffix(".tmp")).is_some_and(|hash| {
+                hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            })
         })
     })
 }
@@ -1129,15 +1132,20 @@ impl Cached for VectorIndex {
     }
 
     /// `hnsw-<hash of the index's name>.graph` for an approximate index, dense or
-    /// multi-vector.
+    /// multi-vector; `plaid-<hash>.cells` for a compressed multi-vector index.
     fn file_name(def: &IndexDef) -> Option<String> {
-        let (IndexKind::Vector { hnsw: Some(_), .. } | IndexKind::MultiVector { hnsw: Some(_), .. }) = def.kind else {
-            return None;
+        let prefix = match def.kind {
+            IndexKind::Vector { hnsw: Some(_), .. } | IndexKind::MultiVector { hnsw: Some(_), .. } => "hnsw",
+            IndexKind::MultiVector { compression: Some(_), .. } => "plaid",
+            _ => return None,
         };
         // FNV-1a. (Another index with the same hash would only make both graphs be built:
         // the file says which index it is of.)
         let hash = def.name.bytes().fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3));
-        Some(format!("hnsw-{hash:016x}.graph"))
+        Some(match prefix {
+            "hnsw" => format!("hnsw-{hash:016x}.graph"),
+            _ => format!("plaid-{hash:016x}.cells"),
+        })
     }
 
     fn load(

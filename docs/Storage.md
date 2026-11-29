@@ -60,7 +60,9 @@ the store refuses further writes until it is reopened.
 ```
 
 Directories of hybrid and persistent stores also hold the saved graphs of HNSW vector
-indexes, `hnsw-<hash>.graph` ([Vector search](Vectors.md#approximate-indexes-hnsw)), which
+indexes, `hnsw-<hash>.graph` ([Vector search](Vectors.md#approximate-indexes-hnsw)), and
+the saved centroids of compressed multi-vector indexes, `plaid-<hash>.cells`
+([Compressed multi-vector indexes](Vectors.md#compressed-multi-vector-indexes-plaid)), which
 the stores themselves do not use.
 
 All page access goes through an LRU **page cache** (`persistent/pager.rs`). Pages changed

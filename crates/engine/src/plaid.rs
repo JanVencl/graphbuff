@@ -11,6 +11,8 @@
 
 use graphbuff_core::Result;
 
+pub(crate) mod file;
+
 /// The centroids and residual values of a compressed index.
 #[derive(Debug)]
 pub(crate) struct Codebook {
@@ -236,6 +238,13 @@ impl Codebook {
             .collect();
         let cutoffs = weights.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect();
         Ok(Codebook { d, bits, centroids, weights, cutoffs })
+    }
+
+    /// A codebook of `centroids` (unit length, `d` each) and `weights` (`2^bits`,
+    /// ascending), as [`file`] keeps them.
+    pub(crate) fn from_parts(d: usize, bits: u8, centroids: Vec<f32>, weights: Vec<f32>) -> Codebook {
+        let cutoffs = weights.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect();
+        Codebook { d, bits, centroids, weights, cutoffs }
     }
 
     pub(crate) fn len(&self) -> usize {

@@ -5,7 +5,8 @@
 //! query vector, and scores those entities. That graph is kept in a file, as the graph of a
 //! dense approximate index is (see `hnsw/file.rs`). A compressed one keeps each token
 //! vector as a centroid and a few bits per dimension (see `plaid.rs`), and takes
-//! candidates from the centroids nearest to each query vector.
+//! candidates from the centroids nearest to each query vector; its centroids, and which
+//! token vector has which, are kept in a file too (see `plaid/file.rs`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
@@ -19,7 +20,7 @@ use graphbuff_core::{
 
 use crate::filter_column::{FilterColumn, Predicate, Selection};
 use crate::hnsw::{Bounds, Graph, Loaded, Metric};
-use crate::plaid::{Codebook, assign, auto_centroids};
+use crate::plaid::{Codebook, assign, auto_centroids, file as cells_file};
 use crate::procedures::ProcedureContext;
 use crate::vector::{
     FREE, LOAD_DROPPED_SHARE, MIN_SAVED, Method, Nearest, SAVE_EDITS, SAVE_SHARE, SUBSET_ROWS, SUBSET_SHARE, VectorIndex,
@@ -395,6 +396,7 @@ impl MultiIndex {
                     };
                     let centroid = assigned.next().unwrap_or_else(|| assign(c.book.centroids(), d, &unit)[0]);
                     mine.push(c.insert(slot, &unit, norm, centroid));
+                    self.edits += 1;
                 }
             }
         }
@@ -433,6 +435,7 @@ impl MultiIndex {
                 for r in mine {
                     c.owner[r as usize] = NONE;
                     c.free.push(r);
+                    self.edits += 1;
                     gone.entry(c.centroid[r as usize]).or_default().insert(r);
                 }
                 for (centroid, rows) in gone {
@@ -555,6 +558,35 @@ impl MultiIndex {
         key.into_bytes()
     }
 
+    /// What the saved centroids of compressed index `def` must be of.
+    fn cells_key(def: &IndexDef) -> Vec<u8> {
+        let IndexKind::MultiVector { dimensions, compression: Some(c), .. } = def.kind else {
+            unreachable!("a compressed index")
+        };
+        let mut key = format!("plaid|{}|{dimensions}|{}|{}", def.entity.text(), c.bits, c.centroids);
+        for s in [&def.name, &def.label, &def.properties[0]] {
+            key += &format!("|{}:{s}", s.len());
+        }
+        key.into_bytes()
+    }
+
+    /// The rows of a compressed index as its file keeps them: the token key ([`node_key`]),
+    /// the centroid and [`row_hash`](cells_file::row_hash) of each; `None` if a key does
+    /// not fit.
+    fn saved_rows(&self) -> Option<Vec<(u64, u16, u64)>> {
+        let Tokens::Compressed(c) = &self.tokens else { return None };
+        let width = c.book.code_bytes();
+        let mut rows = Vec::with_capacity(c.live());
+        for (slot, mine) in self.vectors_of.iter().enumerate() {
+            for (token, &r) in mine.iter().enumerate() {
+                let r = r as usize;
+                let hash = cells_file::row_hash(c.norms[r], &c.codes[r * width..(r + 1) * width]);
+                rows.push((node_key(self.ids[slot], token)?, c.centroid[r], hash));
+            }
+        }
+        Some(rows)
+    }
+
     /// The saved number of each graph node ([`node_key`]); `None` if one does not fit.
     fn node_keys(&self) -> Option<Vec<u64>> {
         let Tokens::Graph { graph, .. } = &self.tokens else { return None };
@@ -568,12 +600,23 @@ impl MultiIndex {
         Some(keys)
     }
 
-    /// Writes the graph of an approximate index to `file`; removes the file instead if the
-    /// graph is too small to be worth it, or cannot be saved.
+    /// Writes the graph of an approximate index, or the centroids of a compressed one, to
+    /// `file`; removes the file instead if the index is too small to be worth it, or
+    /// cannot be saved.
     pub fn save(&self, file: &Path) -> io::Result<()> {
-        let Tokens::Graph { graph, .. } = &self.tokens else { return Ok(()) };
-        match self.node_keys().filter(|_| graph.live() >= MIN_SAVED) {
-            Some(keys) => graph.save(file, &MultiIndex::key(&self.def), &keys),
+        let saved = match &self.tokens {
+            Tokens::Flat { .. } => return Ok(()),
+            Tokens::Graph { graph, .. } => self
+                .node_keys()
+                .filter(|_| graph.live() >= MIN_SAVED)
+                .map(|keys| graph.save(file, &MultiIndex::key(&self.def), &keys)),
+            Tokens::Compressed(c) => self
+                .saved_rows()
+                .filter(|_| c.live() >= MIN_SAVED)
+                .map(|rows| cells_file::save(file, &MultiIndex::cells_key(&self.def), &c.book, c.trained as u64, &rows)),
+        };
+        match saved {
+            Some(written) => written,
             None => match std::fs::remove_file(file) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
                 _ => Ok(()),
@@ -588,7 +631,8 @@ impl MultiIndex {
     pub fn save_due(&self, unsaved: u64) -> bool {
         match &self.tokens {
             Tokens::Graph { graph, .. } => unsaved >= SAVE_EDITS.max(graph.live() as u64 / SAVE_SHARE),
-            Tokens::Flat { .. } | Tokens::Compressed(_) => false,
+            Tokens::Compressed(c) => unsaved >= SAVE_EDITS.max(c.live() as u64 / SAVE_SHARE),
+            Tokens::Flat { .. } => false,
         }
     }
 
@@ -602,10 +646,13 @@ impl MultiIndex {
         def: &IndexDef,
         interrupt: &dyn Fn() -> Result<()>,
     ) -> Result<Option<MultiIndex>> {
-        let IndexKind::MultiVector { hnsw: Some(h), .. } = def.kind else { return Ok(None) };
         if !file.is_file() {
             return Ok(None);
         }
+        if let IndexKind::MultiVector { compression: Some(c), .. } = def.kind {
+            return MultiIndex::load_compressed(file, store, def, c.bits, interrupt);
+        }
+        let IndexKind::MultiVector { hnsw: Some(h), .. } = def.kind else { return Ok(None) };
         let d = dimensions(def);
         let docs = read_docs(store, def, interrupt)?;
         // The directions and norms of each entity's vectors that are not zero, and whether
@@ -690,6 +737,77 @@ impl MultiIndex {
             }
             ix.add(id, doc, &mut writes, &mut std::iter::empty());
         }
+        Ok(Some(ix))
+    }
+
+    /// The contents of compressed index `def` in `store`, with the centroids saved in
+    /// `file`: each token vector is kept against the centroid the file gives it if it is
+    /// kept as it was (the same norm and codes), and assigned its nearest otherwise. `None`
+    /// if there are no centroids of the index, or more than one in eight of its vectors
+    /// would be assigned anew, or it has outgrown them (it would train them again).
+    fn load_compressed(
+        file: &Path,
+        store: &dyn GraphStore,
+        def: &IndexDef,
+        bits: u8,
+        interrupt: &dyn Fn() -> Result<()>,
+    ) -> Result<Option<MultiIndex>> {
+        let d = dimensions(def);
+        let Some(saved) = cells_file::load(file, &MultiIndex::cells_key(def), d, bits) else { return Ok(None) };
+        let docs = read_docs(store, def, interrupt)?;
+        interrupt()?;
+        let book = saved.book;
+        let width = book.code_bytes();
+        // The centroid of each vector that is not zero, in order; `None` for one assigned anew.
+        let mut assigned: Vec<Option<u16>> = Vec::new();
+        let mut again: Vec<f32> = Vec::new();
+        let mut codes = Vec::with_capacity(width);
+        for (n, (id, doc)) in docs.iter().enumerate() {
+            if n % 256 == 255 {
+                interrupt()?;
+            }
+            for (token, (unit, norm)) in doc.vectors.chunks_exact(d).filter_map(direction).enumerate() {
+                let kept = node_key(*id, token).and_then(|key| saved.rows.get(&key)).filter(|(c, hash)| {
+                    codes.clear();
+                    book.encode(&unit, *c, &mut codes);
+                    cells_file::row_hash(norm as f32, &codes) == *hash
+                });
+                match kept {
+                    Some((c, _)) => assigned.push(Some(*c)),
+                    None => {
+                        assigned.push(None);
+                        again.extend_from_slice(&unit);
+                    }
+                }
+            }
+        }
+        let live = assigned.len();
+        let dropped = again.len() / d;
+        let outgrown = live > 64 && live as u64 > 2 * saved.trained;
+        if book.len() == 0 || outgrown || (dropped > 64 && dropped > live / LOAD_DROPPED_SHARE) {
+            return Ok(None);
+        }
+        let mut nearest = assign(book.centroids(), d, &again).into_iter();
+        let mut assigned = assigned.into_iter().map(|c| c.unwrap_or_else(|| nearest.next().expect("assigned anew")));
+        let mut ix = MultiIndex {
+            def: def.clone(),
+            ids: Vec::new(),
+            slot_of: HashMap::new(),
+            vectors_of: Vec::new(),
+            filters: filter_columns(def),
+            dead: 0,
+            tokens: Tokens::Compressed(Box::new(Compressed::new(book, saved.trained as usize))),
+            edits: 0,
+        };
+        let mut writes = BTreeMap::new();
+        for (n, (id, doc)) in docs.into_iter().enumerate() {
+            if n % 256 == 255 {
+                interrupt()?;
+            }
+            ix.add(id, doc, &mut writes, &mut assigned);
+        }
+        // Changes the file does not have.
+        ix.edits = dropped as u64;
         Ok(Some(ix))
     }
 

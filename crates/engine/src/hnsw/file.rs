@@ -18,6 +18,9 @@
 //!
 //! `key` says what index the graph is of. Numbers are little-endian. A file that is not
 //! exactly as expected is ignored.
+//!
+//! The hash, writer, reader and [`save_atomically`] are also those of the centroids of a
+//! compressed multi-vector index (`plaid/file.rs`).
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -34,19 +37,19 @@ const DELETED: u64 = u64::MAX;
 /// A 64-bit hash of `bytes`, taken eight at a time. Each step is a bijection of the state,
 /// so a change within eight bytes always changes the hash.
 #[derive(Clone, Copy)]
-struct Hash(u64);
+pub(crate) struct Hash(u64);
 
 impl Hash {
-    fn new() -> Hash {
+    pub(crate) fn new() -> Hash {
         Hash(0x9E37_79B9_7F4A_7C15)
     }
 
-    fn word(&mut self, w: u64) {
+    pub(crate) fn word(&mut self, w: u64) {
         self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(0x517C_C1B7_2722_0A95);
     }
 
     /// Adds `bytes`; only the last call may have a length that is no multiple of eight.
-    fn bytes(&mut self, bytes: &[u8]) {
+    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
         let (words, rest) = bytes.as_chunks::<8>();
         for w in words {
             self.word(u64::from_le_bytes(*w));
@@ -58,7 +61,7 @@ impl Hash {
         }
     }
 
-    fn finish(mut self, len: u64) -> u64 {
+    pub(crate) fn finish(mut self, len: u64) -> u64 {
         self.word(len);
         self.0 ^ (self.0 >> 32)
     }
@@ -78,7 +81,7 @@ fn vector_hash(v: &[f32]) -> u64 {
 }
 
 /// Writes to a file through a buffer, hashing what it writes.
-struct Writer {
+pub(crate) struct Writer {
     file: File,
     buf: Vec<u8>,
     hash: Hash,
@@ -89,7 +92,18 @@ impl Writer {
     /// A multiple of eight.
     const BUFFER: usize = 1 << 16;
 
-    fn bytes(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+    fn new(file: File) -> Writer {
+        Writer { file, buf: Vec::with_capacity(Writer::BUFFER), hash: Hash::new(), len: 0 }
+    }
+
+    /// Writes what is left and then the checksum of everything.
+    fn finish(mut self) -> io::Result<()> {
+        self.flush()?;
+        let checksum = self.hash.finish(self.len);
+        self.file.write_all(&checksum.to_le_bytes())
+    }
+
+    pub(crate) fn bytes(&mut self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
             let n = bytes.len().min(Self::BUFFER - self.buf.len());
             self.buf.extend_from_slice(&bytes[..n]);
@@ -109,41 +123,85 @@ impl Writer {
         Ok(())
     }
 
-    fn u32(&mut self, v: u32) -> io::Result<()> {
+    pub(crate) fn u16(&mut self, v: u16) -> io::Result<()> {
         self.bytes(&v.to_le_bytes())
     }
 
-    fn u64(&mut self, v: u64) -> io::Result<()> {
+    pub(crate) fn u32(&mut self, v: u32) -> io::Result<()> {
+        self.bytes(&v.to_le_bytes())
+    }
+
+    pub(crate) fn u64(&mut self, v: u64) -> io::Result<()> {
         self.bytes(&v.to_le_bytes())
     }
 }
 
+/// Writes `path` with `write`, ending with the checksum: in full to a `.tmp` file next to
+/// it, which then takes its place. It need not be on disk for certain: a file cut short or
+/// damaged is ignored.
+pub(crate) fn save_atomically(path: &Path, write: impl FnOnce(&mut Writer) -> io::Result<()>) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let written = File::create(&tmp)
+        .and_then(|file| {
+            let mut w = Writer::new(file);
+            write(&mut w)?;
+            w.finish()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// The contents of file `path` without their checksum, if they have the right one.
+pub(crate) fn read_checked(path: &Path) -> Option<Vec<u8>> {
+    let mut bytes = std::fs::read(path).ok()?;
+    let at = bytes.len().checked_sub(8)?;
+    let mut hash = Hash::new();
+    hash.bytes(&bytes[..at]);
+    if hash.finish(at as u64).to_le_bytes() != bytes[at..] {
+        return None;
+    }
+    bytes.truncate(at);
+    Some(bytes)
+}
+
 /// Reads values from the bytes of a file; `None` at its end.
-struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn bytes(&mut self, n: usize) -> Option<&'a [u8]> {
+    pub(crate) fn bytes(&mut self, n: usize) -> Option<&'a [u8]> {
         let (head, rest) = self.0.split_at_checked(n)?;
         self.0 = rest;
         Some(head)
     }
 
-    fn u8(&mut self) -> Option<u8> {
+    pub(crate) fn u8(&mut self) -> Option<u8> {
         Some(self.bytes(1)?[0])
     }
 
-    fn u32(&mut self) -> Option<u32> {
+    pub(crate) fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.bytes(2)?.try_into().ok()?))
+    }
+
+    pub(crate) fn u32(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.bytes(4)?.try_into().ok()?))
     }
 
-    fn u64(&mut self) -> Option<u64> {
+    pub(crate) fn u64(&mut self) -> Option<u64> {
         Some(u64::from_le_bytes(self.bytes(8)?.try_into().ok()?))
     }
 
     /// A count of things of at least `size` bytes each, all of which must still be there.
-    fn count(&mut self, n: u64, size: usize) -> Option<usize> {
+    pub(crate) fn count(&mut self, n: u64, size: usize) -> Option<usize> {
         let n = usize::try_from(n).ok()?;
         (n.checked_mul(size)? <= self.0.len()).then_some(n)
+    }
+
+    /// Whether everything was read.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 
@@ -161,20 +219,11 @@ impl Graph {
     /// Writes the graph, whose slots are of the entities `ids`, into `path`. `key` says
     /// what index it is of.
     pub fn save(&self, path: &Path, key: &[u8], ids: &[u64]) -> io::Result<()> {
-        // Written in full before it takes the place of the file before it. It need not be
-        // on disk for certain: a file cut short or damaged is ignored.
-        let tmp = path.with_extension("tmp");
-        let written = self.write(&tmp, key, ids).and_then(|()| std::fs::rename(&tmp, path));
-        if written.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        written
+        save_atomically(path, |w| self.write(w, key, ids))
     }
 
-    fn write(&self, path: &Path, key: &[u8], ids: &[u64]) -> io::Result<()> {
+    fn write(&self, w: &mut Writer, key: &[u8], ids: &[u64]) -> io::Result<()> {
         debug_assert_eq!(ids.len(), self.slots());
-        let mut w =
-            Writer { file: File::create(path)?, buf: Vec::with_capacity(Writer::BUFFER), hash: Hash::new(), len: 0 };
         w.bytes(MAGIC)?;
         w.u32(key.len() as u32)?;
         w.bytes(key)?;
@@ -205,9 +254,7 @@ impl Graph {
                 }
             }
         }
-        w.flush()?;
-        let checksum = w.hash.finish(w.len);
-        w.file.write_all(&checksum.to_le_bytes())
+        Ok(())
     }
 
     /// The graph in the file `path`, of `vectors` (by entity): entities of the file whose
@@ -219,14 +266,8 @@ impl Graph {
         empty: Graph,
         vectors: impl Fn(u64) -> Option<&'v [f32]>,
     ) -> Option<Loaded> {
-        let bytes = std::fs::read(path).ok()?;
-        let (content, checksum) = bytes.split_at_checked(bytes.len().checked_sub(8)?)?;
-        let mut hash = Hash::new();
-        hash.bytes(content);
-        if hash.finish(content.len() as u64).to_le_bytes() != checksum {
-            return None;
-        }
-        read(&mut Reader(content), key, empty, vectors)
+        let content = read_checked(path)?;
+        read(&mut Reader(&content), key, empty, vectors)
     }
 
     /// Takes the slots `gone`, whose vectors are not known, out of the graph: no search
