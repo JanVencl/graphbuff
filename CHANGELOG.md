@@ -82,6 +82,15 @@ the same notes.
   simple case folding does (the Kelvin sign matches `k`). Malformed request heads that
   were accepted before are refused with `400`: a space before the colon or in a header
   name, control characters in header values, header lines that continue the one before.
+- The web client (`LOAD CSV` from URLs, the MCP bridge, OAuth client metadata) parses
+  response status lines, headers and chunk sizes with `httparse`. Responses from real
+  servers read as before, and a status line without a reason phrase (`HTTP/1.1 200`) is
+  now accepted. Malformed responses that were accepted before are refused: a version
+  other than `HTTP/1.0` or `HTTP/1.1`, a status code that is not three digits, control
+  characters in the reason phrase or a header value, header lines with no colon, a space
+  before the colon or in the name, header lines that continue the one before, a
+  whitespace-only line ending the head, more than 100 headers, and chunk sizes with
+  leading spaces, a `+` or more than 16 digits.
 - The graph of an approximate multi-vector index (`vector.type: 'multi'` with
   `vector.hnsw.*`) is saved to a file in the database's directory, as dense HNSW graphs
   are, so the first query after a restart loads it instead of building it again. A file

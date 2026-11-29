@@ -19,7 +19,9 @@ on:
       - "crates/core/src/**"
       - "crates/cypher/src/**"
       - "crates/server/src/bolt.rs"
+      - "crates/server/src/fetch.rs"
       - "crates/server/src/http.rs"
+      - "crates/server/src/mcp/**"
       - "crates/server/src/packstream.rs"
 
 permissions:
@@ -36,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [parse_statement, bolt_message, http_request, storage]
+        target: [parse_statement, bolt_message, http_request, fetch_response, mcp_message, storage]
     steps:
       - uses: actions/checkout@v4
       - name: Install nightly Rust and cargo-fuzz

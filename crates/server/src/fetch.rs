@@ -1,6 +1,6 @@
 //! A small HTTP/1.1 client, over TLS when the build has it: `GET` for `LOAD CSV` from the
 //! web (`storage.load_csv_urls`), following redirects only to allowed URLs, and `POST`
-//! for the MCP bridge.
+//! for the MCP bridge. Status lines, headers and chunk sizes are parsed with `httparse`.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -159,11 +159,14 @@ fn host_header(url: &Url) -> String {
 
 /// The longest status, header or chunk-size line read.
 const MAX_LINE: u64 = 16 << 10;
+/// The most response headers read.
+const MAX_HEADERS: usize = 100;
 
-/// `read_line`, but at most [`MAX_LINE`] bytes: a longer line is an error.
-fn read_line(r: &mut impl BufRead, line: &mut String) -> io::Result<usize> {
-    let n = r.by_ref().take(MAX_LINE).read_line(line)?;
-    if n as u64 == MAX_LINE && !line.ends_with('\n') {
+/// Reads a line, with its `\n`, onto `line`; at most [`MAX_LINE`] bytes: a longer line is
+/// an error. 0 at the end of the response.
+fn read_line(r: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<usize> {
+    let n = r.by_ref().take(MAX_LINE).read_until(b'\n', line)?;
+    if n as u64 == MAX_LINE && !line.ends_with(b"\n") {
         return Err(io::Error::other(format!("a line of the response is longer than {} KiB", MAX_LINE >> 10)));
     }
     Ok(n)
@@ -205,33 +208,51 @@ impl Write for Deadline {
 /// Response headers: lower-cased names and their values.
 type Headers = Vec<(String, String)>;
 
-/// Reads a response's status, status line and headers.
+/// Reads a response's status, status line and headers: line by line up to the empty
+/// line, then parsed with `httparse`.
 fn head(r: &mut impl BufRead) -> io::Result<(u16, String, Headers)> {
-    let mut line = String::new();
-    read_line(r, &mut line)?;
-    let status: u16 = line
-        .split(' ')
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| io::Error::other(format!("not an HTTP response: {:?}", line.trim_end())))?;
-    let mut headers = Vec::new();
+    let mut raw = Vec::new();
+    let mut lines = 0;
     loop {
-        let mut h = String::new();
-        if read_line(r, &mut h)? == 0 {
+        let start = raw.len();
+        if read_line(r, &mut raw)? == 0 {
+            if lines == 0 {
+                return Err(io::Error::other("not an HTTP response: \"\""));
+            }
             return Err(io::Error::other("the response ends in its headers"));
         }
-        let h = h.trim_end();
-        if h.is_empty() {
+        if matches!(&raw[start..], b"\n" | b"\r\n") {
             break;
         }
-        if headers.len() > 100 {
+        lines += 1;
+        if lines > MAX_HEADERS + 1 {
             return Err(io::Error::other("too many response headers"));
         }
-        if let Some((n, v)) = h.split_once(':') {
-            headers.push((n.trim().to_ascii_lowercase(), v.trim().to_string()));
-        }
     }
-    Ok((status, line.trim_end().to_string(), headers))
+    let first = raw.split(|&b| b == b'\n').next().unwrap_or_default();
+    let line = String::from_utf8_lossy(first).trim_end().to_string();
+    let not_http = || io::Error::other(format!("not an HTTP response: {line:?}"));
+    let mut slots = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut parsed = httparse::Response::new(&mut slots);
+    match parsed.parse(&raw) {
+        Ok(httparse::Status::Complete(_)) => {}
+        Ok(httparse::Status::Partial) => return Err(not_http()),
+        Err(httparse::Error::TooManyHeaders) => return Err(io::Error::other("too many response headers")),
+        Err(httparse::Error::HeaderName | httparse::Error::HeaderValue | httparse::Error::NewLine) => {
+            return Err(io::Error::other("a malformed header in the response"));
+        }
+        Err(_) => return Err(not_http()),
+    }
+    let status = parsed.code.ok_or_else(not_http)?;
+    if std::str::from_utf8(first).is_err() {
+        return Err(io::Error::other("the response head is not UTF-8"));
+    }
+    let mut headers = Vec::with_capacity(parsed.headers.len());
+    for h in parsed.headers.iter() {
+        let value = std::str::from_utf8(h.value).map_err(|_| io::Error::other("the response head is not UTF-8"))?;
+        headers.push((h.name.to_ascii_lowercase(), value.trim().to_string()));
+    }
+    Ok((status, line, headers))
 }
 
 /// The most bytes of an answer [`post`] reads.
@@ -467,10 +488,9 @@ impl<R: BufRead> Read for Chunked<R> {
             return Ok(0);
         }
         if self.left == 0 {
-            let mut line = String::new();
+            let mut line = Vec::new();
             read_line(&mut self.r, &mut line)?;
-            let size = line.trim().split(';').next().unwrap_or("");
-            self.left = u64::from_str_radix(size, 16).map_err(|_| io::Error::other("bad chunk size"))?;
+            self.left = chunk_size(&mut line).ok_or_else(|| io::Error::other("bad chunk size"))?;
             if self.left == 0 {
                 self.done = true;
                 return Ok(0);
@@ -483,10 +503,26 @@ impl<R: BufRead> Read for Chunked<R> {
         }
         self.left -= n as u64;
         if self.left == 0 {
-            let mut crlf = String::new();
+            let mut crlf = Vec::new();
             read_line(&mut self.r, &mut crlf)?;
         }
         Ok(n)
+    }
+}
+
+/// The size on a chunk-size `line`, parsed with `httparse`, which wants a `\r\n`: a bare
+/// `\n` is taken as one, as in the head. It must start with a hex digit (`httparse`
+/// takes an empty size as 0).
+fn chunk_size(line: &mut Vec<u8>) -> Option<u64> {
+    if line.ends_with(b"\n") && !line.ends_with(b"\r\n") {
+        line.insert(line.len() - 1, b'\r');
+    }
+    if !line.first().is_some_and(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    match httparse::parse_chunk_size(line) {
+        Ok(httparse::Status::Complete((_, size))) => Some(size),
+        _ => None,
     }
 }
 
@@ -621,6 +657,12 @@ mod tests {
         assert_eq!(body, "name\nAnn\n");
         let mut short = Vec::new();
         assert!(Exact { r: (&b"abc"[..]).take(5), expected: 5 }.read_to_end(&mut short).is_err());
+        let mut lf = String::new();
+        Chunked { r: &b"3\nabc\n0\n\n"[..], left: 0, done: false }.read_to_string(&mut lf).unwrap();
+        assert_eq!(lf, "abc");
+        for bad in ["\r\nabc", " 3\r\nabc", "+3\r\nabc", "x\r\n", "00000000000000003\r\nabc"] {
+            assert!(Chunked { r: bad.as_bytes(), left: 0, done: false }.read_to_end(&mut Vec::new()).is_err(), "{bad:?}");
+        }
         let endless = vec![b'f'; (MAX_LINE as usize) * 2];
         let mut body = String::new();
         assert!(Chunked { r: &endless[..], left: 0, done: false }.read_to_string(&mut body).is_err());
@@ -630,6 +672,27 @@ mod tests {
     fn long_lines() {
         let mut ok = format!("HTTP/1.1 200 OK\r\nX: {}\r\n\r\n", "a".repeat(1000));
         assert_eq!(head(&mut ok.as_bytes()).unwrap().0, 200);
+        let (status, line, headers) = head(&mut &b"HTTP/1.0 302 Found\nLocation:  /b \nX-A: 1\nx-a: 2\n\nbody"[..]).unwrap();
+        assert_eq!((status, line.as_str()), (302, "HTTP/1.0 302 Found"));
+        assert_eq!(headers, [("location".into(), "/b".into()), ("x-a".into(), "1".into()), ("x-a".into(), "2".into())]);
+        assert_eq!(head(&mut &b"HTTP/1.1 204\r\n\r\n"[..]).unwrap().0, 204);
+        for (bad, error) in [
+            ("", "not an HTTP response"),
+            ("HTTP/2 200 OK\r\n\r\n", "not an HTTP response"),
+            ("HTTP/1.1 20 OK\r\n\r\n", "not an HTTP response"),
+            ("\r\nHTTP/1.1 200 OK\r\n\r\n", "not an HTTP response"),
+            ("HTTP/1.1 200 OK\r\nX-A : 1\r\n\r\n", "malformed header"),
+            ("HTTP/1.1 200 OK\r\nno colon\r\n\r\n", "malformed header"),
+            ("HTTP/1.1 200 OK\r\nX-A: 1\r\n folded\r\n\r\n", "malformed header"),
+            ("HTTP/1.1 200 OK\r\nX-A: a\x01b\r\n\r\n", "malformed header"),
+            ("HTTP/1.1 200 OK\r\nX-A: 1\r\n", "ends in its headers"),
+        ] {
+            assert!(head(&mut bad.as_bytes()).unwrap_err().to_string().contains(error), "{bad:?}");
+        }
+        assert!(head(&mut &b"HTTP/1.1 200 OK\r\nX-A: caf\xe9\r\n\r\n"[..]).unwrap_err().to_string().contains("not UTF-8"));
+        let many = |n: usize| format!("HTTP/1.1 200 OK\r\n{}\r\n", "X-A: 1\r\n".repeat(n));
+        assert_eq!(head(&mut many(MAX_HEADERS).as_bytes()).unwrap().2.len(), MAX_HEADERS);
+        assert!(head(&mut many(MAX_HEADERS + 1).as_bytes()).unwrap_err().to_string().contains("too many"));
         ok = format!("HTTP/1.1 200 OK\r\nX: {}", "a".repeat(MAX_LINE as usize * 4));
         assert!(head(&mut ok.as_bytes()).unwrap_err().to_string().contains("longer than"));
         assert!(Url::parse("https://h/a b").is_err());
@@ -663,4 +726,22 @@ mod tests {
         drop(d);
         server.join().unwrap();
     }
+}
+
+/// Reads `data` as the response to a `GET`: the head, then the body as [`get`] would,
+/// at most [`MAX_PUBLIC`] bytes of it (see [`crate::fuzzing`]).
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz_response(data: &[u8]) {
+    let mut r = BufReader::with_capacity(512, data);
+    let Ok((_, _, headers)) = head(&mut r) else { return };
+    let header = |name: &str| headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+    let body: Box<dyn Read> = if header("transfer-encoding").is_some_and(|t| t.to_ascii_lowercase().contains("chunked")) {
+        Box::new(Chunked { r, left: 0, done: false })
+    } else {
+        match header("content-length").and_then(|n| n.parse::<u64>().ok()) {
+            Some(n) => Box::new(Exact { r: r.take(n), expected: n }),
+            None => Box::new(r),
+        }
+    };
+    let _ = body.take(MAX_PUBLIC).read_to_end(&mut Vec::new());
 }
