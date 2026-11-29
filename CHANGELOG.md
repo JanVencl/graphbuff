@@ -52,6 +52,12 @@ the same notes.
   its vectors double. Off by default: other indexes and their results are unchanged. Builds
   from before cannot open a store with a compressed index. See
   [Compressed multi-vector indexes](docs/Vectors.md#compressed-multi-vector-indexes-plaid).
+- The centroids of a compressed multi-vector index are saved to a file in the database's
+  directory (`plaid-<hash>.cells`), with each token vector's centroid, so the first query
+  after a restart encodes the vectors from the store again instead of training the
+  centroids and assigning every vector. A vector changed since keeps no stale centroid; a
+  file that is missing, damaged or too far out of date is ignored and the index built.
+  See [Compressed multi-vector indexes](docs/Vectors.md#compressed-multi-vector-indexes-plaid).
 
 ### Changed
 

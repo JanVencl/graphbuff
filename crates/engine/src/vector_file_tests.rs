@@ -1,5 +1,6 @@
-//! Saved HNSW graphs, end to end on durable stores: they spare the build after a restart,
-//! whatever happened to the store since they were saved.
+//! Saved HNSW graphs (and the centroids of compressed multi-vector indexes), end to end on
+//! durable stores: they spare the build after a restart, whatever happened to the store
+//! since they were saved.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -47,12 +48,12 @@ fn run(db: &Db, q: &str) -> Vec<String> {
     r.rows.iter().map(|row| row.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")).collect()
 }
 
-/// The graph files in `dir`.
+/// The graph (and centroid) files in `dir`.
 fn files(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .filter(|n| n.starts_with("hnsw-"))
+        .filter(|n| n.starts_with("hnsw-") || n.starts_with("plaid-"))
         .collect();
     names.sort();
     names
@@ -640,22 +641,27 @@ fn multi_tokens(ks: impl Iterator<Item = usize>) -> u64 {
     ks.map(|k| 2 + k as u64 % 4).sum()
 }
 
-fn create_multi_index(db: &Db, name: &str, label: &str, hnsw: bool) {
-    let graph = if hnsw { ", `vector.hnsw.m`: 8, `vector.hnsw.ef_construction`: 64" } else { "" };
+/// Options of an approximate multi-vector index (an HNSW graph).
+const GRAPH: &str = ", `vector.hnsw.m`: 8, `vector.hnsw.ef_construction`: 64";
+/// Options of a compressed one.
+const COMPRESSED: &str = ", `vector.compression.bits`: 4";
+
+/// A multi-vector index with the options `how` adds (none: exact).
+fn create_multi_index(db: &Db, name: &str, label: &str, how: &str) {
     run(
         db,
         &format!(
             "CREATE VECTOR INDEX {name} FOR (n:{label}) ON n.v WITH [n.t] OPTIONS {{indexConfig: {{`vector.type`: 'multi', \
-             `vector.dimensions`: {DIMS}{graph}}}}}"
+             `vector.dimensions`: {DIMS}{how}}}}}"
         ),
     );
 }
 
-/// `n` documents `(:M:Y {k, v, t})` with an approximate multi-vector index `m` on them and
-/// an exact one, `my`, through label `Y`: 1,400 token vectors for 400.
-fn fill_multi(db: &Db, n: usize, rng: &mut Rng) {
-    create_multi_index(db, "m", "M", true);
-    create_multi_index(db, "my", "Y", false);
+/// `n` documents `(:M:Y {k, v, t})` with a multi-vector index `m` on them (with `how`)
+/// and an exact one, `my`, through label `Y`: 1,400 token vectors for 400.
+fn fill_multi(db: &Db, n: usize, rng: &mut Rng, how: &str) {
+    create_multi_index(db, "m", "M", how);
+    create_multi_index(db, "my", "Y", "");
     let docs: Vec<String> = (0..n).map(|k| format!("{{k: {k}, t: {}, v: {}}}", k % 10, multi_vectors(rng, k))).collect();
     run(db, &format!("UNWIND [{}] AS p CREATE (n:M:Y) SET n = p", docs.join(", ")));
 }
@@ -701,7 +707,7 @@ fn a_multi_vector_graph_is_saved_and_loaded() {
         let dir = Dir::new(kind);
         let mut rng = Rng(21);
         let db = open(kind, &dir.0);
-        fill_multi(&db, 400, &mut rng);
+        fill_multi(&db, 400, &mut rng, GRAPH);
         assert!(files(&dir.0).is_empty(), "{kind}: no query yet");
         let before = check_multi(&db, "built", 0.9);
         assert_eq!(multi_edits(&db), multi_tokens(0..400), "{kind}");
@@ -763,7 +769,7 @@ fn multi_vector_graphs_that_cannot_be_used_are_built() {
     for kind in KINDS {
         let dir = Dir::new(kind);
         let db = open(kind, &dir.0);
-        fill_multi(&db, 400, &mut Rng(22));
+        fill_multi(&db, 400, &mut Rng(22), GRAPH);
         let before = check_multi(&db, "built", 0.9);
         drop(db);
         let path = dir.0.join(&files(&dir.0)[0]);
@@ -811,9 +817,120 @@ fn multi_vector_graphs_that_cannot_be_used_are_built() {
         assert_eq!(edits_of(&db, "m"), 1100, "{kind}: a dense index");
         let dense = fs::read(&path).unwrap();
         run(&db, "DROP INDEX m");
-        create_multi_index(&db, "m", "M", true);
+        create_multi_index(&db, "m", "M", GRAPH);
         fs::write(&path, &dense).unwrap();
         check_multi(&db, "the file of a dense index", 0.9);
         assert_eq!(multi_edits(&db), multi_tokens(0..400), "{kind}: built");
+    }
+}
+
+#[test]
+fn compressed_multi_vector_centroids_are_saved_and_loaded() {
+    for kind in KINDS {
+        let dir = Dir::new(kind);
+        let mut rng = Rng(31);
+        let db = open(kind, &dir.0);
+        fill_multi(&db, 400, &mut rng, COMPRESSED);
+        assert!(files(&dir.0).is_empty(), "{kind}: no query yet");
+        let before = check_multi(&db, "built", 0.9);
+        assert_eq!(multi_edits(&db), multi_tokens(0..400), "{kind}");
+        // Saved by the query that built it, under a name of its own.
+        let names = files(&dir.0);
+        assert!(names.len() == 1 && names[0].starts_with("plaid-") && names[0].ends_with(".cells"), "{kind}: {names:?}");
+        let path = dir.0.join(&names[0]);
+        let good = fs::read(&path).unwrap();
+        drop(db);
+        for round in 0..2 {
+            let db = open(kind, &dir.0);
+            assert_eq!(check_multi(&db, "loaded", 0.9), before, "{kind}, {round}: the same centroids give the same results");
+            assert_eq!(multi_edits(&db), 0, "{kind}, {round}: loaded");
+        }
+
+        // Commits after the file was saved: 10 new (3 vectors each), 10 gone, 10 changed
+        // (to 2 vectors). The process stops without closing the database: the file is the
+        // first one.
+        let db = open(kind, &dir.0);
+        let more: Vec<String> = (0..10).map(|i| format!("{{k: {}, t: 3, v: {}}}", 5000 + i, multi_vectors(&mut rng, 1))).collect();
+        run(&db, &format!("UNWIND [{}] AS p CREATE (n:M:Y) SET n = p", more.join(", ")));
+        run(&db, "MATCH (n:M) WHERE n.k < 10 DETACH DELETE n");
+        let changed: Vec<String> = (0..10).map(|_| multi_vectors(&mut rng, 4)).collect();
+        run(&db, &format!("WITH [{}] AS vs MATCH (n:M) WHERE 100 <= n.k < 110 SET n.v = vs[n.k - 100]", changed.join(", ")));
+        let kept_up = check_multi(&db, "kept up", 0.9);
+        db.checkpoint().unwrap();
+        let crash = Dir::new("plaid-crash");
+        copy_dir(&dir.0, &crash.0);
+        fs::write(crash.0.join(&names[0]), &good).unwrap();
+        let after = open(kind, &crash.0);
+        check_multi(&after, "after a crash", 0.9);
+        // Only the vectors the file does not have are assigned anew: the new and changed.
+        assert_eq!(multi_edits(&after), 10 * 3 + 10 * 2, "{kind}");
+        drop(after);
+        let after = open(kind, &crash.0);
+        check_multi(&after, "after a crash and a close", 0.9);
+        assert_eq!(multi_edits(&after), 0, "{kind}");
+        drop(after);
+        // Closing saved the centroids that kept up.
+        drop(db);
+        let db = open(kind, &dir.0);
+        assert_eq!(check_multi(&db, "reopened", 0.9), kept_up, "{kind}");
+        assert_eq!(multi_edits(&db), 0, "{kind}");
+        let kept = fs::read(&path).unwrap();
+        drop(db);
+        // The token vectors now: those gone and changed out, the new and changed in.
+        let live = multi_tokens(10..400) - multi_tokens(100..110) + 10 * 2 + 10 * 3;
+
+        // Damaged, cut, empty, or not such a file: built, and saved anew.
+        let mut damaged = kept.clone();
+        let middle = damaged.len() / 2;
+        damaged[middle] ^= 4;
+        // (Centroids trained on the vectors there are now, not those kept up since: each
+        // build gives the same ones, and the same file.)
+        let mut rebuilt: Option<(Vec<Vec<String>>, Vec<u8>)> = None;
+        for (what, bytes) in [("cut", &kept[..kept.len() / 3]), ("empty", &[]), ("damaged", &damaged[..]), ("text", b"hello, cells")] {
+            fs::write(&path, bytes).unwrap();
+            let db = open(kind, &dir.0);
+            let results = check_multi(&db, what, 0.9);
+            assert_eq!(multi_edits(&db), live, "{kind}: {what}");
+            drop(db);
+            let saved = fs::read(&path).unwrap();
+            assert!(saved.starts_with(b"GBPLAID1"), "{kind}: {what}: saved anew");
+            let first = rebuilt.get_or_insert_with(|| (results.clone(), saved.clone()));
+            assert!(first.0 == results && first.1 == saved, "{kind}: {what}: built the same");
+        }
+        // Stale: too many other vectors.
+        let db = open(kind, &dir.0);
+        let vs: Vec<String> = (0..200).map(|k| multi_vectors(&mut rng, k)).collect();
+        run(&db, &format!("WITH [{}] AS vs MATCH (n:M) WHERE n.k < 200 SET n.v = vs[n.k]", vs.join(", ")));
+        drop(db);
+        fs::write(&path, &kept).unwrap();
+        let db = open(kind, &dir.0);
+        check_multi(&db, "other vectors", 0.9);
+        // (Which gives 100..110 their first vectors back.)
+        let live = multi_tokens(10..400) + 10 * 3;
+        assert_eq!(multi_edits(&db), live, "{kind}: other vectors, built");
+        drop(db);
+        // The graph of an HNSW index of the same name is not taken for centroids.
+        let db = open(kind, &dir.0);
+        run(&db, "DROP INDEX m");
+        create_multi_index(&db, "m", "M", GRAPH);
+        check_multi(&db, "graph", 0.9);
+        let graph = files(&dir.0).into_iter().find(|n| n.starts_with("hnsw-")).expect("a graph file");
+        let graph = fs::read(dir.0.join(graph)).unwrap();
+        run(&db, "DROP INDEX m");
+        create_multi_index(&db, "m", "M", COMPRESSED);
+        fs::write(&path, &graph).unwrap();
+        check_multi(&db, "the file of a graph", 0.9);
+        assert_eq!(multi_edits(&db), live, "{kind}: built");
+    }
+}
+
+#[test]
+fn file_names() {
+    use crate::vector::is_graph_file;
+    for name in ["hnsw-0123456789abcdef.graph", "hnsw-0123456789ABCDEF.tmp", "plaid-0123456789abcdef.cells", "plaid-0123456789abcdef.tmp"] {
+        assert!(is_graph_file(name), "{name}");
+    }
+    for name in ["hnsw-0123456789abcdef.cells", "plaid-0123456789abcdef.graph", "plaid-0123.cells", "plaid-0123456789abcdeg.cells", "LOCK", "plaid-"] {
+        assert!(!is_graph_file(name), "{name}");
     }
 }

@@ -16,7 +16,7 @@ use graphbuff_core::Result;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
-mod file;
+pub(crate) mod file;
 
 pub(crate) use file::Loaded;
 
