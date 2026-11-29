@@ -13,6 +13,8 @@ graphbuff-gpu = { workspace = true, optional = true }
 # Gzip files for `LOAD CSV`. The pure-Rust backend (miniz_oxide), which also builds for
 # the browser.
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+# Decoding CSV fields for `LOAD CSV` and bulk import (no_std, no allocation).
+csv-core = { version = "0.1", default-features = false }
 # Reading JSON (query parameters, request bodies; the engine writes JSON itself).
 # `serde_json` refuses nesting deeper than 127 levels; `float_roundtrip` reads floats
 # exactly.
