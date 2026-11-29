@@ -1,0 +1,46 @@
+# Runs `cargo test` for the crates of the default build (core, cypher, engine, server, cli),
+# one job per crate so that they run side by side. The embedding models, the GPU backend
+# and the browser build have workflows of their own (embed.yml) or none. On every pull
+# request and push to main that changes code, and on demand.
+name: test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+  pull_request:
+    paths-ignore: ["**.md", "docs/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: cargo test ${{ matrix.crate }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [graphbuff-core, graphbuff-cypher, graphbuff, graphbuff-server, graphbuff-cli]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.crate }}
+      - name: Build the tests
+        run: cargo test --locked -p ${{ matrix.crate }} --no-run
+      - name: Test
+        run: cargo test --locked -p ${{ matrix.crate }}
