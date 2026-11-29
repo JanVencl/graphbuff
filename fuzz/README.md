@@ -10,6 +10,7 @@ a hang or a runaway allocation is a bug.
 | `bolt_message` | Bolt messages: PackStream, and their fields as query values |
 | `http_request` | HTTP/1.1 requests on one connection, `Content-Length` and chunked bodies |
 | `fetch_response` | HTTP/1.1 responses to the web client (`LOAD CSV` URLs, the MCP bridge, OAuth client metadata), `Content-Length` and chunked bodies |
+| `mcp_message` | MCP JSON-RPC messages, and the protocol era with and without headers |
 | `storage` | hybrid snapshots and write-ahead log records, persistent metadata, records and B-tree pages, after their checksums matched |
 
 The `fuzz` workflow runs every target for 10 minutes each night (and for 1 minute on a pull
