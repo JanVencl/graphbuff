@@ -3371,6 +3371,8 @@ dependencies = [
  "graphbuff-core",
  "graphbuff-cypher",
  "graphbuff-gpu",
+ "regex",
+ "serde_json",
 ]
 
 [[package]]
@@ -3424,6 +3426,7 @@ dependencies = [
  "graphbuff",
  "graphbuff-embed",
  "hmac 0.13.0",
+ "httparse",
  "rustls",
  "rustls-rustcrypto",
  "sha2 0.11.2",

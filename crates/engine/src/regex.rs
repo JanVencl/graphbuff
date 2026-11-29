@@ -1,4 +1,4 @@
-//! Regular expressions for Cypher's `=~`, without dependencies.
+//! Regular expressions for Cypher's `=~`: Java's syntax, matched with the `regex` crate.
 //!
 //! The syntax is the common subset of Java's (which Cypher uses): literals, `.`, classes
 //! `[a-z]` / `[^…]`, `\d \w \s` and their negations, escapes, groups `(…)`, `(?:…)`,
@@ -7,16 +7,23 @@
 //! `s`, `m` (`(?i)`, `(?i:…)`, `(?-i)`). Lookaround, backreferences and possessive
 //! quantifiers are rejected.
 //!
-//! A pattern compiles to a small NFA program, which is simulated over all threads at
-//! once (Thompson's construction): matching takes time linear in the input, whatever the
-//! pattern. `=~` asks whether the *whole* string matches.
+//! A pattern is parsed here (so the syntax and the error messages are Java's), then written
+//! out in the `regex` crate's syntax, which matches in time linear in the input, whatever
+//! the pattern. `=~` asks whether the *whole* string matches.
+//!
+//! Where the two differ, the translation keeps Java's meaning: `\d \w \s` and `\b` are
+//! ASCII, `.` leaves out all of Java's line terminators. Two assertions need a look ahead
+//! that the `regex` crate does not have, and are close but not the same: without `m`, `$`
+//! and `\Z` match only at the end (Java also allows a final line break after them, which
+//! a whole-string match can only use if the pattern goes on to read it); with `m`, `^`
+//! also matches at the very end after a line break, and `$` not between `\r` and `\n`.
 
 use graphbuff_core::{Error, Result};
 
 /// A compiled regular expression.
 #[derive(Debug, Clone)]
 pub(crate) struct Regex {
-    prog: Vec<Inst>,
+    re: regex::Regex,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,26 +65,6 @@ impl Class {
             ignore_case,
         }
     }
-
-    fn test(&self, c: char) -> bool {
-        let hit = |c: char| {
-            self.items.iter().any(|it| match *it {
-                ClassItem::Range(a, b) => a <= c && c <= b,
-                ClassItem::Digit(neg) => c.is_ascii_digit() != neg,
-                ClassItem::Word(neg) => is_word(c) != neg,
-                ClassItem::Space(neg) => matches!(c, ' ' | '\t' | '\n' | '\u{b}' | '\u{c}' | '\r') != neg,
-            })
-        };
-        let mut found = hit(c);
-        if !found && self.ignore_case {
-            found = c.to_lowercase().any(hit) || c.to_uppercase().any(hit);
-        }
-        found != self.negated
-    }
-}
-
-fn is_word(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
 }
 
 #[derive(Debug, Clone)]
@@ -96,19 +83,10 @@ enum Node {
     },
 }
 
-#[derive(Debug, Clone)]
-enum Inst {
-    Class(Class),
-    Any(bool),
-    Assert(Assertion),
-    Split(usize, usize),
-    Jmp(usize),
-    Match,
-}
-
-/// Largest repetition count, and program size, accepted.
+/// Largest repetition count accepted.
 const MAX_REPEAT: u32 = 1000;
-const MAX_PROGRAM: usize = 100_000;
+/// Most memory a compiled pattern may take.
+const MAX_SIZE: usize = 10 << 20;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Flags {
@@ -475,146 +453,91 @@ impl Regex {
         if p.pos < p.chars.len() {
             return p.err("unbalanced ')'");
         }
-        let mut prog = Vec::new();
-        compile(&node, &mut prog);
-        if prog.len() > MAX_PROGRAM {
-            return p.err("pattern is too large");
+        let mut pattern = String::from("\\A(?:");
+        emit(&node, &mut pattern);
+        pattern.push_str(")\\z");
+        match regex::RegexBuilder::new(&pattern).size_limit(MAX_SIZE).nest_limit(1000).build() {
+            Ok(re) => Ok(Regex { re }),
+            // The translation is valid syntax: only the limits can fail.
+            Err(_) => p.err("pattern is too large"),
         }
-        prog.push(Inst::Match);
-        Ok(Regex { prog })
     }
 
     /// Whether the whole of `s` matches.
     pub fn is_full_match(&self, s: &str) -> bool {
-        let chars: Vec<char> = s.chars().collect();
-        let n = self.prog.len();
-        let mut current: Vec<usize> = Vec::new();
-        let mut next: Vec<usize> = Vec::new();
-        let mut seen = vec![usize::MAX; n];
-        self.add(&mut current, &mut seen, 0, &chars, 0);
-        for (i, &c) in chars.iter().enumerate() {
-            if current.is_empty() {
-                return false;
-            }
-            next.clear();
-            for &pc in &current {
-                let ok = match &self.prog[pc] {
-                    Inst::Class(cls) => cls.test(c),
-                    Inst::Any(all) => *all || !matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}'),
-                    _ => false,
-                };
-                if ok {
-                    self.add(&mut next, &mut seen, pc + 1, &chars, i + 1);
-                }
-            }
-            std::mem::swap(&mut current, &mut next);
-        }
-        current.iter().any(|&pc| matches!(self.prog[pc], Inst::Match))
-    }
-
-    /// Adds the thread at `pc` and everything reachable from it without reading a
-    /// character, at position `pos` (`seen` marks what was added at this position).
-    fn add(&self, list: &mut Vec<usize>, seen: &mut [usize], pc: usize, chars: &[char], pos: usize) {
-        let mut stack = vec![pc];
-        while let Some(pc) = stack.pop() {
-            if seen[pc] == pos {
-                continue;
-            }
-            seen[pc] = pos;
-            match &self.prog[pc] {
-                Inst::Jmp(t) => stack.push(*t),
-                Inst::Split(a, b) => {
-                    stack.push(*b);
-                    stack.push(*a);
-                }
-                Inst::Assert(a) => {
-                    if holds(*a, chars, pos) {
-                        stack.push(pc + 1);
-                    }
-                }
-                _ => list.push(pc),
-            }
-        }
+        self.re.is_match(s)
     }
 }
 
-fn holds(a: Assertion, chars: &[char], pos: usize) -> bool {
-    let prev = pos.checked_sub(1).map(|i| chars[i]);
-    let next = chars.get(pos).copied();
-    let at_end = pos == chars.len();
-    let before_final_newline = (pos + 1 == chars.len() && next == Some('\n'))
-        || (pos + 2 == chars.len() && next == Some('\r') && chars[pos + 1] == '\n');
-    match a {
-        Assertion::InputStart => pos == 0,
-        Assertion::InputEnd => at_end,
-        Assertion::InputEndOrNewline => at_end || before_final_newline,
-        Assertion::LineStart { multiline } => pos == 0 || (multiline && prev == Some('\n') && !at_end),
-        Assertion::LineEnd { multiline } => {
-            at_end || before_final_newline || (multiline && matches!(next, Some('\n' | '\r')))
-        }
-        Assertion::WordBoundary | Assertion::NotWordBoundary => {
-            let boundary = prev.is_some_and(is_word) != next.is_some_and(is_word);
-            boundary == (a == Assertion::WordBoundary)
-        }
-    }
-}
+/// Characters that Java's `\w`, `\d` and `\s` stand for (ASCII), and the line terminators
+/// that `.` does not match without `s`.
+const WORD: &str = "0-9A-Za-z_";
+const DIGIT: &str = "0-9";
+const SPACE: &str = "\\t\\n\\x0B\\x0C\\r ";
+const LINE_TERMINATORS: &str = "\\n\\r\\x{85}\\x{2028}\\x{2029}";
 
-fn compile(node: &Node, prog: &mut Vec<Inst>) {
-    if prog.len() > MAX_PROGRAM {
-        return; // reported by the caller
-    }
+/// Writes `node` in the `regex` crate's syntax.
+fn emit(node: &Node, out: &mut String) {
+    use std::fmt::Write;
     match node {
-        Node::Empty => {}
-        Node::Class(c) => prog.push(Inst::Class(c.clone())),
-        Node::Any(all) => prog.push(Inst::Any(*all)),
-        Node::Assert(a) => prog.push(Inst::Assert(*a)),
-        Node::Concat(items) => items.iter().for_each(|n| compile(n, prog)),
-        Node::Alt(alts) => {
-            let mut jumps = Vec::new();
-            for (i, alt) in alts.iter().enumerate() {
-                if i + 1 < alts.len() {
-                    let split = prog.len();
-                    prog.push(Inst::Split(split + 1, 0));
-                    compile(alt, prog);
-                    jumps.push(prog.len());
-                    prog.push(Inst::Jmp(0));
-                    let after = prog.len();
-                    prog[split] = Inst::Split(split + 1, after);
+        Node::Empty => out.push_str("(?:)"),
+        Node::Class(c) => {
+            out.push_str(if c.ignore_case { "(?i:[" } else { "[" });
+            if c.negated {
+                out.push('^');
+            }
+            for item in &c.items {
+                let (set, neg) = match *item {
+                    ClassItem::Range(a, b) => {
+                        let _ = write!(out, "\\x{{{:X}}}-\\x{{{:X}}}", a as u32, b as u32);
+                        continue;
+                    }
+                    ClassItem::Digit(neg) => (DIGIT, neg),
+                    ClassItem::Word(neg) => (WORD, neg),
+                    ClassItem::Space(neg) => (SPACE, neg),
+                };
+                if neg {
+                    let _ = write!(out, "[^{set}]");
                 } else {
-                    compile(alt, prog);
+                    out.push_str(set);
                 }
             }
-            let end = prog.len();
-            for j in jumps {
-                prog[j] = Inst::Jmp(end);
+            out.push_str(if c.ignore_case { "])" } else { "]" });
+        }
+        Node::Any(true) => out.push_str("(?s:.)"),
+        Node::Any(false) => {
+            let _ = write!(out, "[^{LINE_TERMINATORS}]");
+        }
+        Node::Assert(a) => out.push_str(match a {
+            Assertion::InputStart | Assertion::LineStart { multiline: false } => "\\A",
+            Assertion::LineStart { multiline: true } => "(?m:^)",
+            Assertion::InputEnd | Assertion::InputEndOrNewline | Assertion::LineEnd { multiline: false } => "\\z",
+            Assertion::LineEnd { multiline: true } => "(?mR:$)",
+            Assertion::WordBoundary => "(?-u:\\b)",
+            Assertion::NotWordBoundary => "(?-u:\\B)",
+        }),
+        Node::Concat(items) => {
+            for n in items {
+                emit(n, out);
             }
+        }
+        Node::Alt(alts) => {
+            out.push_str("(?:");
+            for (i, n) in alts.iter().enumerate() {
+                if i > 0 {
+                    out.push('|');
+                }
+                emit(n, out);
+            }
+            out.push(')');
         }
         Node::Repeat { node, min, max } => {
-            for _ in 0..*min {
-                compile(node, prog);
-            }
-            match max {
-                None => {
-                    let split = prog.len();
-                    prog.push(Inst::Split(split + 1, 0));
-                    compile(node, prog);
-                    prog.push(Inst::Jmp(split));
-                    let end = prog.len();
-                    prog[split] = Inst::Split(split + 1, end);
-                }
-                Some(max) => {
-                    let mut splits = Vec::new();
-                    for _ in *min..*max {
-                        splits.push(prog.len());
-                        prog.push(Inst::Split(prog.len() + 1, 0));
-                        compile(node, prog);
-                    }
-                    let end = prog.len();
-                    for s in splits {
-                        prog[s] = Inst::Split(s + 1, end);
-                    }
-                }
-            }
+            out.push_str("(?:");
+            emit(node, out);
+            let _ = match max {
+                Some(m) => write!(out, "){{{min},{m}}}"),
+                None => write!(out, "){{{min},}}"),
+            };
         }
     }
 }
@@ -688,7 +611,16 @@ mod tests {
         assert!(m("\\bab\\b", "ab"));
         assert!(m("(?m)a$\\n^b", "a\nb"));
         assert!(!m("a$\\n^b", "a\nb"));
-        assert!(m("ab$\\n", "ab\n"));
+        // Without `m`, `$` matches only at the very end (Java also allows a final line
+        // break after it, which the `regex` crate cannot look ahead for).
+        assert!(!m("ab$\\n", "ab\n"));
+        assert!(!m("ab$", "ab\n"));
+        // Java's line terminators, and ASCII `\d \w \s \b`.
+        assert!(!m("a.b", "a\u{2028}b") && m("(?s)a.b", "a\u{2028}b"));
+        assert!(!m("\\d", "\u{663}") && !m("\\w", "é") && !m("\\s", "\u{a0}"));
+        assert!(m("\\D\\W\\S", "\u{663}é\u{a0}"));
+        assert!(!m("é\\b", "é") && m("a\\bé", "aé"));
+        assert!(m("[^\\d]x", "ax") && !m("[^\\d]x", "1x") && m("[\\D1]", "1"));
     }
 
     #[test]

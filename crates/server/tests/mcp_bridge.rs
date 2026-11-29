@@ -62,14 +62,8 @@ fn http_query(server: &Server, query: &str) -> String {
     let mut s = TcpStream::connect(addr).unwrap();
     write!(
         s,
-        "POST /query HTTP/1.1
-Host: {addr}
-Connection: close
-Authorization: Bearer tok
-         Content-Type: application/json
-Content-Length: {}
-
-{body}",
+        "POST /query HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAuthorization: Bearer tok\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )
     .unwrap();

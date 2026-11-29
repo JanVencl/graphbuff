@@ -10,6 +10,13 @@ rust-version.workspace = true
 graphbuff-core.workspace = true
 graphbuff-cypher.workspace = true
 graphbuff-gpu = { workspace = true, optional = true }
+# Reading JSON (query parameters, request bodies; the engine writes JSON itself).
+# `serde_json` refuses nesting deeper than 127 levels; `float_roundtrip` reads floats
+# exactly.
+serde_json = { version = "1.0", default-features = false, features = ["std", "float_roundtrip"] }
+# Matching `=~` (the engine parses Java's syntax and translates it). `unicode-case` for
+# `(?i)`; `perf` for the fast matchers.
+regex = { version = "1.13", default-features = false, features = ["std", "perf", "unicode-case"] }
 
 [features]
 # GPU kernels (`gpu_kernels`, `WgpuKernels`) through wgpu: Vulkan, Direct3D 12 or Metal.
