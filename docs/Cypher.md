@@ -174,7 +174,8 @@ feature are in [`integration-tests/tck`](../integration-tests/tck/README.md).
   `dt.offset` the offset. A local time in a gap moves on by the gap; in an overlap the offset
   given (or else the earlier one) wins. Adding days or months moves the wall clock, adding
   hours moves the instant. The time zone database (IANA 2026f, all 598 zones) is built into
-  the binary; `crates/core/tzdata/generate.py` rebuilds it from a newer release
+  the binary by the `jiff-tzdb` crate, the same on every platform (the system's
+  `zoneinfo` is not read); `cargo update -p jiff-tzdb` takes a newer release
 * **Spatial values:** 2D and 3D points, Cartesian (`point({x: 1, y: 2})`,
   `point({x: 1, y: 2, z: 3})`) or WGS-84 (`point({longitude: 12.5, latitude: 56.1})`, with
   `height` for 3D), or chosen with `crs: 'cartesian' | 'cartesian-3d' | 'wgs-84' | 'wgs-84-3d'`
