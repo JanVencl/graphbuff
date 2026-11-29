@@ -3424,6 +3424,7 @@ version = "0.6.0"
 dependencies = [
  "argon2",
  "base64 0.23.1",
+ "getrandom 0.4.3",
  "graphbuff",
  "graphbuff-embed",
  "hmac 0.13.0",

@@ -10,9 +10,7 @@
 //! [`CancelHandle`]), so they do not wait for it to finish.
 
 use std::collections::{BTreeMap, HashMap};
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -21,6 +19,7 @@ use std::time::{Duration, Instant};
 use graphbuff::cypher::ast::Query;
 use graphbuff::{BoxedStore, CancelHandle, Database, Error, QueryOptions, QueryResult, Result, Value};
 
+use crate::crypto;
 use crate::running::{Guard, Info, Running, Stop};
 use crate::users::Principal;
 
@@ -80,8 +79,6 @@ pub(crate) struct Transactions {
     state: Mutex<State>,
     ended: Condvar,
     timeout: Duration,
-    ids: AtomicU64,
-    random: RandomState,
     /// Cancelled at shutdown: stops transactions waiting to begin.
     closing: CancelHandle,
     /// The most memory a statement may hold, in bytes.
@@ -96,8 +93,6 @@ impl Transactions {
             state: Mutex::default(),
             ended: Condvar::new(),
             timeout: timeout.max(Duration::from_millis(1)),
-            ids: AtomicU64::new(0),
-            random: RandomState::new(),
             closing: CancelHandle::new(),
             max_memory,
             running,
@@ -112,21 +107,9 @@ impl Transactions {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// An id that other clients cannot guess: 128 bits from the process's random hash
-    /// keys, a counter and the clock.
+    /// An id that other clients cannot guess: 128 random bits, in hex.
     fn new_id(&self) -> String {
-        let n = self.ids.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64);
-        let half = |salt: u64| {
-            let mut h = self.random.build_hasher();
-            h.write_u64(salt);
-            h.write_u64(n);
-            h.write_u64(nanos);
-            h.finish()
-        };
-        format!("{:016x}{:016x}", half(1), half(2))
+        crypto::hex(&crypto::random_bytes()[..16])
     }
 
     /// Begins a transaction on `db` (called `name`), waiting (for at most `wait`, if
