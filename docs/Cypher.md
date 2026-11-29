@@ -142,7 +142,7 @@ feature are in [`integration-tests/tck`](../integration-tests/tck/README.md).
   `relationships`, `length`, `size`, `degree`, `head`, `last`, `tail`, `range`, `reverse`, `coalesce`, `isEmpty`,
   `toUpper` / `upper`, `toLower` / `lower`, `trim` / `btrim`, `ltrim`, `rtrim` (each with an optional
   string of characters to trim), `replace`, `substring`, `left`, `right`, `split`, `char_length`,
-  `character_length`, `normalize(s [, NFC|NFD|NFKC|NFKD])` (Unicode 17.0), `toString`, `toStringOrNull`, `toInteger`, `toFloat`, `toBoolean` (and their
+  `character_length`, `normalize(s [, NFC|NFD|NFKC|NFKD])` (Unicode 18.0), `toString`, `toStringOrNull`, `toInteger`, `toFloat`, `toBoolean` (and their
   `…OrNull` forms), `toIntegerList`, `toFloatList`, `toBooleanList`, `toStringList`, `nullIf`,
   `valueType`, `randomUUID`, `abs`, `sign`, `ceil`, `floor`, `round` (also
   `round(x, precision[, mode])` with `UP`, `DOWN`, `CEILING`, `FLOOR`, `HALF_UP` (default),

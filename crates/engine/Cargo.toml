@@ -24,6 +24,8 @@ serde = { version = "1.0", default-features = false, features = ["std"] }
 # Matching `=~` (the engine parses Java's syntax and translates it). `unicode-case` for
 # `(?i)`; `perf` for the fast matchers.
 regex = { version = "1.13", default-features = false, features = ["std", "perf", "unicode-case"] }
+# `normalize()` and `IS NORMALIZED` (NFC, NFD, NFKC, NFKD).
+unicode-normalization = { version = "0.1.26", default-features = false }
 
 [features]
 # GPU kernels (`gpu_kernels`, `WgpuKernels`) through wgpu: Vulkan, Direct3D 12 or Metal.
