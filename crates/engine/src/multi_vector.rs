@@ -2,9 +2,12 @@
 //! stored one after another in one flat list, scored as `vector.maxSim` scores them. An
 //! exact index scores every token vector against every query vector; an approximate one
 //! takes candidates from a graph (HNSW) of all token vectors, the nearest few of each
-//! query vector, and scores those entities.
+//! query vector, and scores those entities. That graph is kept in a file, as the graph of a
+//! dense approximate index is (see `hnsw/file.rs`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io;
+use std::path::Path;
 
 use graphbuff_core::{
     Changes, Error, GraphStore, IndexDef, IndexEntity, IndexKind, Result, Value, VectorRows, VectorScores,
@@ -12,15 +15,27 @@ use graphbuff_core::{
 };
 
 use crate::filter_column::{FilterColumn, Predicate, Selection};
-use crate::hnsw::{Bounds, Graph, Metric};
+use crate::hnsw::{Bounds, Graph, Loaded, Metric};
 use crate::procedures::ProcedureContext;
 use crate::vector::{
-    FREE, Method, Nearest, SUBSET_ROWS, SUBSET_SHARE, VectorIndex, best_k, covered_value, filter_columns, for_each_entity,
-    max_sim_of, near_the_cut, property, read_filters, search_width, vector_arg,
+    FREE, LOAD_DROPPED_SHARE, MIN_SAVED, Method, Nearest, SAVE_EDITS, SAVE_SHARE, SUBSET_ROWS, SUBSET_SHARE, VectorIndex,
+    best_k, covered_value, filter_columns, for_each_entity, max_sim_of, near_the_cut, property, read_filters, search_width,
+    vector_arg,
 };
 
 /// [`MultiIndex`]'s owner of a row or graph node not in use.
 const NONE: u32 = u32::MAX;
+
+/// A graph node is saved as the entity it is of and which of the entity's vectors (not
+/// counting zero ones) it is, in one number: the vector in the low bits.
+const TOKEN_BITS: u32 = 20;
+const TOKEN_MASK: u64 = (1 << TOKEN_BITS) - 1;
+
+/// The number a graph node of vector `token` of entity `entity` is saved as; `None` if
+/// they do not fit (the graph is not saved then).
+fn node_key(entity: u64, token: usize) -> Option<u64> {
+    (entity < (1 << (64 - TOKEN_BITS)) - 1 && (token as u64) <= TOKEN_MASK).then(|| entity << TOKEN_BITS | token as u64)
+}
 
 /// The query vectors of `value` (`None` for null): a list of vectors of the index's
 /// `dimensions`, as `vector.embedMulti` makes it, or all of them in one flat list.
@@ -99,6 +114,25 @@ fn read_doc(store: &dyn GraphStore, def: &IndexDef, id: u64, value: &Value) -> R
     Ok(Some(Doc { vectors: v.iter().map(|x| *x as f32).collect(), filters: read_filters(store, def, id)? }))
 }
 
+/// The entities index `def` has in `store`, with what it keeps of them.
+fn read_docs(store: &dyn GraphStore, def: &IndexDef, interrupt: &dyn Fn() -> Result<()>) -> Result<Vec<(u64, Doc)>> {
+    let mut docs = Vec::new();
+    for_each_entity(store, def, interrupt, |id, value| {
+        if let Some(doc) = read_doc(store, def, id, &value)? {
+            docs.push((id, doc));
+        }
+        Ok(())
+    })?;
+    Ok(docs)
+}
+
+/// The direction (unit length) of a token vector, as the graph keeps it, and its norm;
+/// `None` for a zero vector, which is not in the graph.
+fn direction(v: &[f32]) -> Option<(Vec<f32>, f64)> {
+    let norm = v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+    (norm != 0.0).then(|| (v.iter().map(|x| (f64::from(*x) / norm) as f32).collect(), norm))
+}
+
 /// Where the token vectors are kept.
 #[derive(Clone)]
 enum Tokens {
@@ -136,6 +170,8 @@ pub(crate) struct MultiIndex {
     filters: Vec<FilterColumn>,
     dead: usize,
     tokens: Tokens,
+    /// Graph nodes inserted and taken out, since the graph was loaded if it was.
+    edits: u64,
 }
 
 impl MultiIndex {
@@ -144,13 +180,7 @@ impl MultiIndex {
     }
 
     pub fn build(store: &dyn GraphStore, def: &IndexDef, interrupt: &dyn Fn() -> Result<()>) -> Result<MultiIndex> {
-        let mut docs = Vec::new();
-        for_each_entity(store, def, interrupt, |id, value| {
-            if let Some(doc) = read_doc(store, def, id, &value)? {
-                docs.push((id, doc));
-            }
-            Ok(())
-        })?;
+        let docs = read_docs(store, def, interrupt)?;
         let d = dimensions(def);
         let tokens = match def.kind {
             IndexKind::MultiVector { hnsw: Some(h), .. } => Tokens::Graph {
@@ -173,6 +203,7 @@ impl MultiIndex {
             filters: filter_columns(def),
             dead: 0,
             tokens,
+            edits: 0,
         };
         let mut writes = BTreeMap::new();
         for (n, (id, doc)) in docs.into_iter().enumerate() {
@@ -216,13 +247,12 @@ impl MultiIndex {
             Tokens::Graph { graph, owner, norms, zero, max_norm } => {
                 zero.push(false);
                 for v in doc.vectors.chunks_exact(d) {
-                    let norm = v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
-                    if norm == 0.0 {
+                    let Some((unit, norm)) = direction(v) else {
                         zero[slot as usize] = true;
                         continue;
-                    }
-                    let unit: Vec<f32> = v.iter().map(|x| (f64::from(*x) / norm) as f32).collect();
+                    };
                     let node = graph.insert(&unit);
+                    self.edits += 1;
                     debug_assert_eq!(node as usize, owner.len());
                     owner.push(slot);
                     norms.push(norm as f32);
@@ -256,6 +286,7 @@ impl MultiIndex {
                 for node in mine {
                     graph.remove(node);
                     owner[node as usize] = NONE;
+                    self.edits += 1;
                 }
             }
         }
@@ -338,9 +369,160 @@ impl MultiIndex {
             Tokens::Flat { .. } => 0,
         };
         if (self.dead > 64 && self.dead > self.slot_of.len()) || (removed_nodes > 64 && removed_nodes > self.live_vectors()) {
+            let edits = self.edits;
             *self = MultiIndex::build(store, &self.def, interrupt)?;
+            self.edits += edits;
         }
         Ok(())
+    }
+
+    /// What a saved graph of index `def` must be of (not the filter properties: their
+    /// values are read from the store). Unlike a dense index's, it starts with `multi`.
+    fn key(def: &IndexDef) -> Vec<u8> {
+        let IndexKind::MultiVector { dimensions, hnsw: Some(h) } = def.kind else { unreachable!("an approximate index") };
+        let mut key = format!("multi|{}|{dimensions}|{}|{}", def.entity.text(), h.m, h.ef_construction);
+        for s in [&def.name, &def.label, &def.properties[0]] {
+            key += &format!("|{}:{s}", s.len());
+        }
+        key.into_bytes()
+    }
+
+    /// The saved number of each graph node ([`node_key`]); `None` if one does not fit.
+    fn node_keys(&self) -> Option<Vec<u64>> {
+        let Tokens::Graph { graph, .. } = &self.tokens else { return None };
+        // Deleted nodes are saved without one.
+        let mut keys = vec![0; graph.slots()];
+        for (slot, mine) in self.vectors_of.iter().enumerate() {
+            for (token, &node) in mine.iter().enumerate() {
+                keys[node as usize] = node_key(self.ids[slot], token)?;
+            }
+        }
+        Some(keys)
+    }
+
+    /// Writes the graph of an approximate index to `file`; removes the file instead if the
+    /// graph is too small to be worth it, or cannot be saved.
+    pub fn save(&self, file: &Path) -> io::Result<()> {
+        let Tokens::Graph { graph, .. } = &self.tokens else { return Ok(()) };
+        match self.node_keys().filter(|_| graph.live() >= MIN_SAVED) {
+            Some(keys) => graph.save(file, &MultiIndex::key(&self.def), &keys),
+            None => match std::fs::remove_file(file) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        }
+    }
+
+    pub fn edits(&self) -> u64 {
+        self.edits
+    }
+
+    pub fn save_due(&self, unsaved: u64) -> bool {
+        match &self.tokens {
+            Tokens::Graph { graph, .. } => unsaved >= SAVE_EDITS.max(graph.live() as u64 / SAVE_SHARE),
+            Tokens::Flat { .. } => false,
+        }
+    }
+
+    /// The contents of approximate index `def` in `store`, with the graph saved in `file`.
+    /// An entity whose vectors are not all in it as they are now has its nodes taken out
+    /// and its vectors inserted anew. `None` if there is no graph of the index, or too
+    /// much of it is not of this state.
+    pub fn load(
+        file: &Path,
+        store: &dyn GraphStore,
+        def: &IndexDef,
+        interrupt: &dyn Fn() -> Result<()>,
+    ) -> Result<Option<MultiIndex>> {
+        let IndexKind::MultiVector { hnsw: Some(h), .. } = def.kind else { return Ok(None) };
+        if !file.is_file() {
+            return Ok(None);
+        }
+        let d = dimensions(def);
+        let docs = read_docs(store, def, interrupt)?;
+        // The directions and norms of each entity's vectors that are not zero, and whether
+        // one is.
+        let directions: Vec<(Vec<(Vec<f32>, f64)>, bool)> = docs
+            .iter()
+            .map(|(_, doc)| {
+                let all: Vec<_> = doc.vectors.chunks_exact(d).map(direction).collect();
+                let zero = all.iter().any(Option::is_none);
+                (all.into_iter().flatten().collect(), zero)
+            })
+            .collect();
+        interrupt()?;
+        let at: HashMap<u64, usize> = docs.iter().enumerate().map(|(i, (id, _))| (*id, i)).collect();
+        let vector = |key: u64| {
+            let i = *at.get(&(key >> TOKEN_BITS))?;
+            directions[i].0.get((key & TOKEN_MASK) as usize).map(|(u, _)| &u[..])
+        };
+        let empty = Graph::new(d, Metric::Cosine, usize::from(h.m), usize::from(h.ef_construction));
+        let Some(Loaded { mut graph, ids: keys, dropped }) = Graph::load(file, &MultiIndex::key(def), empty, vector)
+        else {
+            return Ok(None);
+        };
+        if dropped > 64 && dropped > graph.live() / LOAD_DROPPED_SHARE {
+            return Ok(None);
+        }
+        // The live nodes of each entity, by which of its vectors they are.
+        let mut nodes_of: HashMap<u64, Vec<(u64, u32)>> = HashMap::new();
+        for (node, &key) in keys.iter().enumerate() {
+            if graph.is_live(node as u32) {
+                nodes_of.entry(key >> TOKEN_BITS).or_default().push((key & TOKEN_MASK, node as u32));
+            }
+        }
+        let slots = graph.slots();
+        let (mut owner, mut norms, mut zero, mut max_norm) = (vec![NONE; slots], vec![0.0; slots], Vec::new(), 0f64);
+        let (mut ids, mut slot_of, mut vectors_of, mut filters) = (Vec::new(), HashMap::new(), Vec::new(), filter_columns(def));
+        let mut edits = dropped as u64;
+        let mut again = Vec::new();
+        for ((id, doc), (units, has_zero)) in docs.into_iter().zip(directions) {
+            let mut mine = nodes_of.remove(&id).unwrap_or_default();
+            // The file has no two nodes of one vector, nor any of a vector it does not have.
+            if mine.len() != units.len() {
+                for (_, node) in mine {
+                    graph.remove(node);
+                    edits += 1;
+                }
+                again.push((id, doc));
+                continue;
+            }
+            mine.sort_unstable();
+            let slot = ids.len() as u32;
+            ids.push(id);
+            slot_of.insert(id, slot);
+            for (column, value) in filters.iter_mut().zip(&doc.filters) {
+                column.push(value);
+            }
+            zero.push(has_zero);
+            for (&(_, node), (_, norm)) in mine.iter().zip(&units) {
+                owner[node as usize] = slot;
+                norms[node as usize] = *norm as f32;
+                max_norm = max_norm.max(*norm);
+            }
+            vectors_of.push(mine.into_iter().map(|(_, node)| node).collect());
+        }
+        if graph.removed() > 64 && graph.removed() > graph.live() {
+            return Ok(None);
+        }
+        let mut ix = MultiIndex {
+            def: def.clone(),
+            ids,
+            slot_of,
+            vectors_of,
+            filters,
+            dead: 0,
+            tokens: Tokens::Graph { graph, owner, norms, zero, max_norm },
+            edits,
+        };
+        let mut writes = BTreeMap::new();
+        for (n, (id, doc)) in again.into_iter().enumerate() {
+            if n % 256 == 255 {
+                interrupt()?;
+            }
+            ix.add(id, doc, &mut writes);
+        }
+        Ok(Some(ix))
     }
 
     /// The approximate MaxSim of slot `slot` against `q` (from the f32 vectors kept).
@@ -549,6 +731,34 @@ mod tests {
             VectorIndex::Multi(m) => m.clone(),
             _ => panic!("a multi-vector index"),
         }
+    }
+
+    #[test]
+    fn node_keys() {
+        assert_eq!(node_key(3, 5), Some(3 << 20 | 5));
+        assert_eq!(node_key(3, 1 << 20), None);
+        assert_eq!(node_key((1 << 44) - 1, 0), None, "would be a deleted node's");
+        assert_eq!(node_key((1 << 44) - 2, (1 << 20) - 1), Some(u64::MAX - (1 << 20)));
+        // An index whose keys do not fit saves no graph, and removes one saved before.
+        let dir = std::env::temp_dir().join(format!("graphbuff-multi-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("hnsw-0000000000000000.graph");
+        let db = crate::Database::in_memory();
+        db.execute(
+            "CREATE VECTOR INDEX m FOR (d:D) ON d.v OPTIONS {indexConfig: {`vector.type`: 'multi', \
+             `vector.dimensions`: 1, `vector.hnsw.enabled`: true}}",
+        )
+        .unwrap();
+        db.execute("UNWIND range(1, 1100) AS i CREATE (:D {v: [i]})").unwrap();
+        db.execute("CALL db.index.vector.queryNodes('m', 1, [[1]])").unwrap();
+        let mut ix = index(&db, "m");
+        ix.save(&file).unwrap();
+        assert!(file.is_file());
+        ix.ids[0] = 1 << 50;
+        std::fs::write(&file, b"x").unwrap();
+        ix.save(&file).unwrap();
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
