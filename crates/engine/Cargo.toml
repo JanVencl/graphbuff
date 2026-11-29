@@ -13,6 +13,8 @@ graphbuff-gpu = { workspace = true, optional = true }
 # Gzip files for `LOAD CSV`. The pure-Rust backend (miniz_oxide), which also builds for
 # the browser.
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+# Decoding CSV fields for `LOAD CSV` and bulk import (no_std, no allocation).
+csv-core = { version = "0.1", default-features = false }
 
 [features]
 # GPU kernels (`gpu_kernels`, `WgpuKernels`) through wgpu: Vulkan, Direct3D 12 or Metal.

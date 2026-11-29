@@ -1,5 +1,5 @@
-//! `LOAD CSV`: finding the file and reading its records, without dependencies. A file
-//! (or response) that starts like gzip is decompressed as it is read.
+//! `LOAD CSV`: finding the file and reading its records (with `csv-core`). A file (or
+//! response) that starts like gzip is decompressed as it is read.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
@@ -125,16 +125,23 @@ pub(crate) type Field = (String, bool);
 
 /// Reads CSV records (RFC 4180: quoted fields may hold the terminator, line breaks and
 /// doubled quotes) with a one-byte field terminator. Records end at `\n`, `\r\n` or `\r`;
-/// empty lines are skipped.
+/// empty lines are skipped. `csv-core` decodes the fields; this reader adds what it does
+/// not report: whether a field was quoted (an unquoted empty field is null), line numbers,
+/// and an error for a quoted field the file ends in.
 pub(crate) struct CsvReader {
     input: BufReader<Box<dyn Read + Send>>,
-    terminator: u8,
+    parser: csv_core::Reader,
     /// The file or URL, for messages.
     name: String,
     /// Lines read so far (for error messages).
     line: u64,
     record_line: u64,
     started: bool,
+    /// The last line break counted was a `\r` (so a `\n` right after it ends no line).
+    after_cr: bool,
+    /// The bytes the parser read for the current field, and the field it decoded.
+    raw: Vec<u8>,
+    out: Vec<u8>,
 }
 
 impl CsvReader {
@@ -148,39 +155,41 @@ impl CsvReader {
     pub fn from_reader(name: String, input: Box<dyn Read + Send>, terminator: u8) -> Result<CsvReader> {
         let mut raw = BufReader::with_capacity(64 * 1024, input);
         let gzip = crate::gzip::is_gzip(raw.fill_buf().map_err(|e| Error::Runtime(format!("cannot read {name}: {e}")))?);
-        let input: Box<dyn Read + Send> = if gzip { Box::new(crate::gzip::GzDecoder::new(raw)) } else { Box::new(raw) };
+        let mut input: Box<dyn Read + Send> = if gzip { Box::new(crate::gzip::GzDecoder::new(raw)) } else { Box::new(raw) };
+        // `csv-core` skips a UTF-8 BOM only if its first input holds all of it (and takes
+        // input that is just the BOM for the end): give it the first 4 bytes together.
+        let mut start = [0u8; 4];
+        let mut have = 0;
+        while have < start.len() {
+            match input.read(&mut start[have..]) {
+                Ok(0) => break,
+                Ok(n) => have += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(Error::Runtime(format!("cannot read {name}: {e}"))),
+            }
+        }
+        let input: Box<dyn Read + Send> = Box::new(std::io::Cursor::new(start[..have].to_vec()).chain(input));
+        let parser = csv_core::ReaderBuilder::new()
+            .delimiter(terminator)
+            .quote(b'"')
+            .double_quote(true)
+            .terminator(csv_core::Terminator::CRLF)
+            .build();
         Ok(CsvReader {
             input: BufReader::with_capacity(64 * 1024, input),
-            terminator,
+            parser,
             name,
             line: 0,
             record_line: 0,
             started: false,
+            after_cr: false,
+            raw: Vec::new(),
+            out: vec![0; 1024],
         })
     }
 
-    fn byte(&mut self) -> Result<Option<u8>> {
-        let buf = self
-            .input
-            .fill_buf()
-            .map_err(|e| Error::Runtime(format!("cannot read {}: {e}", self.name)))?;
-        let Some(&b) = buf.first() else {
-            return Ok(None);
-        };
-        self.input.consume(1);
-        Ok(Some(b))
-    }
-
-    fn peek(&mut self) -> Result<Option<u8>> {
-        let buf = self
-            .input
-            .fill_buf()
-            .map_err(|e| Error::Runtime(format!("cannot read {}: {e}", self.name)))?;
-        Ok(buf.first().copied())
-    }
-
-    fn text(&self, bytes: Vec<u8>) -> Result<String> {
-        String::from_utf8(bytes).map_err(|_| {
+    fn text(&self, bytes: &[u8]) -> Result<String> {
+        String::from_utf8(bytes.to_vec()).map_err(|_| {
             Error::Runtime(format!("{} line {}: not valid UTF-8", self.name, self.line + 1))
         })
     }
@@ -195,73 +204,96 @@ impl CsvReader {
         self.record_line
     }
 
-    /// The next record, or `None` at the end of the file.
-    pub fn next_record(&mut self) -> Result<Option<Vec<Field>>> {
-        if !self.started {
-            self.started = true;
-            let bom = [0xEF, 0xBB, 0xBF];
-            if self.input.fill_buf().map(|b| b.starts_with(&bom)).unwrap_or(false) {
-                self.input.consume(3);
+    /// Reads one field into `self.raw` (the bytes read) and `self.out[..len]` (the field).
+    /// Returns the length and whether the field ends its record, or `None` at the end.
+    fn field(&mut self) -> Result<Option<(usize, bool)>> {
+        self.raw.clear();
+        let mut len = 0;
+        loop {
+            let input = self
+                .input
+                .fill_buf()
+                .map_err(|e| Error::Runtime(format!("cannot read {}: {e}", self.name)))?;
+            let (res, nin, nout) = self.parser.read_field(input, &mut self.out[len..]);
+            self.raw.extend_from_slice(&input[..nin]);
+            self.input.consume(nin);
+            len += nout;
+            match res {
+                csv_core::ReadFieldResult::InputEmpty => {}
+                csv_core::ReadFieldResult::OutputFull => {
+                    let grown = self.out.len() * 2;
+                    self.out.resize(grown, 0);
+                }
+                csv_core::ReadFieldResult::Field { record_end } => return Ok(Some((len, record_end))),
+                csv_core::ReadFieldResult::End => return Ok(None),
             }
         }
-        loop {
-            self.record_line = self.line + 1;
-            let mut fields: Vec<Field> = Vec::new();
-            let mut cur: Vec<u8> = Vec::new();
-            let mut quoted = false;
-            let mut any = false;
-            loop {
-                let Some(b) = self.byte()? else {
-                    if !any {
-                        return Ok(None);
-                    }
-                    fields.push((self.text(cur)?, quoted));
-                    return Ok(Some(fields));
-                };
-                any = true;
-                if b == self.terminator {
-                    fields.push((self.text(std::mem::take(&mut cur))?, quoted));
-                    quoted = false;
-                } else if b == b'\n' || b == b'\r' {
-                    if b == b'\r' && self.peek()? == Some(b'\n') {
-                        self.byte()?;
-                    }
+    }
+
+    /// Counts the line breaks in `bytes`, read outside quotes: `\n`, `\r\n` or `\r`.
+    fn count_breaks(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            match b {
+                b'\n' if self.after_cr => self.after_cr = false,
+                b'\n' => self.line += 1,
+                b'\r' => {
                     self.line += 1;
-                    break;
-                } else if b == b'"' && cur.is_empty() && !quoted {
-                    quoted = true;
-                    let start = self.line + 1;
-                    loop {
-                        match self.byte()? {
-                            None => {
-                                return Err(Error::Runtime(format!(
-                                    "{} line {start}: unterminated quoted field",
-                                    self.name
-                                )));
-                            }
-                            Some(b'"') if self.peek()? == Some(b'"') => {
-                                self.byte()?;
-                                cur.push(b'"');
-                            }
-                            Some(b'"') => break,
-                            Some(c) => {
-                                if c == b'\n' {
-                                    self.line += 1;
-                                }
-                                cur.push(c);
-                            }
-                        }
-                    }
-                } else {
-                    cur.push(b);
+                    self.after_cr = true;
                 }
+                _ => self.after_cr = false,
             }
-            // An empty line is no record.
-            if fields.is_empty() && cur.is_empty() && !quoted {
-                continue;
+        }
+    }
+
+    /// The next record, or `None` at the end of the file.
+    pub fn next_record(&mut self) -> Result<Option<Vec<Field>>> {
+        let mut fields: Vec<Field> = Vec::new();
+        loop {
+            let Some((len, record_end)) = self.field()? else {
+                return Ok(None);
+            };
+            let raw = std::mem::take(&mut self.raw);
+            let mut body = &raw[..];
+            if !self.started {
+                // The BOM `csv-core` skipped.
+                self.started = true;
+                body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
             }
-            fields.push((self.text(cur)?, quoted));
-            return Ok(Some(fields));
+            if fields.is_empty() {
+                // The parser skips empty lines before a record.
+                let blank = body.iter().take_while(|&&b| b == b'\r' || b == b'\n').count();
+                self.count_breaks(&body[..blank]);
+                body = &body[blank..];
+                self.record_line = self.line + 1;
+            }
+            let quoted = body.first() == Some(&b'"');
+            if quoted {
+                let start = self.line + 1;
+                // The closing quote: one not doubled.
+                let mut i = 1;
+                let close = loop {
+                    match body[i..].iter().position(|&b| b == b'"') {
+                        None => {
+                            return Err(Error::Runtime(format!(
+                                "{} line {start}: unterminated quoted field",
+                                self.name
+                            )));
+                        }
+                        Some(j) if body.get(i + j + 1) == Some(&b'"') => i += j + 2,
+                        Some(j) => break i + j,
+                    }
+                };
+                self.line += body[1..close].iter().filter(|&&b| b == b'\n').count() as u64;
+                self.after_cr = false;
+                body = &body[close + 1..];
+            }
+            self.count_breaks(body);
+            let text = self.text(&self.out[..len])?;
+            self.raw = raw;
+            fields.push((text, quoted));
+            if record_end {
+                return Ok(Some(fields));
+            }
         }
     }
 }
@@ -286,6 +318,44 @@ mod tests {
 
     fn f(s: &str, q: bool) -> Field {
         (s.to_string(), q)
+    }
+
+    /// Gives its bytes one at a time.
+    struct Trickle(Vec<u8>, usize);
+
+    impl Read for Trickle {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some(&b) = self.0.get(self.1) else { return Ok(0) };
+            buf[0] = b;
+            self.1 += 1;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn short_reads_lines_and_errors() {
+        let read = |text: &[u8]| {
+            let mut r = CsvReader::from_reader("t".into(), Box::new(Trickle(text.to_vec(), 0)), b',').unwrap();
+            let mut out = Vec::new();
+            loop {
+                match r.next_record() {
+                    Ok(Some(rec)) => out.push((r.record_line(), rec)),
+                    Ok(None) => return Ok(out),
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+        };
+        // A BOM read a byte at a time is still skipped; a second one is data.
+        assert_eq!(read(b"\xEF\xBB\xBFa\r\n").unwrap(), vec![(1, vec![f("a", false)])]);
+        assert_eq!(read(b"\xEF\xBB\xBF").unwrap(), vec![]);
+        assert_eq!(read("\u{feff}\u{feff}x".as_bytes()).unwrap(), vec![(1, vec![f("\u{feff}x", false)])]);
+        // Line numbers count `\n`, `\r\n` and `\r`, empty lines and breaks in quotes.
+        assert_eq!(
+            read(b"a\r\r\n\"b\nc\",d\re\n").unwrap(),
+            vec![(1, vec![f("a", false)]), (3, vec![f("b\nc", true), f("d", false)]), (5, vec![f("e", false)])]
+        );
+        assert_eq!(read(b"a\n\"b\n\"\"c").unwrap_err(), "RuntimeError: t line 2: unterminated quoted field");
+        assert_eq!(read(b"a\n\n\xff,b").unwrap_err(), "RuntimeError: t line 3: not valid UTF-8");
     }
 
     #[test]
