@@ -955,7 +955,8 @@ fn flat_rows(d: usize, n: usize) -> Tokens {
 /// highest `vector.maxSim(q, …)`. Exact, except for an approximate index on a committed
 /// state: the entities of the [`search_width`]`(k)` vectors its graph finds nearest to
 /// each query vector are scored, so one whose vectors are each a little less near can be
-/// missed.
+/// missed; and for a compressed one, whose candidates come from its centroids
+/// ([`MultiIndex::centroid_candidates`]). The scores returned are always exact.
 pub(crate) fn nearest(
     ctx: &ProcedureContext<'_>,
     def: &IndexDef,
@@ -1069,11 +1070,11 @@ mod tests {
 
     #[test]
     fn rows_follow_commits() {
-        for hnsw in [false, true] {
+        for how in ["`vector.hnsw.enabled`: false", "`vector.hnsw.enabled`: true", "`vector.compression.enabled`: true"] {
             let db = crate::Database::in_memory();
             db.execute(&format!(
                 "CREATE VECTOR INDEX m FOR (d:D) ON d.v OPTIONS {{indexConfig: {{`vector.type`: 'multi', \
-                 `vector.dimensions`: 2, `vector.hnsw.enabled`: {hnsw}}}}}"
+                 `vector.dimensions`: 2, {how}}}}}"
             ))
             .unwrap();
             db.execute("UNWIND range(1, 100) AS i CREATE (:D {k: i, v: [1, 0, 0, i]})").unwrap();
@@ -1099,5 +1100,47 @@ mod tests {
             assert_eq!(top(&db), ["40", "39"]);
             assert_eq!(index(&db, "m").slot_of.len(), 90);
         }
+    }
+
+    /// The trained of a compressed index, and its number of centroids.
+    fn trained(ix: &MultiIndex) -> (usize, usize) {
+        let Tokens::Compressed(c) = &ix.tokens else { panic!("a compressed index") };
+        (c.trained, c.book.len())
+    }
+
+    #[test]
+    fn compressed_trains_again() {
+        let db = crate::Database::in_memory();
+        db.execute(
+            "CREATE VECTOR INDEX m FOR (d:D) ON d.v OPTIONS {indexConfig: {`vector.type`: 'multi', \
+             `vector.dimensions`: 2, `vector.compression.enabled`: true}}",
+        )
+        .unwrap();
+        let q = "CALL db.index.vector.queryNodes('m', 1, [[1, 0]]) YIELD node RETURN node.k";
+        let top = |db: &crate::Database| db.execute(q).unwrap().rows.iter().map(|r| r[0].to_string()).collect::<Vec<_>>();
+        // Built empty: no centroids, until there are vectors.
+        assert!(top(&db).is_empty());
+        assert_eq!(trained(&index(&db, "m")), (0, 0));
+        db.execute("CREATE (:D {k: 0, v: [0, 0, 1, 0]})").unwrap();
+        assert_eq!(top(&db), ["0"]);
+        assert_eq!(trained(&index(&db, "m")), (1, 1));
+        // New vectors go to the centroids there are, until there are twice as many as they
+        // were trained on (at least 64). The second vector of these is zero: no row.
+        db.execute("UNWIND range(1, 40) AS i CREATE (:D {k: i, v: [cos(i), sin(i), 0, 0]})").unwrap();
+        assert_eq!(top(&db), ["0"]);
+        let ix = index(&db, "m");
+        assert_eq!((trained(&ix).0, ix.live_vectors()), (1, 41));
+        db.execute("UNWIND range(41, 100) AS i CREATE (:D {k: i, v: [cos(i), sin(i)]})").unwrap();
+        assert_eq!(top(&db), ["0"]);
+        let ix = index(&db, "m");
+        let (n, centroids) = trained(&ix);
+        assert_eq!((n, ix.live_vectors()), (101, 101));
+        assert_eq!(centroids, auto_centroids(101));
+        // A zero vector scores 0, as `vector.maxSim` scores it.
+        db.execute("MATCH (d:D) WHERE d.k > 0 SET d.v = [-1, 0]").unwrap();
+        db.execute("CREATE (:D {k: -1, v: [0, 0]})").unwrap();
+        let q = "CALL db.index.vector.queryNodes('m', 2, [[1, 0]]) YIELD node, score RETURN node.k, score";
+        let rows: Vec<String> = db.execute(q).unwrap().rows.iter().map(|r| format!("{} {}", r[0], r[1])).collect();
+        assert_eq!(rows, ["0 1.0", "-1 0.0"]);
     }
 }

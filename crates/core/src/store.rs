@@ -1837,3 +1837,53 @@ pub struct IndexStats {
     /// Distinct indexed values or value combinations (`1` and `1.0` count once).
     pub distinct: usize,
 }
+
+#[cfg(test)]
+mod vector_definition_tests {
+    use super::*;
+    use crate::codec::{Decoder, Encoder};
+
+    fn encoded(def: &IndexDef) -> Vec<u8> {
+        let mut e = Encoder::new();
+        def.encode_vector(&mut e);
+        e.buf
+    }
+
+    #[test]
+    fn compressed_multi_vector_definitions() {
+        let plain = IndexDef::multi_vector("m", IndexEntity::Node, "D", "v", 1024);
+        let compressed = plain.clone().with_compression(CompressionConfig { centroids: 512, bits: 4 }).with_model("bge-m3");
+        for def in [&plain, &compressed, &compressed.clone().with_filters(["g".to_string()])] {
+            let buf = encoded(def);
+            assert_eq!(&IndexDef::decode_vector(&mut Decoder::new(&buf, "test")).unwrap(), def);
+        }
+        // The similarity byte: builds that do not know the flag see an unknown similarity
+        // (0.6 knew HNSW and model only; builds since, also sparse and multi).
+        let mut head = Encoder::new();
+        plain.encode(&mut head);
+        let at = head.buf.len() + 4;
+        let byte = encoded(&compressed)[at];
+        assert_eq!(byte, 1 | MULTI_FLAG | COMPRESSED_FLAG | MODEL_FLAG);
+        assert!(!matches!(byte & !(HNSW_FLAG | MODEL_FLAG | SPARSE_FLAG | MULTI_FLAG), 1 | 2));
+        assert_eq!(encoded(&plain)[at], 1 | MULTI_FLAG, "an index without compression is encoded as before");
+        // Refused: compression of another form, with HNSW, or out of range.
+        let bad = |def: IndexDef, flags: u8, tail: &[u8]| {
+            let mut buf = encoded(&def);
+            buf[at] |= flags;
+            buf.extend_from_slice(tail);
+            IndexDef::decode_vector(&mut Decoder::new(&buf, "test")).unwrap_err().to_string()
+        };
+        let dense = IndexDef::vector("m", IndexEntity::Node, "D", "v", 1024, VectorSimilarity::Cosine);
+        assert!(bad(dense, COMPRESSED_FLAG, &[0, 0, 0, 0, 2]).contains("bad compression"));
+        let hnsw = plain.clone().with_hnsw(HnswConfig::DEFAULT);
+        assert!(bad(hnsw, COMPRESSED_FLAG, &[0, 0, 0, 0, 2]).contains("bad compression"));
+        assert!(bad(plain.clone(), COMPRESSED_FLAG, &[0, 0, 0, 0, 3]).contains("bad compression"));
+        let too_many = (CompressionConfig::MAX_CENTROIDS + 1).to_le_bytes();
+        assert!(bad(plain.clone(), COMPRESSED_FLAG, &[too_many[0], too_many[1], too_many[2], too_many[3], 2]).contains("bad compression"));
+        // A new index is checked the same.
+        let both = plain.clone().with_hnsw(HnswConfig::DEFAULT).with_compression(CompressionConfig::DEFAULT);
+        assert!(both.check_new(&[]).unwrap_err().to_string().contains("not both"));
+        let bits = plain.with_compression(CompressionConfig { centroids: 0, bits: 3 });
+        assert!(bits.check_new(&[]).unwrap_err().to_string().contains("1, 2, 4 or 8"));
+    }
+}

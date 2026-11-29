@@ -10,6 +10,7 @@ models (`vector.embed`): see [Text embeddings](Embeddings.md).
 - [Querying an index](#querying-an-index)
 - [Filtered search](#filtered-search)
 - [Sparse and multi-vector indexes](#sparse-and-multi-vector-indexes)
+  - [Compressed multi-vector indexes (PLAID)](#compressed-multi-vector-indexes-plaid)
 - [What gets indexed](#what-gets-indexed)
 - [How it works](#how-it-works)
 - [Limits](#limits)
@@ -255,6 +256,9 @@ RETURN d.title, score;
   whose vectors are not all in the file as they are in the store has its vectors inserted
   anew; a file that is damaged, of another index, or out of date by more than one in eight
   of its vectors is ignored and the graph built.
+- `vector.compression.*` keeps the token vectors compressed (see
+  [Compressed multi-vector indexes](#compressed-multi-vector-indexes-plaid)), a fraction of
+  their size; searches are approximate then too.
 - Takes no `vector.similarity_function`: MaxSim compares by dot products (bge-m3's vectors
   have unit length, so they are cosines).
 
@@ -268,9 +272,89 @@ RETURN d.title, score;
 - `SHOW INDEXES` lists them with type `VECTOR` and `vector.type` in their options.
   `PROFILE` shows how a search ran: `by inverted index` (sparse), `by all vectors`,
   `by matching vectors` (only the entities that pass the filter, when they are few),
-  `by HNSW graph`, or `by scan of the store` (inside a transaction).
+  `by HNSW graph`, `by centroids` (compressed), or `by scan of the store` (inside a
+  transaction).
 - The MCP `search` tool uses dense indexes only.
 - 0.6 and older cannot open a store with either.
+
+### Compressed multi-vector indexes (PLAID)
+
+A multi-vector index keeps every token vector as f32: 4 KiB per bge-m3 token, so a few
+hundred tokens per document soon need more memory than the documents. With
+`vector.compression.*` it keeps each token vector as PLAID (ColBERTv2) does: the nearest of
+a set of centroids and a few bits per dimension for its difference from it.
+
+```cypher
+CREATE VECTOR INDEX doc_colbert FOR (d:Doc) ON d.colbert
+OPTIONS {indexConfig: {`vector.type`: 'multi', `vector.dimensions`: 1024,
+                       `vector.compression.enabled`: true}};
+```
+
+- `vector.compression.enabled: true` turns it on; `vector.compression.bits` (1, 2, 4 or
+  8, default 2) is the bits per dimension; `vector.compression.centroids` (1 to 65,536)
+  the number of centroids. Either of the last two turns it on. Without them, an index is
+  not compressed and its results are as before.
+- Without `centroids`, there are as many as the number of token vectors `n` calls for: a
+  power of two near `4 √n` (64 for 1,000 token vectors, 256 for 10,000, 2,048 for a
+  million), at most `n`. They are trained (spherical k-means, k-means++ start, 8 rounds on
+  up to 32 token vectors per centroid) on the directions of the token vectors when the
+  index is built. The residual's values are those of the `2^bits` quantiles of all residual
+  values.
+- Not with `vector.hnsw.*`: the centroids, not a graph, give the candidates.
+
+**Memory per token vector**: 2 bytes (centroid) + 4 (norm) + `bits × dimensions / 8`
+(residual), plus 12 bytes of bookkeeping (its entity's list, its entity, its centroid's
+list), and the
+centroids themselves (4 bytes × dimensions each):
+
+| bge-m3 (1024 dimensions) | Per token vector | Against f32 |
+|---|---|---|
+| Not compressed | 4,104 B | 1× |
+| `bits: 1` | 146 B | 28× smaller |
+| `bits: 2` (default) | 274 B | 15× smaller |
+| `bits: 4` | 530 B | 7.7× smaller |
+| `bits: 8` | 1,042 B | 3.9× smaller |
+
+The stored property is not changed: it keeps every number, and the exact scores come from
+it.
+
+**Search**, in PLAID's stages:
+
+1. The centroids nearest to each query vector: a sixteenth of them, at least 8 (more for a
+   large `k`). The entities with a token vector in their cells are the candidates (with
+   those with a zero vector, which score at least 0).
+2. If there are more than `max(8 × k, 256)`, those with the best MaxSim by their centroids
+   alone (a lookup per token vector).
+3. Those scored with their residuals, each with a bound on how far that score may be from
+   the exact one (the distance of each token vector from what it is kept as, times the
+   query vectors' norms).
+4. Those whose score may be among the best `k` within that bound, at most
+   `max(4 × k, 64)` of them (the best), scored exactly from the stored property, and the best
+   `k` returned.
+
+The scores returned are **exact**; the entities may not be. One can be missed if none of
+its token vectors is in a probed cell (1), it is not among the best by centroids (2), or it
+is not among the best by residuals (4). On clustered 16-dimension vectors (50 topics, 1,500
+to 3,600 documents of 3 to 8 vectors, the best 10, with and without a filter), the
+compressed index finds 98–99 % of them at 1 bit and 99–100 % at 2 bits and more, before and
+after commits. With few bits the bound of (3) is wide, so (4) takes the 64 best of what it
+leaves. A filter that matches few entities (`by matching vectors`) scores all of them with
+their residuals and exactly those within the bound, uncapped: its results are exact.
+
+**Commits** keep it current: a new token vector takes its nearest centroid, and those
+given up are taken out of their cells. The index is built again, the centroids trained
+again, once its token vectors are more than twice those it was trained on (and more than
+64), or when most of its entities changed, as other multi-vector indexes are. An index
+built with no token vectors has no centroids, and is built on the first commit that adds
+some.
+
+**Cost**: building assigns every token vector to its nearest centroid, `tokens × centroids
+× dimensions` multiplications (on all cores); a million bge-m3 tokens and 2,048 centroids
+should take minutes (an estimate from the multiplications, not measured). Set fewer `centroids` for a faster build and coarser cells. Nothing is
+saved to a file: the index is built again on its first query after a restart.
+
+0.6, and builds from before compression was added, cannot open a store with a compressed
+index (they refuse its definition); one without compression is stored as before.
 
 ## What gets indexed
 
@@ -304,12 +388,12 @@ This is how an exact index works; for HNSW, see above.
 ## Limits
 
 - An exact search scores all vectors, so its cost grows linearly with their number; an
-  HNSW index does not, but is approximate. There is no quantization.
+  HNSW index does not, but is approximate. Dense vectors have no quantization.
 - The filter of a `SEARCH` has no `OR`, `<>`, `IS NULL` or string predicates.
 - The in-memory rows of exact indexes are built again after a restart, on each index's
   first query. The HNSW build runs on one core.
 - Building a relationship vector index scans all relationships.
 - The Neo4j 2025 `VECTOR` value type, vector indexes on several labels, and `SEARCH` on
   full-text indexes are not supported.
-- A multi-vector index has no token pruning or compression of its vectors (as PLAID has):
-  it keeps every token vector.
+- A multi-vector index has no token pruning: it keeps every token vector (compressed, with
+  `vector.compression.*`). A compressed index is not saved to a file.

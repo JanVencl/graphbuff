@@ -41,6 +41,17 @@ the same notes.
   `vector.maxSim(…)`; a multi-vector index with `vector.hnsw.*` takes candidates from a
   graph of all token vectors. 0.6 and older cannot open a store with either. See
   [Sparse and multi-vector indexes](docs/Vectors.md#sparse-and-multi-vector-indexes).
+- Compressed multi-vector indexes: with `` `vector.compression.enabled`: true `` (and
+  optionally `vector.compression.bits`, 1, 2, 4 or 8, and `vector.compression.centroids`) a
+  multi-vector index keeps each token vector as PLAID does, a k-means centroid and a few
+  bits per dimension of its residual: 274 bytes per bge-m3 token at the default 2 bits,
+  against 4 KiB. Candidates come from the centroids nearest to each query vector; the best
+  are scored exactly from the stored property, so the scores returned are exact while an
+  entity can be missed (99 % or more of the best 10 found at 2 bits on clustered test
+  vectors). Commits assign new vectors to the centroids; the index is trained again once
+  its vectors double. Off by default: other indexes and their results are unchanged. Builds
+  from before cannot open a store with a compressed index. See
+  [Compressed multi-vector indexes](docs/Vectors.md#compressed-multi-vector-indexes-plaid).
 
 ### Changed
 

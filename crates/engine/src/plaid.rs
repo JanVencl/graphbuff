@@ -4,7 +4,7 @@
 //! difference from that centroid (its residual), each dimension of which is one of
 //! `2^bits` values (the quantiles of all residual values). A token vector takes a 16-bit
 //! centroid, a 32-bit norm and `bits` per dimension: 262 bytes for bge-m3's 1024
-//! dimensions at 2 bits, against 4096 for its f32 vector.
+//! dimensions at 2 bits (and 12 of bookkeeping), against 4096 for its f32 vector.
 //!
 //! The centroids also give the candidates of a search: those with a token vector in the
 //! cells of the centroids nearest to a query vector.
@@ -64,9 +64,8 @@ impl Rng {
 fn dot32(a: &[f32], b: &[f32]) -> f32 {
     // Four sums side by side, for the vectorizer.
     let mut s = [0f32; 4];
-    let (ca, cb) = (a.chunks_exact(4), b.chunks_exact(4));
-    let (ra, rb) = (ca.remainder(), cb.remainder());
-    for (x, y) in ca.zip(cb) {
+    let ((ca, ra), (cb, rb)) = (a.as_chunks::<4>(), b.as_chunks::<4>());
+    for (x, y) in ca.iter().zip(cb) {
         for i in 0..4 {
             s[i] += x[i] * y[i];
         }
