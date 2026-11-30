@@ -15,7 +15,7 @@ use graphbuff_core::spatial::EARTH_RADIUS_METERS;
 use graphbuff_core::{Changes, Crs, Error, GraphStore, IndexDef, IndexEntity, IndexKind, NodeId, Point, RelId, Result, Value};
 
 use crate::fulltext::for_each_entity;
-use crate::index_cache::{Cached, IndexCache};
+use crate::index_cache::{Cached, IndexCache, changed_ids};
 
 /// The settings `CREATE POINT INDEX … OPTIONS {indexConfig: {…}}` takes: Neo4j's
 /// `spatial.<crs>.min` and `spatial.<crs>.max` bounds (lists of numbers), accepted and
@@ -283,14 +283,8 @@ impl Cached for PointIndex {
     }
 
     fn apply(&mut self, store: &dyn GraphStore, changes: &Changes, interrupt: &dyn Fn() -> Result<()>) -> Result<()> {
-        let changed = match self.def.entity {
-            IndexEntity::Node => &changes.nodes,
-            IndexEntity::Relationship => &changes.rels,
-        };
-        for (n, &id) in changed.iter().enumerate() {
-            if n % 4096 == 4095 {
-                interrupt()?;
-            }
+        for id in changed_ids(changes, self.def.entity, 4096, interrupt) {
+            let id = id?;
             let p = self.current(store, id)?;
             self.remove(id);
             if let Some(p) = p {

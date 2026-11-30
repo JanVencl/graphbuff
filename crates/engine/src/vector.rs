@@ -17,7 +17,7 @@ use graphbuff_cypher::ast::IndexType;
 
 use crate::filter_column::{FilterColumn, Predicate, Selection, filter_value};
 use crate::hnsw::{Graph, Loaded, Metric};
-use crate::index_cache::{Cached, IndexCache};
+use crate::index_cache::{Cached, IndexCache, changed_ids};
 use crate::procedures::{ProcedureContext, ProcedureRows};
 
 /// The kind of index `CREATE [VECTOR | FULLTEXT | POINT] INDEX … OPTIONS {…}` asks for. A vector
@@ -695,15 +695,9 @@ impl Matrix {
     /// ones; the row of an unchanged vector stays, whatever its filter values. Laid out
     /// anew when the free rows run out or most rows are free.
     fn apply(&mut self, store: &dyn GraphStore, changes: &Changes, interrupt: &dyn Fn() -> Result<()>) -> Result<()> {
-        let changed = match self.def.entity {
-            IndexEntity::Node => &changes.nodes,
-            IndexEntity::Relationship => &changes.rels,
-        };
         let mut updates = Vec::new();
-        for (n, &id) in changed.iter().enumerate() {
-            if n % 4096 == 4095 {
-                interrupt()?;
-            }
+        for id in changed_ids(changes, self.def.entity, 4096, interrupt) {
+            let id = id?;
             let entry = current_entry(store, &self.def, id)?;
             if entry.is_some() || self.row_of.contains_key(&id) {
                 updates.push((id, entry));
@@ -901,14 +895,8 @@ impl Approximate {
     }
 
     fn apply(&mut self, store: &dyn GraphStore, changes: &Changes, interrupt: &dyn Fn() -> Result<()>) -> Result<()> {
-        let changed = match self.def.entity {
-            IndexEntity::Node => &changes.nodes,
-            IndexEntity::Relationship => &changes.rels,
-        };
-        for (n, &id) in changed.iter().enumerate() {
-            if n % 256 == 255 {
-                interrupt()?;
-            }
+        for id in changed_ids(changes, self.def.entity, 256, interrupt) {
+            let id = id?;
             let entry = current_entry(store, &self.def, id)?;
             if let Some(slot) = self.slot_of.get(&id).copied() {
                 if let Some(e) = &entry
