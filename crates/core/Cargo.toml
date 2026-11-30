@@ -9,3 +9,8 @@ rust-version.workspace = true
 [features]
 # Entry points for the fuzz targets in `fuzz/` (`graphbuff_core::fuzzing`); not for other use.
 fuzzing = []
+
+[dependencies]
+# The IANA time zone database, compiled in (`tz`): jiff-tzdb holds the TZif data, jiff reads it.
+jiff = { version = "1.0", default-features = false, features = ["alloc"] }
+jiff-tzdb = "1.0"
