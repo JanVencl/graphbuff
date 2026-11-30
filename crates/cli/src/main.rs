@@ -7,7 +7,7 @@ mod client;
 mod editor;
 mod format;
 mod highlight;
-mod prompt;
+use graphbuff_prompt as prompt;
 mod shell;
 mod split;
 mod style;

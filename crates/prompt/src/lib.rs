@@ -1,6 +1,7 @@
-//! Reading a new password for `graphbuff-server users` and the first administrator: on a
-//! terminal without echo and twice (the two must match); otherwise the first line of
-//! standard input.
+//! Asking on the terminal: for a line, shown as it is typed, or for a password, without
+//! echo. Shared by `graphbuff-server` (its `users` commands and the first administrator)
+//! and `graphbuff-cli` (logging in), so the platform code that turns echo off is in one
+//! place.
 
 use std::io::{self, BufRead, IsTerminal, Write};
 
@@ -13,28 +14,11 @@ pub fn interactive() -> bool {
 pub fn line(label: &str) -> io::Result<String> {
     eprint!("{label}");
     io::stderr().flush()?;
-    let mut line = String::new();
-    if io::stdin().lock().read_line(&mut line)? == 0 {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "standard input ended"));
-    }
-    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+    read_line()
 }
 
-/// Reads a new password: asked twice without echo when standard input is a terminal,
-/// else the first line of standard input.
-pub fn new_password() -> io::Result<String> {
-    if !io::stdin().is_terminal() {
-        return read_line();
-    }
-    let first = ask("password: ")?;
-    let again = ask("again: ")?;
-    if first != again {
-        return Err(io::Error::other("the passwords do not match"));
-    }
-    Ok(first)
-}
-
-fn ask(label: &str) -> io::Result<String> {
+/// Asks for a password without echo.
+pub fn password(label: &str) -> io::Result<String> {
     eprint!("{label}");
     io::stderr().flush()?;
     let line = {
@@ -45,9 +29,26 @@ fn ask(label: &str) -> io::Result<String> {
     line
 }
 
+/// Reads a new password: asked twice without echo when standard input is a terminal (the
+/// two must match), else the first line of standard input.
+pub fn new_password() -> io::Result<String> {
+    if !io::stdin().is_terminal() {
+        return read_line();
+    }
+    let first = password("password: ")?;
+    let again = password("again: ")?;
+    if first != again {
+        return Err(io::Error::other("the passwords do not match"));
+    }
+    Ok(first)
+}
+
+/// A line of standard input without its line ending; an error at the end of the input.
 fn read_line() -> io::Result<String> {
     let mut line = String::new();
-    io::stdin().lock().read_line(&mut line)?;
+    if io::stdin().lock().read_line(&mut line)? == 0 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "standard input ended"));
+    }
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 

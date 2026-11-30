@@ -1,6 +1,6 @@
 //! `graphbuff-server` — serves graphbuff databases over HTTP/JSON and Bolt.
 
-mod prompt;
+use graphbuff_prompt as prompt;
 mod settings;
 mod signal;
 

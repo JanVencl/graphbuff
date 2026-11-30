@@ -1,0 +1,9 @@
+[package]
+name = "graphbuff-prompt"
+description = "Terminal prompts for graphbuff-server and graphbuff-cli: lines, and passwords without echo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

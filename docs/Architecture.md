@@ -10,6 +10,7 @@ crates/
   gpu/     graphbuff-gpu     GPU kernel backend (`WgpuKernels`, WGSL shaders); optional
   server/  graphbuff-server  HTTP/JSON and Bolt server (`graphbuff-server` binary + embeddable `Server`)
   cli/     graphbuff-cli     command-line client for the server (`graphbuff-cli` binary)
+  prompt/  graphbuff-prompt  terminal prompts (lines, passwords without echo) for server and cli
 ```
 
 The **`GraphStore` trait** (`crates/core/src/store.rs`) is the seam between the query

@@ -3394,6 +3394,7 @@ version = "0.6.0"
 dependencies = [
  "base64 0.23.1",
  "graphbuff",
+ "graphbuff-prompt",
  "graphbuff-server",
  "rustls",
  "rustls-rustcrypto",
@@ -3435,6 +3436,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "graphbuff-prompt"
+version = "0.6.0"
+
+[[package]]
 name = "graphbuff-server"
 version = "0.6.0"
 dependencies = [
@@ -3443,6 +3448,7 @@ dependencies = [
  "getrandom 0.4.3",
  "graphbuff",
  "graphbuff-embed",
+ "graphbuff-prompt",
  "hmac 0.13.0",
  "httparse",
  "rustls",
