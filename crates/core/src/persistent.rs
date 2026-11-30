@@ -84,7 +84,7 @@ use std::sync::{Arc, LockResult, Mutex, MutexGuard};
 use btree::{MAX_KEY, PageAlloc};
 use pager::{DataFile, MAX_LOGGED_PAGES, PAGE_SIZE, PageKey, Pager, WAL_MAGIC};
 
-use crate::codec::{Decoder, Encoder, crc32};
+use crate::codec::{Decoder, Encoder, Records, crc32};
 use crate::hybrid::SyncPolicy;
 use crate::memory::{Interner, Token, check_storable, index_key, missing_node, missing_rel};
 use crate::store::{

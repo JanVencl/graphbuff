@@ -411,9 +411,87 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+/// Frames a log record: the payload's length (u32 LE), its CRC-32 (u32 LE), then the
+/// payload, as [`Records`] reads it back. `None` if the payload is too long for a record.
+pub(crate) fn frame(payload: &[u8]) -> Option<Vec<u8>> {
+    let len = u32::try_from(payload.len()).ok()?;
+    let mut frame = Vec::with_capacity(8 + payload.len());
+    frame.extend_from_slice(&len.to_le_bytes());
+    frame.extend_from_slice(&crc32(payload).to_le_bytes());
+    frame.extend_from_slice(payload);
+    Some(frame)
+}
+
+/// The log records [`frame`] wrote, from byte `start` of a log: `(offset, payload)` for
+/// each complete record, stopping at the first torn one (cut short or failing its CRC),
+/// as a crash in the middle of an append leaves it.
+pub(crate) struct Records<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Records<'a> {
+    pub(crate) fn new(bytes: &'a [u8], start: usize) -> Self {
+        Records { bytes, pos: start }
+    }
+
+    /// The end of the last record read: once iteration has stopped, the length of the
+    /// log's valid prefix.
+    pub(crate) fn end(&self) -> usize {
+        self.pos
+    }
+}
+
+impl<'a> Iterator for Records<'a> {
+    type Item = (usize, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let rest = self.bytes.get(self.pos..)?;
+        let header = rest.get(..8)?;
+        let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        let crc = u32::from_le_bytes(header[4..].try_into().unwrap());
+        let payload = rest.get(8..8usize.checked_add(len)?)?;
+        if crc32(payload) != crc {
+            return None;
+        }
+        let at = self.pos;
+        self.pos += 8 + len;
+        Some((at, payload))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_stop_at_a_torn_tail() {
+        let mut log = b"MAGIC".to_vec();
+        log.extend(frame(b"one").unwrap());
+        log.extend(frame(b"").unwrap());
+        log.extend(frame(b"three").unwrap());
+        let whole = log.len();
+        let read = |log: &[u8]| {
+            let mut r = Records::new(log, 5);
+            let got: Vec<(usize, Vec<u8>)> = r.by_ref().map(|(at, p)| (at, p.to_vec())).collect();
+            (got, r.end())
+        };
+        let (got, end) = read(&log);
+        assert_eq!(got, [(5, b"one".to_vec()), (16, vec![]), (24, b"three".to_vec())]);
+        assert_eq!(end, whole);
+        // Cut anywhere inside the last record: the first two remain.
+        for cut in 24..whole {
+            assert_eq!(read(&log[..cut]).1, 24, "cut at {cut}");
+        }
+        // A flipped payload byte fails the CRC.
+        log[whole - 1] ^= 1;
+        assert_eq!(read(&log), (got[..2].to_vec(), 24));
+        // A length past the end of the log, even one that would overflow.
+        let mut huge = b"MAGIC".to_vec();
+        huge.extend(u32::MAX.to_le_bytes());
+        huge.extend([0; 4]);
+        assert_eq!(read(&huge), (vec![], 5));
+    }
 
     #[test]
     fn crc32_known_vector() {

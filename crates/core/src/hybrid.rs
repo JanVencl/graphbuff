@@ -27,7 +27,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::codec::{Decoder, Encoder, crc32};
+use crate::codec::{Decoder, Encoder, Records, crc32, frame};
 use crate::persistent::older_format;
 use crate::store::{Adjacency, ConstraintDef, Direction, GraphStore, IndexDef, Scan, Snapshot};
 use crate::{Error, MemoryGraph, NodeId, RelId, Result, Value};
@@ -463,16 +463,8 @@ impl HybridGraph {
     /// Applies every complete record after the snapshot's sequence number. Returns the
     /// byte length of the valid prefix of the log.
     fn replay(bytes: &[u8], mem: &mut MemoryGraph, seq: &mut u64) -> Result<usize> {
-        let mut pos = WAL_MAGIC.len();
-        while bytes.len() - pos >= 8 {
-            let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-            let crc = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
-            let Some(payload) = bytes.get(pos + 8..pos + 8 + len) else {
-                break; // torn: the record extends past the end of the file
-            };
-            if crc32(payload) != crc {
-                break; // torn: partly written record
-            }
+        let mut records = Records::new(bytes, WAL_MAGIC.len());
+        for (pos, payload) in records.by_ref() {
             let what = format!("write-ahead log record at byte {pos}");
             let mut d = Decoder::new(payload, &what);
             let rseq = d.u64()?;
@@ -495,9 +487,8 @@ impl HybridGraph {
                 }
                 *seq = rseq;
             }
-            pos += 8 + len;
         }
-        Ok(pos)
+        Ok(records.end())
     }
 
     /// The directory this store lives in.
@@ -561,12 +552,8 @@ impl HybridGraph {
         for op in ops {
             op.encode(&mut e);
         }
-        let len = u32::try_from(e.buf.len())
-            .map_err(|_| Error::Storage("transaction is too large for one log record".into()))?;
-        let mut frame = Vec::with_capacity(8 + e.buf.len());
-        frame.extend_from_slice(&len.to_le_bytes());
-        frame.extend_from_slice(&crc32(&e.buf).to_le_bytes());
-        frame.extend_from_slice(&e.buf);
+        let frame =
+            frame(&e.buf).ok_or_else(|| Error::Storage("transaction is too large for one log record".into()))?;
 
         let start = self.wal_len;
         let sync = self.opts.sync == SyncPolicy::EveryCommit;
