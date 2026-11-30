@@ -4,9 +4,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use graphbuff_core::{Changes, Error, GraphStore, IndexDef, IndexEntity, Result, Value};
+use graphbuff_core::{Changes, Error, GraphStore, IndexDef, Result, Value};
 
 use crate::filter_column::{FilterColumn, Predicate, Selection};
+use crate::index_cache::changed_ids;
 use crate::procedures::ProcedureContext;
 use crate::vector::{
     FREE, Method, Nearest, VectorIndex, best_k, covered_value, filter_columns, filters_at, for_each_entity, near_the_cut,
@@ -142,14 +143,8 @@ impl SparseIndex {
     }
 
     pub fn apply(&mut self, store: &dyn GraphStore, changes: &Changes, interrupt: &dyn Fn() -> Result<()>) -> Result<()> {
-        let changed = match self.def.entity {
-            IndexEntity::Node => &changes.nodes,
-            IndexEntity::Relationship => &changes.rels,
-        };
-        for (n, &id) in changed.iter().enumerate() {
-            if n % 1024 == 1023 {
-                interrupt()?;
-            }
+        for id in changed_ids(changes, self.def.entity, 1024, interrupt) {
+            let id = id?;
             if let Some(slot) = self.slot_of.remove(&id) {
                 self.ids[slot as usize] = FREE;
                 for column in &mut self.filters {

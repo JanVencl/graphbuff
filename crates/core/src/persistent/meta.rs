@@ -247,16 +247,7 @@ pub(super) fn write_meta(dir: &Path, meta: &Meta) -> Result<()> {
 /// Re-applies the log records newer than `meta` to the data files. Stops at the first
 /// torn or corrupt record.
 pub(super) fn replay(bytes: &[u8], pager: &mut Pager, meta: &mut Meta) -> Result<()> {
-    let mut pos = WAL_MAGIC.len();
-    while bytes.len() - pos >= 8 {
-        let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-        let crc = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
-        let Some(payload) = bytes.get(pos + 8..pos + 8 + len) else {
-            break; // torn: the record extends past the end of the file
-        };
-        if crc32(payload) != crc {
-            break; // torn: partly written record
-        }
+    for (pos, payload) in Records::new(bytes, WAL_MAGIC.len()) {
         let what = format!("redo log record at byte {pos}");
         let mut d = Decoder::new(payload, &what);
         let m = Meta::decode(&mut d)?;
@@ -279,7 +270,6 @@ pub(super) fn replay(bytes: &[u8], pager: &mut Pager, meta: &mut Meta) -> Result
             }
             *meta = m;
         }
-        pos += 8 + len;
     }
     Ok(())
 }

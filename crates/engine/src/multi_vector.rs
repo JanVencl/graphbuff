@@ -14,11 +14,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use graphbuff_core::{
-    Changes, Error, GraphStore, IndexDef, IndexEntity, IndexKind, Result, Value, VectorRows, VectorScores,
+    Changes, Error, GraphStore, IndexDef, IndexKind, Result, Value, VectorRows, VectorScores,
     VectorSimilarity as Similarity, vector_row_score,
 };
 
 use crate::filter_column::{FilterColumn, Predicate, Selection};
+use crate::index_cache::changed_ids;
 use crate::hnsw::{Bounds, Graph, Loaded, Metric};
 use crate::plaid::{Codebook, assign, auto_centroids, file as cells_file};
 use crate::procedures::ProcedureContext;
@@ -478,15 +479,9 @@ impl MultiIndex {
     }
 
     pub fn apply(&mut self, store: &dyn GraphStore, changes: &Changes, interrupt: &dyn Fn() -> Result<()>) -> Result<()> {
-        let changed = match self.def.entity {
-            IndexEntity::Node => &changes.nodes,
-            IndexEntity::Relationship => &changes.rels,
-        };
         let mut updates = Vec::new();
-        for (n, &id) in changed.iter().enumerate() {
-            if n % 256 == 255 {
-                interrupt()?;
-            }
+        for id in changed_ids(changes, self.def.entity, 256, interrupt) {
+            let id = id?;
             let def = &self.def;
             let doc = match covered_value(store, def, id, &def.properties[0])? {
                 Some(v) => read_doc(store, def, id, &v)?,

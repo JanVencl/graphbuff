@@ -31,7 +31,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
-use crate::codec::crc32;
+use crate::codec::frame;
 use crate::{Error, Result};
 
 pub(crate) const PAGE_SIZE: usize = 8192;
@@ -415,16 +415,12 @@ impl Pager {
             payload.extend_from_slice(&k.page.to_le_bytes());
             payload.extend_from_slice(&self.frames[k].data);
         }
-        let Ok(len) = u32::try_from(payload.len()) else {
+        let Some(frame) = frame(&payload) else {
             self.rollback();
             return Err(Error::TransactionTooLarge(
                 "the transaction is too large for one log record; split the work into smaller transactions".into(),
             ));
         };
-        let mut frame = Vec::with_capacity(8 + payload.len());
-        frame.extend_from_slice(&len.to_le_bytes());
-        frame.extend_from_slice(&crc32(&payload).to_le_bytes());
-        frame.extend_from_slice(&payload);
 
         let start = self.wal_len;
         let written = self

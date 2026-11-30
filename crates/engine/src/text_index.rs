@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use graphbuff_core::{Changes, Error, GraphStore, IndexDef, IndexEntity, IndexKind, NodeId, RelId, Result, Value};
 
 use crate::fulltext::for_each_entity;
-use crate::index_cache::{Cached, IndexCache};
+use crate::index_cache::{Cached, IndexCache, changed_ids};
 
 /// `CREATE TEXT INDEX … OPTIONS {indexConfig: {…}}` takes no settings.
 pub fn text_kind(config: &BTreeMap<String, Value>) -> Result<IndexKind> {
@@ -155,14 +155,8 @@ impl Cached for TextIndex {
     }
 
     fn apply(&mut self, store: &dyn GraphStore, changes: &Changes, interrupt: &dyn Fn() -> Result<()>) -> Result<()> {
-        let changed = match self.def.entity {
-            IndexEntity::Node => &changes.nodes,
-            IndexEntity::Relationship => &changes.rels,
-        };
-        for (n, &id) in changed.iter().enumerate() {
-            if n % 4096 == 4095 {
-                interrupt()?;
-            }
+        for id in changed_ids(changes, self.def.entity, 4096, interrupt) {
+            let id = id?;
             let v = self.current(store, id)?;
             self.remove(id);
             if let Some(v) = v {

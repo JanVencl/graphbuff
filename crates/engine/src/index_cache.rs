@@ -9,7 +9,28 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
-use graphbuff_core::{Changes, GraphStore, IndexDef, Result, Snapshot};
+use graphbuff_core::{Changes, GraphStore, IndexDef, IndexEntity, Result, Snapshot};
+
+/// The ids of the `entity`s in `changes`, for a [`Cached::apply`] to bring them up to
+/// date: an error instead of the next id if `interrupt` fails, which is asked before every
+/// `every`-th id.
+pub(crate) fn changed_ids<'a>(
+    changes: &'a Changes,
+    entity: IndexEntity,
+    every: usize,
+    interrupt: &'a dyn Fn() -> Result<()>,
+) -> impl Iterator<Item = Result<u64>> + 'a {
+    let ids = match entity {
+        IndexEntity::Node => &changes.nodes,
+        IndexEntity::Relationship => &changes.rels,
+    };
+    ids.iter().enumerate().map(move |(n, &id)| {
+        if n % every == every - 1 {
+            interrupt()?;
+        }
+        Ok(id)
+    })
+}
 
 /// The contents of an index of one committed state.
 pub(crate) trait Cached: Clone + Send + Sync + Sized {
