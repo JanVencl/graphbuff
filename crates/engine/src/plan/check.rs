@@ -125,8 +125,8 @@ pub(super) fn ty_env(kinds: &HashMap<String, VarKind>) -> TyEnv {
 }
 
 /// Compile-time check that a clause reads only variables in scope (`UndefinedVariable`).
-pub(super) fn check_clause_vars(clause: &Clause, env: &TyEnv, ex: &Executor) -> Result<()> {
-    let known = |name: &str| ex.function_exists(name);
+pub(super) fn check_clause_vars(clause: &Clause, env: &TyEnv) -> Result<()> {
+    let known = crate::functions::is_function;
     let defined = |e: &Expr, env: &TyEnv| typecheck::check_defined(e, env, &known);
     let var = |v: &str| {
         if env.contains_key(v) {
@@ -238,9 +238,9 @@ pub(super) fn check_clause_vars(clause: &Clause, env: &TyEnv, ex: &Executor) -> 
 }
 
 /// Compile-time type checks of a clause's expressions (see [`crate::typecheck`]).
-pub(super) fn check_clause_types(clause: &Clause, kinds: &HashMap<String, VarKind>, ex: &Executor) -> Result<()> {
+pub(super) fn check_clause_types(clause: &Clause, kinds: &HashMap<String, VarKind>) -> Result<()> {
     let env = ty_env(kinds);
-    check_clause_vars(clause, &env, ex)?;
+    check_clause_vars(clause, &env)?;
     match clause {
         Clause::Match { where_: Some(w), .. } => typecheck::check_predicate(w, &env)?,
         Clause::With(p) | Clause::Return(p) => {

@@ -891,8 +891,9 @@ impl CpuKernels {
     }
 }
 
-/// Which layouts one hop in `dir` reads: (outgoing, incoming).
-fn layouts(dir: Direction) -> (bool, bool) {
+/// Which layouts one hop in `dir` reads: (outgoing, incoming). Shared with the GPU
+/// backend so both read the same layouts.
+pub fn layouts(dir: Direction) -> (bool, bool) {
     (matches!(dir, Direction::Outgoing | Direction::Both), matches!(dir, Direction::Incoming | Direction::Both))
 }
 
@@ -1288,8 +1289,10 @@ impl CpuKernels {
     }
 }
 
-/// The hops of type `t` from node `i` in `dir` (self-loops once under `Both`).
-fn hop_degree(csr: &Csr, t: u32, dir: Direction, i: u32) -> u32 {
+/// The hops of type `t` from node `i` in `dir` (self-loops once under `Both`): the
+/// out-degree PageRank divides by. Shared with the GPU backend, whose results must equal
+/// `CpuKernels` bit for bit.
+pub fn hop_degree(csr: &Csr, t: u32, dir: Direction, i: u32) -> u32 {
     let o = csr.adjacency(t, Direction::Outgoing).neighbors(i);
     let n = csr.adjacency(t, Direction::Incoming).degree(i) as u32;
     match dir {

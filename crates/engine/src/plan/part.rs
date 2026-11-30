@@ -43,7 +43,7 @@ pub(super) fn plan_part(q: &SingleQuery, ex: &Executor, imported: &[String]) -> 
             Clause::Merge { pattern, .. } => check_pattern_vars(std::slice::from_ref(pattern), &mut kinds, true)?,
             _ => {}
         }
-        check_clause_types(clause, &kinds, ex)?;
+        check_clause_types(clause, &kinds)?;
         if let Clause::Return(p) = clause
             && p.star && p.items.is_empty() && bound.is_empty()
         {

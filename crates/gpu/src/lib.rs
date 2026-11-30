@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use graphbuff_core::{
     Aggregates, CmpOp, Column, CpuKernels, Csr, Direction, Error, ExpandBatch, Hop, Kernels, Mask, Result, Value, VectorRows,
-    VectorScores, VectorSimilarity,
+    VectorScores, VectorSimilarity, hop_degree, layouts,
 };
 use wgpu::util::DeviceExt;
 
@@ -221,11 +221,6 @@ fn pull_work(csr: &Csr, dir: Direction, types: &[u32]) -> usize {
         .sum()
 }
 
-/// Which layouts one hop in `dir` reads: (outgoing, incoming).
-fn layouts(dir: Direction) -> (bool, bool) {
-    (matches!(dir, Direction::Outgoing | Direction::Both), matches!(dir, Direction::Incoming | Direction::Both))
-}
-
 impl Kernels for WgpuKernels {
     fn name(&self) -> &str {
         "wgpu"
@@ -379,18 +374,6 @@ fn cpu_triangles(n: usize, offsets: &[usize], targets: &[u32]) -> Vec<u64> {
         }
     }
     counts
-}
-
-/// The hops of type `t` from node `i` in `dir` (self-loops once under `Both`), as
-/// `CpuKernels` counts them for PageRank.
-fn hop_degree(csr: &Csr, t: u32, dir: Direction, i: u32) -> u32 {
-    let o = csr.adjacency(t, Direction::Outgoing).neighbors(i);
-    let n = csr.adjacency(t, Direction::Incoming).degree(i) as u32;
-    match dir {
-        Direction::Outgoing => o.len() as u32,
-        Direction::Incoming => n,
-        Direction::Both => o.len() as u32 + n - o.iter().filter(|&&x| x == i).count() as u32,
-    }
 }
 
 // ---------------------------------------------------------------------------------------

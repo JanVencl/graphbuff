@@ -72,14 +72,26 @@ fn next_random() -> f64 {
     })
 }
 
-impl Executor<'_> {
-    /// Whether `name` is a function (not an aggregate): calling it with no arguments
-    /// fails with anything but "unknown function". Functions without arguments only read
-    /// the clock or the random generator.
-    pub(crate) fn function_exists(&self, name: &str) -> bool {
-        !matches!(self.call_function(name, Vec::new()), Err(Error::Semantic(m)) if m.starts_with("unknown function"))
-    }
+/// Namespaces whose unknown members still pass the planner's check, so that calling one
+/// fails with "function `…` is not supported" rather than "unknown function".
+const RESERVED_NAMESPACES: &[&str] = &["apoc.", "point.", "vector."];
 
+/// Whether `name` (lower-cased, as the parser gives it) is a scalar function that
+/// [`Executor::call_function`] takes: a built-in in [`crate::catalog::FUNCTIONS`] (so a
+/// new function must be listed there to be callable), the `IS NORMALIZED` predicate, or a
+/// member of a reserved or temporal namespace. Aggregates and `exists` are not, as
+/// `call_function` does not evaluate them.
+pub(crate) fn is_function(name: &str) -> bool {
+    if name == "exists" || graphbuff_cypher::ast::AGGREGATE_FUNCTIONS.contains(&name) {
+        return false;
+    }
+    name == IS_NORMALIZED
+        || crate::catalog::FUNCTIONS.iter().any(|(n, ..)| n.eq_ignore_ascii_case(name))
+        || RESERVED_NAMESPACES.iter().any(|ns| name.starts_with(ns))
+        || name.split_once('.').is_some_and(|(base, _)| temporal_kind(base).is_some())
+}
+
+impl Executor<'_> {
     pub fn call_function(&self, name: &str, args: Vec<Value>) -> Result<Value> {
         let a0 = args.first().cloned().unwrap_or_default();
         let store = self.store();
@@ -1060,4 +1072,27 @@ fn spatial_function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         _ => return Ok(None),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_function;
+    use graphbuff_cypher::ast::{AGGREGATE_FUNCTIONS, IS_NORMALIZED};
+
+    #[test]
+    fn is_function_matches_the_catalogue() {
+        for (name, ..) in crate::catalog::FUNCTIONS {
+            let lower = name.to_ascii_lowercase();
+            let scalar = lower != "exists" && !AGGREGATE_FUNCTIONS.contains(&lower.as_str());
+            assert_eq!(is_function(&lower), scalar, "{name}");
+        }
+        assert!(is_function(IS_NORMALIZED));
+        // Reserved and temporal namespaces pass, to fail as unsupported when called.
+        for name in ["apoc.nope", "point.nope", "vector.nope", "date.nope", "duration.nope"] {
+            assert!(is_function(name), "{name}");
+        }
+        for name in ["nope", "nope.date", "count", "exists", ""] {
+            assert!(!is_function(name), "{name}");
+        }
+    }
 }

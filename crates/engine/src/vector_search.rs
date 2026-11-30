@@ -109,7 +109,7 @@ impl VectorSearch {
             )));
         }
 
-        let known = |name: &str| ex.function_exists(name);
+        let known = crate::functions::is_function;
         let check = |e: &Expr, what: &str| -> Result<()> {
             if mentions(e, var) {
                 return Err(Error::Semantic(format!("SEARCH: {what} cannot use `{var}`, the variable searched for")));
