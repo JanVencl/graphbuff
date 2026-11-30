@@ -787,7 +787,15 @@ impl Temporal {
             match m.get(k) {
                 None | Some(Value::Null) => Ok(None),
                 Some(Value::Int(i)) => Ok(Some(*i)),
-                Some(Value::Float(f)) if f.fract() == 0.0 => Ok(Some(*f as i64)),
+                // `as` would saturate, turning 1e19 into i64::MAX and the error into a
+                // confusing one; 2^63 is the first float past the range.
+                Some(Value::Float(f)) if f.fract() == 0.0 => {
+                    if (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(f) {
+                        Ok(Some(*f as i64))
+                    } else {
+                        Err(err(format!("{what}(): `{k}` is out of range")))
+                    }
+                }
                 Some(v) => Err(Error::Type(format!("{what}(): `{k}` must be an integer, got {}", v.type_name()))),
             }
         };
@@ -1079,11 +1087,29 @@ impl Temporal {
     // ---- fields ---------------------------------------------------------------------
 
     /// The field `key` (`year`, `hour`, `offset`, `days`, …); `None` if the value has no
-    /// such field.
-    pub fn field(&self, key: &str) -> Option<Value> {
+    /// such field, an error if it does not fit an integer (`epochMillis` of a date-time
+    /// hundreds of millions of years away, say).
+    pub fn field(&self, key: &str) -> Result<Option<Value>> {
         if let Temporal::Duration(d) = self {
             return d.field(key);
         }
+        if let Temporal::DateTime { days, nanos, offset, .. } = *self {
+            let per = match key {
+                "epochSeconds" => NANOS_PER_SECOND as i128,
+                "epochMillis" => 1_000_000,
+                _ => 0,
+            };
+            if per != 0 {
+                let v = i64::try_from(Self::instant(days, nanos, offset).div_euclid(per)).map_err(|_| overflow())?;
+                return Ok(Some(Value::Int(v)));
+            }
+        }
+        Ok(self.calendar_field(key))
+    }
+
+    /// [`Temporal::field`] for the fields that always fit: all but a duration's and the
+    /// epoch ones.
+    fn calendar_field(&self, key: &str) -> Option<Value> {
         let int = |v: i64| Some(Value::Int(v));
         if let Some(days) = self.date_days() {
             let (y, m, d) = civil_from_days(days);
@@ -1122,14 +1148,6 @@ impl Temporal {
                 "offset" => return Some(Value::String(offset_text(o))),
                 "offsetMinutes" => return int(o as i64 / 60),
                 "offsetSeconds" => return int(o as i64),
-                _ => {}
-            }
-        }
-        if let Temporal::DateTime { days, nanos, offset, .. } = *self {
-            let i = Self::instant(days, nanos, offset);
-            match key {
-                "epochSeconds" => return int(i.div_euclid(NANOS_PER_SECOND as i128) as i64),
-                "epochMillis" => return int(i.div_euclid(1_000_000) as i64),
                 _ => {}
             }
         }
@@ -1569,29 +1587,37 @@ impl Duration {
             // A fraction of a larger unit goes to whole days and the rest to time; a month
             // is 1/12 of the average Gregorian year (30.436875 days).
             const NANOS_PER_MONTH: i128 = 2_629_746 * NANOS_PER_SECOND as i128;
-            let spill = |f: i128, days: &mut i64, nanos: &mut i128| {
-                *days += (f / NANOS_PER_DAY as i128) as i64;
-                *nanos += f % NANOS_PER_DAY as i128;
+            // Each amount is added with a check: a unit can repeat (`P1M1M`), so the total
+            // can pass what one number can.
+            let add = |total: &mut i64, n: i128| -> Result<()> {
+                *total = i64::try_from(n).ok().and_then(|n| total.checked_add(n)).ok_or_else(overflow)?;
+                Ok(())
             };
+            let spill = |f: i128, days: &mut i64, nanos: &mut i128| -> Result<()> {
+                add(days, f / NANOS_PER_DAY as i128)?;
+                *nanos += f % NANOS_PER_DAY as i128;
+                Ok(())
+            };
+            let whole = sign * whole as i128;
             match (in_time, unit.to_ascii_uppercase()) {
                 (false, b'Y') => {
-                    months += sign as i64 * whole.checked_mul(12).ok_or_else(overflow)?;
+                    add(&mut months, whole * 12)?;
                     // Twelfths of the fraction are months, the rest a fraction of a month.
                     let twelfths = frac * 12;
                     let scale = 10i128.pow(digits);
-                    months += (sign * (twelfths / scale)) as i64;
-                    spill(sign * (twelfths % scale) * NANOS_PER_MONTH / scale, &mut days, &mut nanos);
+                    add(&mut months, sign * (twelfths / scale))?;
+                    spill(sign * (twelfths % scale) * NANOS_PER_MONTH / scale, &mut days, &mut nanos)?;
                 }
                 (false, b'M') => {
-                    months += sign as i64 * whole;
-                    spill(sign * frac * NANOS_PER_MONTH / 10i128.pow(digits), &mut days, &mut nanos);
+                    add(&mut months, whole)?;
+                    spill(sign * frac * NANOS_PER_MONTH / 10i128.pow(digits), &mut days, &mut nanos)?;
                 }
                 (false, b'W') => {
-                    days += sign as i64 * whole.checked_mul(7).ok_or_else(overflow)?;
-                    spill(sign * frac * 7 * NANOS_PER_DAY as i128 / 10i128.pow(digits), &mut days, &mut nanos);
+                    add(&mut days, whole * 7)?;
+                    spill(sign * frac * 7 * NANOS_PER_DAY as i128 / 10i128.pow(digits), &mut days, &mut nanos)?;
                 }
                 (false, b'D') => {
-                    days += sign as i64 * whole;
+                    add(&mut days, whole)?;
                     nanos += sign * frac * NANOS_PER_DAY as i128 / 10i128.pow(digits);
                 }
                 (true, b'H') => nanos += scaled(3_600_000_000_000),
@@ -1610,9 +1636,13 @@ impl Duration {
 
     /// A duration field: totals per unit within its group (`months`, `days`, `seconds`
     /// …), or the remainder within the next larger unit (`monthsOfYear`, …).
-    pub fn field(&self, key: &str) -> Option<Value> {
+    /// `None` if there is no such field, an error if it does not fit an integer
+    /// (`milliseconds` of a duration of more than 292 million years, say).
+    pub fn field(&self, key: &str) -> Result<Option<Value>> {
         // Whole seconds rounded down, with a non-negative sub-second part (as Neo4j).
-        let (ts, tn) = (self.seconds, self.nanos as i64);
+        let (ts, tn) = (self.seconds, i64::from(self.nanos));
+        // `ts * per + sub`, failing instead of wrapping.
+        let total = |per: i64, sub: i64| ts.checked_mul(per).and_then(|v| v.checked_add(sub)).ok_or_else(overflow);
         let v = match key {
             "years" => self.months / 12,
             "quarters" => self.months / 3,
@@ -1628,15 +1658,15 @@ impl Duration {
             "minutesOfHour" => ts / 60 % 60,
             "seconds" => ts,
             "secondsOfMinute" => ts % 60,
-            "milliseconds" => ts * 1000 + tn / 1_000_000,
-            "microseconds" => ts * 1_000_000 + tn / 1000,
-            "nanoseconds" => ts * NANOS_PER_SECOND + tn,
+            "milliseconds" => total(1000, tn / 1_000_000)?,
+            "microseconds" => total(1_000_000, tn / 1000)?,
+            "nanoseconds" => total(NANOS_PER_SECOND, tn)?,
             "millisecondsOfSecond" => tn / 1_000_000,
             "microsecondsOfSecond" => tn / 1000,
             "nanosecondsOfSecond" => tn,
-            _ => return None,
+            _ => return Ok(None),
         };
-        Some(Value::Int(v))
+        Ok(Some(Value::Int(v)))
     }
 }
 
@@ -1824,7 +1854,7 @@ mod tests {
     fn fields() {
         use TemporalKind as K;
         let t = p(K::DateTime, "2015-07-21T21:40:32.142+01:00");
-        let f = |k: &str| t.field(k).unwrap().to_string();
+        let f = |k: &str| t.field(k).unwrap().unwrap().to_string();
         assert_eq!(
             ["year", "quarter", "month", "week", "day", "ordinalDay", "dayOfWeek", "hour", "millisecond", "offset"]
                 .map(f),
@@ -1832,11 +1862,11 @@ mod tests {
         );
         assert_eq!(f("epochSeconds"), "1437511232");
         let d = p(K::Duration, "P1Y14M3DT25H61M-1.5S");
-        let g = |k: &str| d.field(k).unwrap().to_string();
+        let g = |k: &str| d.field(k).unwrap().unwrap().to_string();
         assert_eq!(
             ["years", "months", "monthsOfYear", "days", "hours", "minutesOfHour", "seconds", "milliseconds"].map(g),
             ["2", "26", "2", "3", "26", "0", "93658", "93658500"]
         );
-        assert!(t.field("days").is_none());
+        assert!(t.field("days").unwrap().is_none());
     }
 }

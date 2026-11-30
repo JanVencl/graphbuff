@@ -242,6 +242,37 @@ fn truncate() {
 }
 
 #[test]
+fn out_of_range_values_fail_instead_of_wrapping() {
+    let db = mem();
+    // Values near the ends of what fits still work.
+    for (expr, want) in [
+        ("datetime({year: 2000}).epochMillis", "946684800000"),
+        ("duration({seconds: 9223372036854775807}).minutes", "153722867280912930"),
+        ("duration('P9223372036854775807M-1M').months", "9223372036854775806"),
+    ] {
+        assert_eq!(eval(&db, expr), want, "{expr}");
+    }
+    for bad in [
+        // Milliseconds since the epoch of a year allowed as a date-time do not fit an integer.
+        "datetime({year: 300000000}).epochMillis",
+        "datetime({year: -999999999}).epochMillis",
+        // A duration's total in a smaller unit.
+        "duration({seconds: 9223372036854775807}).milliseconds",
+        "duration({seconds: -9223372036854775807}).nanoseconds",
+        // A unit repeated past what one number holds.
+        "duration('P9223372036854775807M1M')",
+        "duration('P9223372036854775807D1D')",
+        "duration('P768614336404564650Y12M')",
+        "duration('P1W9223372036854775807D')",
+        // A float field beyond an integer, which `as` would saturate.
+        "date({year: 2000, month: 1, day: 1e19})",
+    ] {
+        let e = db.execute(&format!("RETURN {bad}")).err().unwrap_or_else(|| panic!("{bad} succeeded"));
+        assert!(e.to_string().contains("out of range"), "{bad}: {e}");
+    }
+}
+
+#[test]
 fn stored_temporals_and_indexes() {
     on_every_store(|store, db, reopen| {
         run(

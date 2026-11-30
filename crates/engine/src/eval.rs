@@ -525,7 +525,7 @@ impl Executor<'_> {
                 .relationship_property(*id, key)?
                 .unwrap_or_default(),
             Value::Map(m) => m.get(key).cloned().unwrap_or_default(),
-            Value::Temporal(t) => t.field(key).ok_or_else(|| {
+            Value::Temporal(t) => t.field(key)?.ok_or_else(|| {
                 Error::Semantic(format!("a {} has no field `{key}`", t.type_name()))
             })?,
             Value::Point(p) => p.field(key).ok_or_else(|| {
