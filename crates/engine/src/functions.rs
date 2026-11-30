@@ -76,16 +76,21 @@ fn next_random() -> f64 {
 /// fails with "function `…` is not supported" rather than "unknown function".
 const RESERVED_NAMESPACES: &[&str] = &["apoc.", "point.", "vector."];
 
+/// Functions the parser makes for syntax rather than for users to call (`x IS NORMALIZED`
+/// becomes `is normalized`). [`crate::catalog::FUNCTIONS`] lists only what users can call,
+/// so these are kept out of it and `SHOW FUNCTIONS`.
+const INTERNAL_FUNCTIONS: &[&str] = &[IS_NORMALIZED];
+
 /// Whether `name` (lower-cased, as the parser gives it) is a scalar function that
-/// [`Executor::call_function`] takes: a built-in in [`crate::catalog::FUNCTIONS`] (so a
-/// new function must be listed there to be callable), the `IS NORMALIZED` predicate, or a
-/// member of a reserved or temporal namespace. Aggregates and `exists` are not, as
-/// `call_function` does not evaluate them.
+/// [`Executor::call_function`] takes: a user-callable built-in in
+/// [`crate::catalog::FUNCTIONS`] (so a new one must be listed there), an internal function
+/// in [`INTERNAL_FUNCTIONS`], or a member of a reserved or temporal namespace. Aggregates
+/// and `exists` are not, as `call_function` does not evaluate them.
 pub(crate) fn is_function(name: &str) -> bool {
     if name == "exists" || graphbuff_cypher::ast::AGGREGATE_FUNCTIONS.contains(&name) {
         return false;
     }
-    name == IS_NORMALIZED
+    INTERNAL_FUNCTIONS.contains(&name)
         || crate::catalog::FUNCTIONS.iter().any(|(n, ..)| n.eq_ignore_ascii_case(name))
         || RESERVED_NAMESPACES.iter().any(|ns| name.starts_with(ns))
         || name.split_once('.').is_some_and(|(base, _)| temporal_kind(base).is_some())
@@ -1077,7 +1082,7 @@ fn spatial_function(name: &str, args: &[Value]) -> Result<Option<Value>> {
 #[cfg(test)]
 mod tests {
     use super::is_function;
-    use graphbuff_cypher::ast::{AGGREGATE_FUNCTIONS, IS_NORMALIZED};
+    use graphbuff_cypher::ast::AGGREGATE_FUNCTIONS;
 
     #[test]
     fn is_function_matches_the_catalogue() {
@@ -1086,7 +1091,14 @@ mod tests {
             let scalar = lower != "exists" && !AGGREGATE_FUNCTIONS.contains(&lower.as_str());
             assert_eq!(is_function(&lower), scalar, "{name}");
         }
-        assert!(is_function(IS_NORMALIZED));
+        // Internal functions are callable but not listed for users.
+        for name in super::INTERNAL_FUNCTIONS {
+            assert!(is_function(name), "{name}");
+            assert!(
+                !crate::catalog::FUNCTIONS.iter().any(|(n, ..)| n.eq_ignore_ascii_case(name)),
+                "{name} is internal and must not be in SHOW FUNCTIONS"
+            );
+        }
         // Reserved and temporal namespaces pass, to fail as unsupported when called.
         for name in ["apoc.nope", "point.nope", "vector.nope", "date.nope", "duration.nope"] {
             assert!(is_function(name), "{name}");
