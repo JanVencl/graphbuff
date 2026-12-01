@@ -1,34 +1,45 @@
-//! Asking for a user name and password on the terminal, the password without echo.
+//! Asking on the terminal for a line, shown as it is typed, or a password, without echo.
+//! Shared by `graphbuff-cli` and `graphbuff-server`.
 
 use std::io::{self, BufRead, IsTerminal, Write};
+
+/// What reading a line gives when standard input has ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtEof {
+    /// An error of kind [`io::ErrorKind::UnexpectedEof`].
+    Error,
+    /// An empty line.
+    Empty,
+}
 
 /// Whether someone can be asked: standard input and standard error are a terminal.
 pub fn interactive() -> bool {
     io::stdin().is_terminal() && io::stderr().is_terminal()
 }
 
-/// Asks for a line, shown as it is typed.
+/// Asks for a line, shown as it is typed; an error when standard input has ended.
 pub fn line(label: &str) -> io::Result<String> {
     eprint!("{label}");
     io::stderr().flush()?;
-    read_line()
+    read_line(AtEof::Error)
 }
 
-/// Asks for a password without echo.
-pub fn password(label: &str) -> io::Result<String> {
+/// Asks for a password without echo, then ends the line on standard error.
+pub fn password(label: &str, at_eof: AtEof) -> io::Result<String> {
     eprint!("{label}");
     io::stderr().flush()?;
     let line = {
         let _quiet = echo::Off::new();
-        read_line()
+        read_line(at_eof)
     };
     eprintln!();
     line
 }
 
-fn read_line() -> io::Result<String> {
+/// Reads a line of standard input, without the line ending.
+pub fn read_line(at_eof: AtEof) -> io::Result<String> {
     let mut line = String::new();
-    if io::stdin().lock().read_line(&mut line)? == 0 {
+    if io::stdin().lock().read_line(&mut line)? == 0 && at_eof == AtEof::Error {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "standard input ended"));
     }
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
@@ -87,23 +98,31 @@ mod echo {
 
     impl Off {
         pub fn new() -> Off {
-            unsafe {
-                let console = GetStdHandle(STD_INPUT_HANDLE);
-                let mut mode = 0;
-                if console.is_null() || GetConsoleMode(console, &mut mode) == 0 {
-                    return Off(None);
-                }
-                if SetConsoleMode(console, mode & !ENABLE_ECHO_INPUT) == 0 {
-                    return Off(None);
-                }
-                Off(Some((console, mode)))
+            // SAFETY: takes no pointers; returns a handle owned by the process (not closed
+            // here), or null or INVALID_HANDLE_VALUE, which GetConsoleMode rejects.
+            let console = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+            if console.is_null() {
+                return Off(None);
             }
+            let mut mode = 0;
+            // SAFETY: `mode` is a live u32 for the call to write; a handle that is not a
+            // console makes the call fail (0), which is checked.
+            if unsafe { GetConsoleMode(console, &mut mode) } == 0 {
+                return Off(None);
+            }
+            // SAFETY: `console` is a console input handle, just checked by GetConsoleMode.
+            if unsafe { SetConsoleMode(console, mode & !ENABLE_ECHO_INPUT) } == 0 {
+                return Off(None);
+            }
+            Off(Some((console, mode)))
         }
     }
 
     impl Drop for Off {
         fn drop(&mut self) {
             if let Some((console, mode)) = self.0 {
+                // SAFETY: the standard input handle checked in `new`, which the process
+                // keeps open; restores the mode it had then.
                 unsafe {
                     SetConsoleMode(console, mode);
                 }

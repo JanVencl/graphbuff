@@ -14,6 +14,8 @@ path = "src/main.rs"
 graphbuff = { workspace = true, features = ["system-db"] }
 # `vector.embed()` with local models (`[embedding]` in the config file); see the `embed` feature.
 graphbuff-embed = { workspace = true, optional = true }
+# The administrator name and new-password prompts (the password without echo).
+graphbuff-term.workspace = true
 # Argon2id password hashes. Only the hash function: the server writes and reads the PHC
 # strings and makes the salts itself.
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }

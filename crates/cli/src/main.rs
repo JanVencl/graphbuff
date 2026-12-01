@@ -7,7 +7,6 @@ mod client;
 mod editor;
 mod format;
 mod highlight;
-mod prompt;
 mod shell;
 mod split;
 mod style;
@@ -17,6 +16,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 
 use graphbuff::json::{self, Json};
+use graphbuff_term::{self as prompt, AtEof};
 
 use client::{Auth, Client, Url};
 use editor::{Editor, Input};
@@ -190,7 +190,7 @@ fn start(args: Args) -> Result<i32, String> {
             let password = match args.password.or_else(|| env("GRAPHBUFF_PASSWORD")) {
                 Some(p) => p,
                 None if prompt::interactive() && !stdin_script => {
-                    prompt::password(&format!("password for {name}: ")).map_err(|e| e.to_string())?
+                    prompt::password(&format!("password for {name}: "), AtEof::Error).map_err(|e| e.to_string())?
                 }
                 None => return Err(format!("give {name}'s password with --password or GRAPHBUFF_PASSWORD")),
             };
@@ -286,7 +286,7 @@ fn connect_interactively(client: &mut Client) -> Result<(), String> {
                 }
                 tries += 1;
                 let name = prompt::line("user: ").map_err(|e| e.to_string())?;
-                let password = prompt::password("password: ").map_err(|e| e.to_string())?;
+                let password = prompt::password("password: ", AtEof::Error).map_err(|e| e.to_string())?;
                 client.set_auth(Auth::User { name, password });
             }
             Err(e) => return Err(format!("{}: {e}", client.url())),
