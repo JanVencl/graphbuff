@@ -1,0 +1,11 @@
+[package]
+name = "graphbuff-term"
+description = "Terminal prompts for the graphbuff command-line tools: a line as typed, a password without echo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# No dependencies: echo is turned off with `stty` on Unix and the console API on Windows;
+# on other targets (wasm) the password is read with echo.
+[dependencies]

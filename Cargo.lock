@@ -3395,6 +3395,7 @@ dependencies = [
  "base64 0.23.1",
  "graphbuff",
  "graphbuff-server",
+ "graphbuff-term",
  "rustls",
  "rustls-rustcrypto",
 ]
@@ -3443,6 +3444,7 @@ dependencies = [
  "getrandom 0.4.3",
  "graphbuff",
  "graphbuff-embed",
+ "graphbuff-term",
  "hmac 0.13.0",
  "httparse",
  "rustls",
@@ -3450,6 +3452,10 @@ dependencies = [
  "sha2 0.11.2",
  "subtle",
 ]
+
+[[package]]
+name = "graphbuff-term"
+version = "0.6.0"
 
 [[package]]
 name = "graphbuff-wasm"
