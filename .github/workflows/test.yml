@@ -1,7 +1,7 @@
-# Runs `cargo test` for the crates of the default build (core, cypher, engine, server, cli),
-# one job per crate so that they run side by side. The embedding models, the GPU backend
-# and the browser build have workflows of their own (embed.yml) or none. On every pull
-# request and push to main that changes code, and on demand.
+# Runs `cargo test` for the crates of the default build (core, cypher, ann, util, engine,
+# server, cli), one job per crate so that they run side by side. The embedding models, the
+# GPU backend and the browser build have workflows of their own (embed.yml) or none. On
+# every pull request and push to main that changes code, and on demand.
 name: test
 
 on:
@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [graphbuff-core, graphbuff-cypher, graphbuff, graphbuff-server, graphbuff-cli]
+        crate: [graphbuff-core, graphbuff-cypher, graphbuff-ann, graphbuff-util, graphbuff, graphbuff-server, graphbuff-cli]
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust

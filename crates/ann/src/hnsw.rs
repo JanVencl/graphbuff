@@ -16,13 +16,13 @@ use graphbuff_core::Result;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
-pub(crate) mod file;
+pub mod file;
 
-pub(crate) use file::Loaded;
+pub use file::Loaded;
 
 /// How distances are measured: lower is closer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Metric {
+pub enum Metric {
     /// `1 - a·b` of unit vectors (cosine).
     Cosine,
     /// The squared euclidean distance.
@@ -70,10 +70,10 @@ impl PartialOrd for Near {
 
 /// What stops a search early.
 #[derive(Clone, Copy)]
-pub(crate) struct Bounds<'a> {
+pub struct Bounds<'a> {
     /// It gives up after measuring about this many distances.
     pub budget: usize,
-    /// Called every [`CHECK_EVERY`] distances; the search fails with its error.
+    /// Called every `CHECK_EVERY` (256) distances; the search fails with its error.
     pub interrupt: &'a dyn Fn() -> Result<()>,
 }
 
@@ -101,7 +101,7 @@ impl Visited {
 }
 
 #[derive(Clone)]
-pub(crate) struct Graph {
+pub struct Graph {
     dims: usize,
     metric: Metric,
     /// Neighbours per node on the upper layers; twice that on the bottom one.
@@ -342,8 +342,9 @@ impl Graph {
         self.search_where(q, k, ef, |_| true, Bounds::NONE).unwrap().expect("no budget")
     }
 
-    /// As [`search`](Self::search), but only of the slots that pass `accept`: the others
-    /// still lead the search on. The fewer pass, the further it goes; `None` if it gave up.
+    /// The (up to) `k` live slots closest to `q`, as a search keeping `ef` candidates finds
+    /// them, but only of the slots that pass `accept`: the others still lead the search on.
+    /// The fewer pass, the further it goes; `None` if it gave up.
     pub fn search_where(
         &self,
         q: &[f32],
@@ -366,9 +367,9 @@ impl Graph {
     }
 }
 
-#[cfg(test)]
 impl Graph {
-    /// Leaves only the first `keep` slots reachable.
+    /// Leaves only the first `keep` slots reachable. For tests of a damaged graph.
+    #[doc(hidden)]
     pub fn cut_off(&mut self, keep: u32) {
         self.links.iter_mut().flatten().for_each(|links| links.retain(|&n| n < keep));
         self.entry = Some(0);

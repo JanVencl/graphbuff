@@ -6,18 +6,18 @@
 use std::io::{self, BufRead, Read};
 
 /// Whether `bytes` start like a gzip file.
-pub(crate) fn is_gzip(bytes: &[u8]) -> bool {
+pub fn is_gzip(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0x1f, 0x8b])
 }
 
 /// The decompressed bytes of a gzip stream.
-pub(crate) struct GzDecoder<R: BufRead> {
+pub struct GzDecoder<R: BufRead> {
     /// The member being read; `None` once the stream has ended.
     member: Option<flate2::bufread::GzDecoder<R>>,
 }
 
 impl<R: BufRead> GzDecoder<R> {
-    pub(crate) fn new(input: R) -> Self {
+    pub fn new(input: R) -> Self {
         GzDecoder {
             member: Some(flate2::bufread::GzDecoder::new(input)),
         }

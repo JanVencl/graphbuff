@@ -22,7 +22,7 @@ use graphbuff_core::{Error, Result};
 
 /// A compiled regular expression.
 #[derive(Debug, Clone)]
-pub(crate) struct Regex {
+pub struct Regex {
     re: regex::Regex,
 }
 

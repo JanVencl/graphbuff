@@ -1,0 +1,10 @@
+[package]
+name = "graphbuff-ann"
+description = "graphbuff approximate nearest-neighbour search: HNSW graphs and PLAID-compressed token vectors, with their files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+graphbuff-core.workspace = true

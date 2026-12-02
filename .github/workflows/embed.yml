@@ -13,6 +13,8 @@ on:
       - ".github/workflows/embed.yml"
       - "crates/embed/**"
       - "crates/engine/**"
+      - "crates/ann/src/**"
+      - "crates/util/src/**"
       - "crates/server/**"
       - "crates/core/src/**"
       - "crates/cypher/src/**"

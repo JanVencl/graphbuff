@@ -14,6 +14,8 @@ on:
       - "crates/core/src/**"
       - "crates/cypher/src/**"
       - "crates/engine/src/**"
+      - "crates/ann/src/**"
+      - "crates/util/src/**"
       - "crates/server/src/**"
       - "integration-tests/tck/**"
       - "integration-tests/python/**"

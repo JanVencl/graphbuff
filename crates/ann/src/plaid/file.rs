@@ -31,7 +31,7 @@ use super::Codebook;
 const MAGIC: &[u8; 8] = b"GBPLAID1";
 
 /// A hash of a token vector as a compressed index keeps it.
-pub(crate) fn row_hash(norm: f32, codes: &[u8]) -> u64 {
+pub fn row_hash(norm: f32, codes: &[u8]) -> u64 {
     let mut h = Hash::new();
     h.word(u64::from(norm.to_bits()));
     h.bytes(codes);
@@ -39,7 +39,7 @@ pub(crate) fn row_hash(norm: f32, codes: &[u8]) -> u64 {
 }
 
 /// What a file holds.
-pub(crate) struct Saved {
+pub struct Saved {
     pub book: Codebook,
     /// The token vectors the centroids were trained on.
     pub trained: u64,
@@ -49,7 +49,7 @@ pub(crate) struct Saved {
 
 /// Writes `book`, trained on `trained` token vectors, and `rows` (token key, centroid,
 /// [`row_hash`]) into `path`. `key` says what index it is of.
-pub(crate) fn save(path: &Path, key: &[u8], book: &Codebook, trained: u64, rows: &[(u64, u16, u64)]) -> io::Result<()> {
+pub fn save(path: &Path, key: &[u8], book: &Codebook, trained: u64, rows: &[(u64, u16, u64)]) -> io::Result<()> {
     save_atomically(path, |w| {
         w.bytes(MAGIC)?;
         w.u32(key.len() as u32)?;
@@ -72,7 +72,7 @@ pub(crate) fn save(path: &Path, key: &[u8], book: &Codebook, trained: u64, rows:
 }
 
 /// The contents of the file `path`, if it is of `key`, `dims` and `bits` and not damaged.
-pub(crate) fn load(path: &Path, key: &[u8], dims: usize, bits: u8) -> Option<Saved> {
+pub fn load(path: &Path, key: &[u8], dims: usize, bits: u8) -> Option<Saved> {
     let content = read_checked(path)?;
     let r = &mut Reader(&content);
     if r.bytes(8)? != MAGIC {

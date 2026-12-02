@@ -37,19 +37,19 @@ const DELETED: u64 = u64::MAX;
 /// A 64-bit hash of `bytes`, taken eight at a time. Each step is a bijection of the state,
 /// so a change within eight bytes always changes the hash.
 #[derive(Clone, Copy)]
-pub(crate) struct Hash(u64);
+pub struct Hash(u64);
 
 impl Hash {
-    pub(crate) fn new() -> Hash {
+    pub fn new() -> Hash {
         Hash(0x9E37_79B9_7F4A_7C15)
     }
 
-    pub(crate) fn word(&mut self, w: u64) {
+    pub fn word(&mut self, w: u64) {
         self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(0x517C_C1B7_2722_0A95);
     }
 
     /// Adds `bytes`; only the last call may have a length that is no multiple of eight.
-    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
+    pub fn bytes(&mut self, bytes: &[u8]) {
         let (words, rest) = bytes.as_chunks::<8>();
         for w in words {
             self.word(u64::from_le_bytes(*w));
@@ -61,7 +61,7 @@ impl Hash {
         }
     }
 
-    pub(crate) fn finish(mut self, len: u64) -> u64 {
+    pub fn finish(mut self, len: u64) -> u64 {
         self.word(len);
         self.0 ^ (self.0 >> 32)
     }
@@ -81,7 +81,7 @@ fn vector_hash(v: &[f32]) -> u64 {
 }
 
 /// Writes to a file through a buffer, hashing what it writes.
-pub(crate) struct Writer {
+pub struct Writer {
     file: File,
     buf: Vec<u8>,
     hash: Hash,
@@ -103,7 +103,7 @@ impl Writer {
         self.file.write_all(&checksum.to_le_bytes())
     }
 
-    pub(crate) fn bytes(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+    pub fn bytes(&mut self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
             let n = bytes.len().min(Self::BUFFER - self.buf.len());
             self.buf.extend_from_slice(&bytes[..n]);
@@ -123,15 +123,15 @@ impl Writer {
         Ok(())
     }
 
-    pub(crate) fn u16(&mut self, v: u16) -> io::Result<()> {
+    pub fn u16(&mut self, v: u16) -> io::Result<()> {
         self.bytes(&v.to_le_bytes())
     }
 
-    pub(crate) fn u32(&mut self, v: u32) -> io::Result<()> {
+    pub fn u32(&mut self, v: u32) -> io::Result<()> {
         self.bytes(&v.to_le_bytes())
     }
 
-    pub(crate) fn u64(&mut self, v: u64) -> io::Result<()> {
+    pub fn u64(&mut self, v: u64) -> io::Result<()> {
         self.bytes(&v.to_le_bytes())
     }
 }
@@ -139,7 +139,7 @@ impl Writer {
 /// Writes `path` with `write`, ending with the checksum: in full to a `.tmp` file next to
 /// it, which then takes its place. It need not be on disk for certain: a file cut short or
 /// damaged is ignored.
-pub(crate) fn save_atomically(path: &Path, write: impl FnOnce(&mut Writer) -> io::Result<()>) -> io::Result<()> {
+pub fn save_atomically(path: &Path, write: impl FnOnce(&mut Writer) -> io::Result<()>) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     let written = File::create(&tmp)
         .and_then(|file| {
@@ -155,7 +155,7 @@ pub(crate) fn save_atomically(path: &Path, write: impl FnOnce(&mut Writer) -> io
 }
 
 /// The contents of file `path` without their checksum, if they have the right one.
-pub(crate) fn read_checked(path: &Path) -> Option<Vec<u8>> {
+pub fn read_checked(path: &Path) -> Option<Vec<u8>> {
     let mut bytes = std::fs::read(path).ok()?;
     let at = bytes.len().checked_sub(8)?;
     let mut hash = Hash::new();
@@ -168,45 +168,45 @@ pub(crate) fn read_checked(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// Reads values from the bytes of a file; `None` at its end.
-pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
+pub struct Reader<'a>(pub &'a [u8]);
 
 impl<'a> Reader<'a> {
-    pub(crate) fn bytes(&mut self, n: usize) -> Option<&'a [u8]> {
+    pub fn bytes(&mut self, n: usize) -> Option<&'a [u8]> {
         let (head, rest) = self.0.split_at_checked(n)?;
         self.0 = rest;
         Some(head)
     }
 
-    pub(crate) fn u8(&mut self) -> Option<u8> {
+    pub fn u8(&mut self) -> Option<u8> {
         Some(self.bytes(1)?[0])
     }
 
-    pub(crate) fn u16(&mut self) -> Option<u16> {
+    pub fn u16(&mut self) -> Option<u16> {
         Some(u16::from_le_bytes(self.bytes(2)?.try_into().ok()?))
     }
 
-    pub(crate) fn u32(&mut self) -> Option<u32> {
+    pub fn u32(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.bytes(4)?.try_into().ok()?))
     }
 
-    pub(crate) fn u64(&mut self) -> Option<u64> {
+    pub fn u64(&mut self) -> Option<u64> {
         Some(u64::from_le_bytes(self.bytes(8)?.try_into().ok()?))
     }
 
     /// A count of things of at least `size` bytes each, all of which must still be there.
-    pub(crate) fn count(&mut self, n: u64, size: usize) -> Option<usize> {
+    pub fn count(&mut self, n: u64, size: usize) -> Option<usize> {
         let n = usize::try_from(n).ok()?;
         (n.checked_mul(size)? <= self.0.len()).then_some(n)
     }
 
     /// Whether everything was read.
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 }
 
 /// A graph read from a file, of the vectors passed to [`Graph::load`].
-pub(crate) struct Loaded {
+pub struct Loaded {
     pub graph: Graph,
     /// The entity of each slot, and whether the slot is live.
     pub ids: Vec<u64>,

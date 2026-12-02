@@ -3377,15 +3377,20 @@ dependencies = [
 name = "graphbuff"
 version = "0.6.0"
 dependencies = [
- "csv-core",
- "flate2",
+ "graphbuff-ann",
  "graphbuff-core",
  "graphbuff-cypher",
  "graphbuff-gpu",
- "regex",
+ "graphbuff-util",
  "serde",
  "serde_json",
- "unicode-normalization",
+]
+
+[[package]]
+name = "graphbuff-ann"
+version = "0.6.0"
+dependencies = [
+ "graphbuff-core",
 ]
 
 [[package]]
@@ -3456,6 +3461,17 @@ dependencies = [
 [[package]]
 name = "graphbuff-term"
 version = "0.6.0"
+
+[[package]]
+name = "graphbuff-util"
+version = "0.6.0"
+dependencies = [
+ "csv-core",
+ "flate2",
+ "graphbuff-core",
+ "regex",
+ "unicode-normalization",
+]
 
 [[package]]
 name = "graphbuff-wasm"
