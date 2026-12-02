@@ -46,7 +46,7 @@ impl MatchState {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // the legacy executor (tests) uses it
+    #[cfg_attr(not(test), allow(dead_code))] // the legacy executor (tests/legacy.rs) uses it
     pub fn with_hints(mut self, hints: Rc<Vec<SeekHint>>) -> Self {
         self.hints = hints;
         self
@@ -526,7 +526,7 @@ impl Executor<'_> {
 
     /// Orders comma-separated pattern parts so that each part is, where possible,
     /// connected to already-bound variables or able to start with an index seek.
-    #[cfg_attr(not(test), allow(dead_code))] // the legacy executor (tests) orders parts this way
+    #[cfg_attr(not(test), allow(dead_code))] // the legacy executor (tests/legacy.rs) orders parts this way
     pub(crate) fn order_parts(
         &self,
         parts: &[PatternPart],

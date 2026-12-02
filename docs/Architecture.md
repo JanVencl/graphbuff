@@ -7,6 +7,10 @@ crates/
   cypher/  graphbuff-cypher  lexer, parser, AST
   engine/  graphbuff         executor: pattern matcher, expressions, aggregation, Database API,
                              DatabaseManager + Session (multiple databases), CSV import
+  ann/     graphbuff-ann     approximate nearest neighbours for vector indexes: HNSW graphs,
+                             PLAID-compressed token vectors, and their files
+  util/    graphbuff-util    LOAD CSV reading (and gzip), Java regular expressions for `=~`,
+                             Unicode normalization
   gpu/     graphbuff-gpu     GPU kernel backend (`WgpuKernels`, WGSL shaders); optional
   server/  graphbuff-server  HTTP/JSON and Bolt server (`graphbuff-server` binary + embeddable `Server`)
   cli/     graphbuff-cli     command-line client for the server (`graphbuff-cli` binary)

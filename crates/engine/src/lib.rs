@@ -23,13 +23,15 @@
 //! commit, so they neither wait for a writing query nor see its changes before it
 //! commits (see [`Database`]).
 
+// Used as `crate::hnsw`, `crate::csv`, … as when they were modules of this crate.
+use graphbuff_ann::{hnsw, plaid};
+use graphbuff_util::{csv, regex, unicode};
+
 mod accel;
 mod aggregate;
 mod batched;
 mod catalog;
-mod gzip;
 mod context;
-mod csv;
 mod dbms;
 mod embed;
 mod demo;
@@ -37,32 +39,26 @@ mod eval;
 mod exec;
 mod filter_column;
 mod fulltext;
-mod hnsw;
 mod functions;
 mod import;
 mod index_cache;
 mod matcher;
 mod ops;
-#[cfg(test)]
-mod legacy;
 mod typecheck;
 mod plan;
 mod point_index;
 mod text_index;
 mod procedures;
-mod regex;
 mod schema;
 mod result;
 mod stream;
 mod transaction;
 mod interrupt;
-mod unicode;
 mod multi_vector;
-mod plaid;
 mod sparse_vector;
 mod vector;
 #[cfg(test)]
-mod vector_file_tests;
+mod tests;
 mod vector_search;
 pub mod json;
 

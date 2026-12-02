@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use graphbuff_core::{Error, Result, Value};
 use std::rc::Rc;
 
-use graphbuff_cypher::ast::{BinaryOp, Expr, MapProjectionItem, Quantifier, Query, SubqueryKind, UnaryOp};
+use graphbuff_cypher::ast::{BinaryOp, Expr, LabelExpr, MapProjectionItem, Quantifier, Query, SubqueryKind, UnaryOp};
 
 use crate::context::{Env, Executor, Row, Scope};
 use crate::plan::QueryPlan;
@@ -36,6 +36,23 @@ fn list_index(len: usize, i: i64) -> Option<usize> {
 fn slice_bound(len: usize, i: i64) -> usize {
     let idx = if i < 0 { len as i64 + i } else { i };
     idx.clamp(0, len as i64) as usize
+}
+
+/// `NOT v`, `-v` and `+v`.
+fn eval_unary(op: UnaryOp, v: Value) -> Result<Value> {
+    match op {
+        UnaryOp::Not => Ok(from_tri(to_tri(v, "NOT")?.map(|b| !b))),
+        UnaryOp::Neg => match v {
+            Value::Null => Ok(Value::Null),
+            Value::Int(i) => i.checked_neg().map(Value::Int).ok_or_else(|| Error::Runtime("integer overflow".into())),
+            Value::Float(f) => Ok(Value::Float(-f)),
+            o => Err(Error::Type(format!("cannot negate {}", o.type_name()))),
+        },
+        UnaryOp::Pos => match v {
+            Value::Null | Value::Int(_) | Value::Float(_) => Ok(v),
+            o => Err(Error::Type(format!("unary '+' expects a number, got {}", o.type_name()))),
+        },
+    }
 }
 
 impl Executor<'_> {
@@ -83,72 +100,18 @@ impl Executor<'_> {
             Expr::Subquery { kind, query, .. } => self.eval_subquery(*kind, query, env),
             Expr::Literal(v) => Ok(v.clone()),
             Expr::Param(p) => {
-                self.params.get(p).cloned().ok_or_else(|| {
-                    Error::Semantic(format!("expected parameter ${p} to be provided"))
-                })
+                self.params.get(p).cloned().ok_or_else(|| Error::Semantic(format!("expected parameter ${p} to be provided")))
             }
-            Expr::Var(name) => env
-                .lookup(name)
-                .cloned()
-                .ok_or_else(|| Error::Semantic(format!("variable `{name}` not defined"))),
+            Expr::Var(name) => {
+                env.lookup(name).cloned().ok_or_else(|| Error::Semantic(format!("variable `{name}` not defined")))
+            }
             Expr::Property(target, key) => {
                 let v = self.eval(target, env)?;
                 self.property_of(&v, key)
             }
-            Expr::Index(target, idx) => {
-                let t = self.eval(target, env)?;
-                let i = self.eval(idx, env)?;
-                match (&t, &i) {
-                    (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-                    (Value::List(items), Value::Int(n)) => {
-                        Ok(list_index(items.len(), *n).map_or(Value::Null, |i| items[i].clone()))
-                    }
-                    (Value::Map(_) | Value::Node(_) | Value::Rel(_), Value::String(k)) => {
-                        self.property_of(&t, k)
-                    }
-                    _ => Err(Error::Type(format!(
-                        "cannot index {} with {}",
-                        t.type_name(),
-                        i.type_name()
-                    ))),
-                }
-            }
-            Expr::Slice(target, from, to) => {
-                let t = self.eval(target, env)?;
-                let from = from.as_ref().map(|f| self.eval(f, env)).transpose()?;
-                let to = to.as_ref().map(|f| self.eval(f, env)).transpose()?;
-                if t.is_null()
-                    || from.as_ref().is_some_and(Value::is_null)
-                    || to.as_ref().is_some_and(Value::is_null)
-                {
-                    return Ok(Value::Null);
-                }
-                let Value::List(items) = t else {
-                    return Err(Error::Type(format!("cannot slice {}", t.type_name())));
-                };
-                let bound = |v: Option<Value>, default: usize| -> Result<usize> {
-                    match v {
-                        None => Ok(default),
-                        Some(Value::Int(i)) => Ok(slice_bound(items.len(), i)),
-                        Some(o) => Err(Error::Type(format!(
-                            "slice bounds must be integers, got {}",
-                            o.type_name()
-                        ))),
-                    }
-                };
-                let (a, b) = (bound(from, 0)?, bound(to, items.len())?);
-                Ok(Value::List(if a < b {
-                    items[a..b].to_vec()
-                } else {
-                    Vec::new()
-                }))
-            }
-            Expr::List(items) => Ok(Value::List(
-                items
-                    .iter()
-                    .map(|i| self.eval(i, env))
-                    .collect::<Result<_>>()?,
-            )),
+            Expr::Index(target, idx) => self.eval_index(target, idx, env),
+            Expr::Slice(target, from, to) => self.eval_slice(target, from.as_deref(), to.as_deref(), env),
+            Expr::List(items) => Ok(Value::List(items.iter().map(|i| self.eval(i, env)).collect::<Result<_>>()?)),
             Expr::Map(items) => {
                 let mut m = BTreeMap::new();
                 for (k, v) in items {
@@ -156,104 +119,15 @@ impl Executor<'_> {
                 }
                 Ok(Value::Map(m))
             }
-            Expr::Unary(op, inner) => {
-                let v = self.eval(inner, env)?;
-                match op {
-                    UnaryOp::Not => Ok(from_tri(to_tri(v, "NOT")?.map(|b| !b))),
-                    UnaryOp::Neg => match v {
-                        Value::Null => Ok(Value::Null),
-                        Value::Int(i) => i
-                            .checked_neg()
-                            .map(Value::Int)
-                            .ok_or_else(|| Error::Runtime("integer overflow".into())),
-                        Value::Float(f) => Ok(Value::Float(-f)),
-                        o => Err(Error::Type(format!("cannot negate {}", o.type_name()))),
-                    },
-                    UnaryOp::Pos => match v {
-                        Value::Null | Value::Int(_) | Value::Float(_) => Ok(v),
-                        o => Err(Error::Type(format!(
-                            "unary '+' expects a number, got {}",
-                            o.type_name()
-                        ))),
-                    },
-                }
-            }
+            Expr::Unary(op, inner) => eval_unary(*op, self.eval(inner, env)?),
             Expr::Binary(op, l, r) => self.eval_binary(*op, l, r, env),
-            Expr::IsNull { expr, negated } => {
-                Ok(Value::Bool(self.eval(expr, env)?.is_null() != *negated))
-            }
-            Expr::HasLabels(target, labels) => match self.eval(target, env)? {
-                Value::Null => Ok(Value::Null),
-                Value::Node(id) => {
-                    for l in labels {
-                        if !self.store().node_has_label(id, l)? {
-                            return Ok(Value::Bool(false));
-                        }
-                    }
-                    Ok(Value::Bool(true))
-                }
-                Value::Rel(id) => {
-                    let t = self.store().relationship_type(id)?;
-                    Ok(Value::Bool(labels.iter().all(|l| t.as_deref() == Some(l.as_str()))))
-                }
-                o => Err(Error::Type(format!(
-                    "label predicates require a node or a relationship, got {}",
-                    o.type_name()
-                ))),
-            },
-            Expr::HasLabelExpr(target, expr) => match self.eval(target, env)? {
-                Value::Null => Ok(Value::Null),
-                Value::Node(id) => Ok(Value::Bool(expr.matches(&self.store().node_labels(id)?))),
-                Value::Rel(id) => {
-                    let t: Vec<String> = self.store().relationship_type(id)?.into_iter().collect();
-                    Ok(Value::Bool(expr.matches(&t)))
-                }
-                o => Err(Error::Type(format!(
-                    "label expressions require a node or a relationship, got {}",
-                    o.type_name()
-                ))),
-            },
-            Expr::MapProjection { base, items } => {
-                let b = self.eval(base, env)?;
-                if b.is_null() {
-                    return Ok(Value::Null);
-                }
-                if !matches!(b, Value::Node(_) | Value::Rel(_) | Value::Map(_)) {
-                    return Err(Error::Type(format!(
-                        "a map projection needs a node, relationship or map, got {}",
-                        b.type_name()
-                    )));
-                }
-                let mut out = BTreeMap::new();
-                for item in items {
-                    match item {
-                        MapProjectionItem::Property(k) => {
-                            out.insert(k.clone(), self.property_of(&b, k)?);
-                        }
-                        MapProjectionItem::AllProperties => {
-                            let all = match &b {
-                                Value::Node(id) => self.store().node_properties(*id)?,
-                                Value::Rel(id) => self.store().relationship_properties(*id)?,
-                                Value::Map(m) => m.clone(),
-                                _ => unreachable!("checked above"),
-                            };
-                            out.extend(all);
-                        }
-                        MapProjectionItem::Entry(k, e) => {
-                            out.insert(k.clone(), self.eval(e, env)?);
-                        }
-                        MapProjectionItem::Var(v) => {
-                            out.insert(v.clone(), self.eval(&Expr::Var(v.clone()), env)?);
-                        }
-                    }
-                }
-                Ok(Value::Map(out))
-            }
+            Expr::IsNull { expr, negated } => Ok(Value::Bool(self.eval(expr, env)?.is_null() != *negated)),
+            Expr::HasLabels(target, labels) => self.eval_has_labels(target, labels, env),
+            Expr::HasLabelExpr(target, expr) => self.eval_has_label_expr(target, expr, env),
+            Expr::MapProjection { base, items } => self.eval_map_projection(base, items, env),
             Expr::Function { name, args, .. } if name == "exists" => {
                 if args.len() != 1 {
-                    return Err(Error::Semantic(
-                        "exists() takes exactly one argument".into(),
-                    ));
+                    return Err(Error::Semantic("exists() takes exactly one argument".into()));
                 }
                 match &args[0] {
                     p @ Expr::PatternPredicate(_) => self.eval(p, env),
@@ -261,87 +135,25 @@ impl Executor<'_> {
                 }
             }
             Expr::Function { .. } | Expr::CountStar if e.is_aggregate_call() => {
-                Err(Error::Semantic(
-                    "aggregate functions are only allowed in RETURN and WITH projections".into(),
-                ))
+                Err(Error::Semantic("aggregate functions are only allowed in RETURN and WITH projections".into()))
             }
             Expr::Function { name, args, .. } => {
-                let values = args
-                    .iter()
-                    .map(|a| self.eval(a, env))
-                    .collect::<Result<Vec<_>>>()?;
+                let values = args.iter().map(|a| self.eval(a, env)).collect::<Result<Vec<_>>>()?;
                 self.call_function(name, values)
             }
             Expr::CountStar => unreachable!("handled as aggregate above"),
-            Expr::AggregateRef(i) => env.aggs.and_then(|a| a.get(*i)).cloned().ok_or_else(|| {
-                Error::Semantic("aggregate used outside of an aggregation context".into())
-            }),
-            Expr::Case {
-                subject,
-                whens,
-                else_,
-            } => {
-                let subject = subject.as_ref().map(|s| self.eval(s, env)).transpose()?;
-                for (w, then) in whens {
-                    let hit = match &subject {
-                        Some(s) => cypher_eq(s, &self.eval(w, env)?) == Some(true),
-                        None => to_tri(self.eval(w, env)?, "CASE WHEN")? == Some(true),
-                    };
-                    if hit {
-                        return self.eval(then, env);
-                    }
-                }
-                else_
-                    .as_ref()
-                    .map_or(Ok(Value::Null), |e| self.eval(e, env))
+            Expr::AggregateRef(i) => env
+                .aggs
+                .and_then(|a| a.get(*i))
+                .cloned()
+                .ok_or_else(|| Error::Semantic("aggregate used outside of an aggregation context".into())),
+            Expr::Case { subject, whens, else_ } => self.eval_case(subject.as_deref(), whens, else_.as_deref(), env),
+            Expr::ListComprehension { var, list, filter, map } => {
+                self.eval_list_comprehension(var, list, filter.as_deref(), map.as_deref(), env)
             }
-            Expr::ListComprehension {
-                var,
-                list,
-                filter,
-                map,
-            } => {
-                let items = match self.eval(list, env)? {
-                    Value::Null => return Ok(Value::Null),
-                    Value::List(items) => items,
-                    o => {
-                        return Err(Error::Type(format!(
-                            "list comprehension expects a list, got {}",
-                            o.type_name()
-                        )));
-                    }
-                };
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    let child = env.with_local(var, item.clone());
-                    if let Some(f) = filter
-                        && !self.eval_predicate(f, &child)?
-                    {
-                        continue;
-                    }
-                    out.push(match map {
-                        Some(m) => self.eval(m, &child)?,
-                        None => item,
-                    });
-                }
-                Ok(Value::List(out))
-            }
-            Expr::Reduce {
-                acc,
-                init,
-                var,
-                list,
-                expr,
-            } => {
-                let items = match self.eval(list, env)? {
-                    Value::Null => return Ok(Value::Null),
-                    Value::List(items) => items,
-                    o => {
-                        return Err(Error::Type(format!(
-                            "reduce() expects a list, got {}",
-                            o.type_name()
-                        )));
-                    }
+            Expr::Reduce { acc, init, var, list, expr } => {
+                let Some(items) = self.list_operand(list, env, "reduce()")? else {
+                    return Ok(Value::Null);
                 };
                 let mut value = self.eval(init, env)?;
                 for item in items {
@@ -350,51 +162,197 @@ impl Executor<'_> {
                 }
                 Ok(value)
             }
-            Expr::Quantified {
-                kind,
-                var,
-                list,
-                pred,
-            } => {
-                let items = match self.eval(list, env)? {
-                    Value::Null => return Ok(Value::Null),
-                    Value::List(items) => items,
-                    o => {
-                        return Err(Error::Type(format!(
-                            "quantifier expects a list, got {}",
-                            o.type_name()
-                        )));
-                    }
-                };
-                let (mut trues, mut nulls) = (0usize, 0usize);
-                for item in &items {
-                    match to_tri(
-                        self.eval(pred, &env.with_local(var, item.clone()))?,
-                        "quantifier",
-                    )? {
-                        Some(true) => trues += 1,
-                        None => nulls += 1,
-                        Some(false) => {}
-                    }
-                }
-                let falses = items.len() - trues - nulls;
-                Ok(match kind {
-                    Quantifier::All if falses > 0 => Value::Bool(false),
-                    Quantifier::All if nulls > 0 => Value::Null,
-                    Quantifier::All => Value::Bool(true),
-                    Quantifier::Any if trues > 0 => Value::Bool(true),
-                    Quantifier::Any if nulls > 0 => Value::Null,
-                    Quantifier::Any => Value::Bool(false),
-                    Quantifier::None if trues > 0 => Value::Bool(false),
-                    Quantifier::None if nulls > 0 => Value::Null,
-                    Quantifier::None => Value::Bool(true),
-                    Quantifier::Single if trues > 1 => Value::Bool(false),
-                    Quantifier::Single if nulls > 0 => Value::Null,
-                    Quantifier::Single => Value::Bool(trues == 1),
-                })
-            }
+            Expr::Quantified { kind, var, list, pred } => self.eval_quantified(*kind, var, list, pred, env),
             Expr::PatternPredicate(part) => Ok(Value::Bool(self.pattern_exists(part, env)?)),
         }
+    }
+
+    /// The list `list` evaluates to; `None` for null. `what` names the expression in the
+    /// error for another type.
+    fn list_operand(&self, list: &Expr, env: &Env, what: &str) -> Result<Option<Vec<Value>>> {
+        match self.eval(list, env)? {
+            Value::Null => Ok(None),
+            Value::List(items) => Ok(Some(items)),
+            o => Err(Error::Type(format!("{what} expects a list, got {}", o.type_name()))),
+        }
+    }
+
+    /// `target[idx]`: a list element, or a property of a map, node or relationship.
+    fn eval_index(&self, target: &Expr, idx: &Expr, env: &Env) -> Result<Value> {
+        let t = self.eval(target, env)?;
+        let i = self.eval(idx, env)?;
+        match (&t, &i) {
+            (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+            (Value::List(items), Value::Int(n)) => Ok(list_index(items.len(), *n).map_or(Value::Null, |i| items[i].clone())),
+            (Value::Map(_) | Value::Node(_) | Value::Rel(_), Value::String(k)) => self.property_of(&t, k),
+            _ => Err(Error::Type(format!("cannot index {} with {}", t.type_name(), i.type_name()))),
+        }
+    }
+
+    /// `target[from..to]`, either bound optional.
+    fn eval_slice(&self, target: &Expr, from: Option<&Expr>, to: Option<&Expr>, env: &Env) -> Result<Value> {
+        let t = self.eval(target, env)?;
+        let from = from.map(|f| self.eval(f, env)).transpose()?;
+        let to = to.map(|f| self.eval(f, env)).transpose()?;
+        if t.is_null() || from.as_ref().is_some_and(Value::is_null) || to.as_ref().is_some_and(Value::is_null) {
+            return Ok(Value::Null);
+        }
+        let Value::List(items) = t else {
+            return Err(Error::Type(format!("cannot slice {}", t.type_name())));
+        };
+        let bound = |v: Option<Value>, default: usize| -> Result<usize> {
+            match v {
+                None => Ok(default),
+                Some(Value::Int(i)) => Ok(slice_bound(items.len(), i)),
+                Some(o) => Err(Error::Type(format!("slice bounds must be integers, got {}", o.type_name()))),
+            }
+        };
+        let (a, b) = (bound(from, 0)?, bound(to, items.len())?);
+        Ok(Value::List(if a < b { items[a..b].to_vec() } else { Vec::new() }))
+    }
+
+    /// `target:A:B`: whether a node has every label, or a relationship has every type.
+    fn eval_has_labels(&self, target: &Expr, labels: &[String], env: &Env) -> Result<Value> {
+        match self.eval(target, env)? {
+            Value::Null => Ok(Value::Null),
+            Value::Node(id) => {
+                for l in labels {
+                    if !self.store().node_has_label(id, l)? {
+                        return Ok(Value::Bool(false));
+                    }
+                }
+                Ok(Value::Bool(true))
+            }
+            Value::Rel(id) => {
+                let t = self.store().relationship_type(id)?;
+                Ok(Value::Bool(labels.iter().all(|l| t.as_deref() == Some(l.as_str()))))
+            }
+            o => Err(Error::Type(format!("label predicates require a node or a relationship, got {}", o.type_name()))),
+        }
+    }
+
+    /// `target:(A|B&!C)`: a label expression over a node's labels or a relationship's type.
+    fn eval_has_label_expr(&self, target: &Expr, expr: &LabelExpr, env: &Env) -> Result<Value> {
+        match self.eval(target, env)? {
+            Value::Null => Ok(Value::Null),
+            Value::Node(id) => Ok(Value::Bool(expr.matches(&self.store().node_labels(id)?))),
+            Value::Rel(id) => {
+                let t: Vec<String> = self.store().relationship_type(id)?.into_iter().collect();
+                Ok(Value::Bool(expr.matches(&t)))
+            }
+            o => Err(Error::Type(format!("label expressions require a node or a relationship, got {}", o.type_name()))),
+        }
+    }
+
+    /// `base {.name, .*, key: expr, var}`.
+    fn eval_map_projection(&self, base: &Expr, items: &[MapProjectionItem], env: &Env) -> Result<Value> {
+        let b = self.eval(base, env)?;
+        if b.is_null() {
+            return Ok(Value::Null);
+        }
+        if !matches!(b, Value::Node(_) | Value::Rel(_) | Value::Map(_)) {
+            return Err(Error::Type(format!(
+                "a map projection needs a node, relationship or map, got {}",
+                b.type_name()
+            )));
+        }
+        let mut out = BTreeMap::new();
+        for item in items {
+            match item {
+                MapProjectionItem::Property(k) => {
+                    out.insert(k.clone(), self.property_of(&b, k)?);
+                }
+                MapProjectionItem::AllProperties => {
+                    let all = match &b {
+                        Value::Node(id) => self.store().node_properties(*id)?,
+                        Value::Rel(id) => self.store().relationship_properties(*id)?,
+                        Value::Map(m) => m.clone(),
+                        _ => unreachable!("checked above"),
+                    };
+                    out.extend(all);
+                }
+                MapProjectionItem::Entry(k, e) => {
+                    out.insert(k.clone(), self.eval(e, env)?);
+                }
+                MapProjectionItem::Var(v) => {
+                    out.insert(v.clone(), self.eval(&Expr::Var(v.clone()), env)?);
+                }
+            }
+        }
+        Ok(Value::Map(out))
+    }
+
+    /// `CASE [subject] WHEN … THEN … [ELSE …] END`.
+    fn eval_case(&self, subject: Option<&Expr>, whens: &[(Expr, Expr)], else_: Option<&Expr>, env: &Env) -> Result<Value> {
+        let subject = subject.map(|s| self.eval(s, env)).transpose()?;
+        for (w, then) in whens {
+            let hit = match &subject {
+                Some(s) => cypher_eq(s, &self.eval(w, env)?) == Some(true),
+                None => to_tri(self.eval(w, env)?, "CASE WHEN")? == Some(true),
+            };
+            if hit {
+                return self.eval(then, env);
+            }
+        }
+        else_.map_or(Ok(Value::Null), |e| self.eval(e, env))
+    }
+
+    /// `[var IN list WHERE filter | map]`.
+    fn eval_list_comprehension(
+        &self,
+        var: &str,
+        list: &Expr,
+        filter: Option<&Expr>,
+        map: Option<&Expr>,
+        env: &Env,
+    ) -> Result<Value> {
+        let Some(items) = self.list_operand(list, env, "list comprehension")? else {
+            return Ok(Value::Null);
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let child = env.with_local(var, item.clone());
+            if let Some(f) = filter
+                && !self.eval_predicate(f, &child)?
+            {
+                continue;
+            }
+            out.push(match map {
+                Some(m) => self.eval(m, &child)?,
+                None => item,
+            });
+        }
+        Ok(Value::List(out))
+    }
+
+    /// `all`, `any`, `none` and `single(var IN list WHERE pred)`, in three-valued logic.
+    fn eval_quantified(&self, kind: Quantifier, var: &str, list: &Expr, pred: &Expr, env: &Env) -> Result<Value> {
+        let Some(items) = self.list_operand(list, env, "quantifier")? else {
+            return Ok(Value::Null);
+        };
+        let (mut trues, mut nulls) = (0usize, 0usize);
+        for item in &items {
+            match to_tri(self.eval(pred, &env.with_local(var, item.clone()))?, "quantifier")? {
+                Some(true) => trues += 1,
+                None => nulls += 1,
+                Some(false) => {}
+            }
+        }
+        let falses = items.len() - trues - nulls;
+        Ok(match kind {
+            Quantifier::All if falses > 0 => Value::Bool(false),
+            Quantifier::All if nulls > 0 => Value::Null,
+            Quantifier::All => Value::Bool(true),
+            Quantifier::Any if trues > 0 => Value::Bool(true),
+            Quantifier::Any if nulls > 0 => Value::Null,
+            Quantifier::Any => Value::Bool(false),
+            Quantifier::None if trues > 0 => Value::Bool(false),
+            Quantifier::None if nulls > 0 => Value::Null,
+            Quantifier::None => Value::Bool(true),
+            Quantifier::Single if trues > 1 => Value::Bool(false),
+            Quantifier::Single if nulls > 0 => Value::Null,
+            Quantifier::Single => Value::Bool(trues == 1),
+        })
     }
 
     fn eval_binary(&self, op: BinaryOp, l: &Expr, r: &Expr, env: &Env) -> Result<Value> {

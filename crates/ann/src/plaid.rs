@@ -11,11 +11,11 @@
 
 use graphbuff_core::Result;
 
-pub(crate) mod file;
+pub mod file;
 
 /// The centroids and residual values of a compressed index.
 #[derive(Debug)]
-pub(crate) struct Codebook {
+pub struct Codebook {
     d: usize,
     bits: u8,
     /// Unit length, `d` each; at most [`CompressionConfig::MAX_CENTROIDS`](graphbuff_core::CompressionConfig::MAX_CENTROIDS).
@@ -28,7 +28,7 @@ pub(crate) struct Codebook {
 
 /// The number of centroids of an index of `n` token vectors, if not set: a power of two near
 /// `4 √n` (PLAID takes one near `16 √n`, with the GPU to train them), and at most `n`.
-pub(crate) fn auto_centroids(n: usize) -> usize {
+pub fn auto_centroids(n: usize) -> usize {
     if n == 0 {
         return 0;
     }
@@ -105,8 +105,8 @@ fn par_each<T: Send>(out: &mut [T], units: &[f32], d: usize, work: usize, f: imp
     });
 }
 
-/// [`nearest`] of each of `units` (`d` each).
-pub(crate) fn assign(centroids: &[f32], d: usize, units: &[f32]) -> Vec<u16> {
+/// `nearest` of each of `units` (`d` each).
+pub fn assign(centroids: &[f32], d: usize, units: &[f32]) -> Vec<u16> {
     let mut out = vec![0u16; units.len() / d];
     par_each(&mut out, units, d, units.len().saturating_mul(centroids.len() / d), |o, u| *o = nearest(centroids, d, u));
     out
@@ -126,7 +126,7 @@ fn normalize(v: &mut [f32]) -> bool {
 impl Codebook {
     /// Trains `count` centroids (fewer if there are fewer distinct vectors to start from)
     /// on `units` (directions, `d` each), with residuals of `bits` per dimension.
-    pub(crate) fn train(
+    pub fn train(
         units: &[f32],
         d: usize,
         count: usize,
@@ -241,28 +241,28 @@ impl Codebook {
     }
 
     /// A codebook of `centroids` (unit length, `d` each) and `weights` (`2^bits`,
-    /// ascending), as [`file`] keeps them.
-    pub(crate) fn from_parts(d: usize, bits: u8, centroids: Vec<f32>, weights: Vec<f32>) -> Codebook {
+    /// ascending), as [`file`](mod@file) keeps them.
+    pub fn from_parts(d: usize, bits: u8, centroids: Vec<f32>, weights: Vec<f32>) -> Codebook {
         let cutoffs = weights.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect();
         Codebook { d, bits, centroids, weights, cutoffs }
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.centroids.len() / self.d
     }
 
-    pub(crate) fn centroids(&self) -> &[f32] {
+    pub fn centroids(&self) -> &[f32] {
         &self.centroids
     }
 
     /// Bytes of a token vector's residual codes.
-    pub(crate) fn code_bytes(&self) -> usize {
+    pub fn code_bytes(&self) -> usize {
         (self.d * usize::from(self.bits)).div_ceil(8)
     }
 
     /// The residual codes of direction `u` against centroid `c`, appended to `out`, and how
     /// far the vector they stand for (centroid plus residual) is from `u`.
-    pub(crate) fn encode(&self, u: &[f32], c: u16, out: &mut Vec<u8>) -> f64 {
+    pub fn encode(&self, u: &[f32], c: u16, out: &mut Vec<u8>) -> f64 {
         let centroid = &self.centroids[usize::from(c) * self.d..(usize::from(c) + 1) * self.d];
         let bits = usize::from(self.bits);
         let start = out.len();
@@ -278,12 +278,12 @@ impl Codebook {
     }
 
     /// The dot products of `a` with each centroid.
-    pub(crate) fn centroid_scores(&self, a: &[f64]) -> Vec<f64> {
+    pub fn centroid_scores(&self, a: &[f64]) -> Vec<f64> {
         self.centroids.chunks_exact(self.d).map(|c| c.iter().zip(a).map(|(x, y)| f64::from(*x) * y).sum()).collect()
     }
 
     /// The dot product of `a` with the residual of `codes`.
-    pub(crate) fn residual_dot(&self, codes: &[u8], a: &[f64]) -> f64 {
+    pub fn residual_dot(&self, codes: &[u8], a: &[f64]) -> f64 {
         let bits = usize::from(self.bits);
         let mask = ((1u16 << bits) - 1) as u8;
         let w = &self.weights;

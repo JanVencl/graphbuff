@@ -13,8 +13,8 @@ pub type UrlOpener = dyn Fn(&str) -> std::io::Result<Box<dyn Read + Send>> + Sen
 
 /// Lets `LOAD CSV` read `http://` and `https://` URLs that start with one of `prefixes`
 /// (such as `https://data.example.com/exports/`), through `open`, which also decides about
-/// redirects. Set with [`crate::Database::set_csv_urls`] or
-/// [`crate::DatabaseManager::set_csv_urls`]; `graphbuff-server` sets it from
+/// redirects. Set with `graphbuff::Database::set_csv_urls` or
+/// `graphbuff::DatabaseManager::set_csv_urls`; `graphbuff-server` sets it from
 /// `storage.load_csv_urls`.
 #[derive(Clone)]
 pub struct CsvUrls {
@@ -29,7 +29,7 @@ impl std::fmt::Debug for CsvUrls {
 }
 
 /// What a `LOAD CSV` URL names.
-pub(crate) enum Source {
+pub enum Source {
     File(PathBuf),
     Url(String),
 }
@@ -44,7 +44,7 @@ fn is_web(url: &str) -> bool {
 /// URL with an allowed prefix. `file:///a/b.csv`, `file:a/b.csv` and `a/b.csv` all mean
 /// `dir/a/b.csv`; a path that would leave `dir` (`..`, a drive or root of its own after the
 /// URL's slashes) is rejected.
-pub(crate) fn resolve(dir: Option<&Path>, urls: Option<&CsvUrls>, url: &str) -> Result<Source> {
+pub fn resolve(dir: Option<&Path>, urls: Option<&CsvUrls>, url: &str) -> Result<Source> {
     if is_web(url) {
         let Some(urls) = urls else {
             return Err(Error::Unsupported(format!(
@@ -89,7 +89,7 @@ pub(crate) fn resolve(dir: Option<&Path>, urls: Option<&CsvUrls>, url: &str) -> 
 }
 
 /// Opens what `resolve` found.
-pub(crate) fn open(source: Source, urls: Option<&CsvUrls>, terminator: u8) -> Result<CsvReader> {
+pub fn open(source: Source, urls: Option<&CsvUrls>, terminator: u8) -> Result<CsvReader> {
     match source {
         Source::File(path) => CsvReader::open(path, terminator),
         Source::Url(url) => {
@@ -121,14 +121,14 @@ fn percent_decode(s: &str) -> Result<String> {
 }
 
 /// One field: its text, and whether it was quoted (an unquoted empty field is null).
-pub(crate) type Field = (String, bool);
+pub type Field = (String, bool);
 
 /// Reads CSV records (RFC 4180: quoted fields may hold the terminator, line breaks and
 /// doubled quotes) with a one-byte field terminator. Records end at `\n`, `\r\n` or `\r`;
 /// empty lines are skipped. `csv-core` decodes the fields; this reader adds what it does
 /// not report: whether a field was quoted (an unquoted empty field is null), line numbers,
 /// and an error for a quoted field the file ends in.
-pub(crate) struct CsvReader {
+pub struct CsvReader {
     input: BufReader<Box<dyn Read + Send>>,
     parser: csv_core::Reader,
     /// The file or URL, for messages.
@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn gzipped_input_is_decompressed() {
-        let gz = include_bytes!("../tests/data/people.csv.gz");
+        let gz = include_bytes!("../../engine/tests/data/people.csv.gz");
         let mut r = CsvReader::from_reader("people.csv.gz".into(), Box::new(&gz[..]), b',').unwrap();
         let mut n = 0;
         let mut last = Vec::new();
