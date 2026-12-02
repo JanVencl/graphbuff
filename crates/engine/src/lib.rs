@@ -43,8 +43,6 @@ mod import;
 mod index_cache;
 mod matcher;
 mod ops;
-#[cfg(test)]
-mod legacy;
 mod typecheck;
 mod plan;
 mod point_index;
@@ -62,7 +60,7 @@ mod plaid;
 mod sparse_vector;
 mod vector;
 #[cfg(test)]
-mod vector_file_tests;
+mod tests;
 mod vector_search;
 pub mod json;
 
