@@ -72,4 +72,15 @@ fn invalid_temporals_are_refused() {
     assert!(structure_value(LOCAL_TIME, &[PackValue::Int(NANOS_PER_DAY)]).is_err());
     assert!(structure_value(TIME, &[PackValue::Int(0), PackValue::Int(19 * 3600)]).is_err());
     assert!(structure_value(DATE_TIME_ZONE_ID, &[]).is_err());
+    // Found by the `bolt_message` fuzz target: taking the absolute value of this offset
+    // overflowed.
+    for tag in [TIME, DATE_TIME] {
+        let n = if tag == TIME { 1 } else { 2 };
+        let mut fields = vec![PackValue::Int(0); n];
+        fields.push(PackValue::Int(i64::MIN));
+        assert!(structure_value(tag, &fields).is_err());
+    }
+    let seed = include_bytes!("../../../../fuzz/seeds/bolt_message/crash-offset-min.bin");
+    let Ok(PackValue::Struct { fields, .. }) = crate::packstream::decode(seed) else { panic!() };
+    assert!(fields.into_iter().any(|f| to_value(f).is_err()));
 }

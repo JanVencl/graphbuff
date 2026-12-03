@@ -81,7 +81,16 @@ struct Parser<'a> {
     /// failed one's tokens are parsed again as something else, so repeating the attempts
     /// inside it would take time exponential in the nesting depth.
     given_up: HashSet<(Attempt, usize, bool)>,
+    /// How deep the parse is in [`Parser::nested`] calls: atoms, `NOT`, signs, label
+    /// expressions and clauses, which are where the parser recurses.
+    depth: usize,
 }
+
+/// How deep [`Parser::nested`] calls may go. Each level of an expression is a dozen or so
+/// stack frames here (about 5 KiB in a release build, 25 KiB in a debug one), and
+/// planning and running the query walk it recursively again, so without a limit a deep
+/// enough query (`[[[[…`) overflows the stack.
+const MAX_DEPTH: usize = 128;
 
 /// What [`Parser`] parses tentatively, going back to its start if it is something else.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -100,7 +109,19 @@ impl<'a> Parser<'a> {
             pos: 0,
             pipe_ends_where: false,
             given_up: HashSet::new(),
+            depth: 0,
         })
+    }
+
+    /// Runs `f` one nesting level deeper, failing if that is deeper than [`MAX_DEPTH`].
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= MAX_DEPTH {
+            return self.err(format!("the query nests more than {MAX_DEPTH} levels deep"));
+        }
+        self.depth += 1;
+        let r = f(self);
+        self.depth -= 1;
+        r
     }
 
     // ---- token helpers ----------------------------------------------------------------

@@ -33,7 +33,7 @@ impl Parser<'_> {
 
     pub(super) fn parse_not(&mut self) -> Result<Expr> {
         if self.eat_kw("NOT") {
-            return Ok(Expr::Unary(UnaryOp::Not, Box::new(self.parse_not()?)));
+            return Ok(Expr::Unary(UnaryOp::Not, Box::new(self.nested(Self::parse_not)?)));
         }
         self.parse_comparison()
     }
@@ -169,14 +169,14 @@ impl Parser<'_> {
                 self.advance();
                 return Ok(Expr::Literal(Value::Int(i64::MIN)));
             }
-            return Ok(match self.parse_unary()? {
+            return Ok(match self.nested(Self::parse_unary)? {
                 Expr::Literal(Value::Int(n)) if n != i64::MIN => Expr::Literal(Value::Int(-n)),
                 Expr::Literal(Value::Float(f)) => Expr::Literal(Value::Float(-f)),
                 e => Expr::Unary(UnaryOp::Neg, Box::new(e)),
             });
         }
         if self.eat(&Tok::Plus) {
-            return Ok(Expr::Unary(UnaryOp::Pos, Box::new(self.parse_unary()?)));
+            return Ok(Expr::Unary(UnaryOp::Pos, Box::new(self.nested(Self::parse_unary)?)));
         }
         self.parse_postfix()
     }
@@ -228,6 +228,10 @@ impl Parser<'_> {
     }
 
     pub(super) fn parse_atom(&mut self) -> Result<Expr> {
+        self.nested(Self::parse_atom_at_depth)
+    }
+
+    fn parse_atom_at_depth(&mut self) -> Result<Expr> {
         match self.peek().clone() {
             Tok::Int(i64::MIN) => self.err("integer literal '9223372036854775808' is too large"),
             Tok::Int(n) => {

@@ -163,6 +163,41 @@ fn nested_attempts_take_reasonable_time() {
     assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
 }
 
+/// Found by the `parse_statement` fuzz target: deep enough nesting overflowed the stack.
+/// Each way the parser recurses stops at the limit with a syntax error.
+#[test]
+fn deep_nesting_is_refused() {
+    // Near the limit a debug build needs more than a test thread's 2 MiB.
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            let src = include_str!("../../../../fuzz/seeds/parse_statement/crash-stack-overflow.cypher");
+            assert!(matches!(parse_statement(src), Err(Error::Syntax { .. })));
+            let check = |make: &dyn Fn(usize) -> String| {
+                assert!(parse_statement(&make(MAX_DEPTH - 8)).is_ok(), "{}", make(2));
+                let e = parse_statement(&make(100_000)).unwrap_err();
+                assert!(e.to_string().contains("nests more than"), "{}: {e}", make(2));
+            };
+            for (open, atom, close) in [
+                ("[", "1", "]"),
+                ("(", "1", ")"),
+                ("{x: ", "1", "}"),
+                ("NOT ", "true", ""),
+                ("-", "1", ""),
+                ("+", "1", ""),
+                ("[x IN ", "[1]", " | x]"),
+            ] {
+                check(&|n| format!("RETURN {}{atom}{}", open.repeat(n), close.repeat(n)));
+            }
+            check(&|n| format!("MATCH (a:{}A{}) RETURN a", "(".repeat(n), ")".repeat(n)));
+            check(&|n| format!("MATCH (a:{}A) RETURN a", "!".repeat(n)));
+            check(&|n| format!("{}RETURN 1{}", "CALL { ".repeat(n), " }".repeat(n)));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// Going back from an attempt gives the same expression as parsing it directly.
 #[test]
 fn nested_attempts_parse_the_same() {
