@@ -135,8 +135,8 @@ pub(crate) struct Executor<'s> {
     /// While a `CALL { … }` subquery with updates runs: its start row (the imported
     /// variables), which replaces the single empty row at the bottom of its plan.
     pub argument: Option<(Scope, Row)>,
-    /// Plans of `EXISTS` / `COUNT` / `COLLECT` subqueries, by the address of their query
-    /// and the outer variables visible to them.
+    /// Plans of `EXISTS` / `COUNT` / `COLLECT` subqueries and of pattern predicates, by
+    /// the address of their query or pattern and the outer variables visible to them.
     pub subplans: RefCell<SubPlans>,
     /// Compiled `=~` patterns, by source.
     pub regexes: RefCell<HashMap<String, Rc<crate::regex::Regex>>>,
@@ -164,8 +164,16 @@ pub(crate) struct Executor<'s> {
     pub read_only: bool,
 }
 
-/// Cached subquery plans: (query address, visible variables) → plan.
-pub(crate) type SubPlans = HashMap<(usize, Vec<String>), Rc<QueryPlan>>;
+/// What a cached subquery plan was made from: the address of a subquery's query, or of
+/// a pattern predicate's pattern (planned as `EXISTS { MATCH pattern }`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SubSource {
+    Query(usize),
+    Pattern(usize),
+}
+
+/// Cached subquery plans: (source, visible variables) → plan.
+pub(crate) type SubPlans = HashMap<(SubSource, Vec<String>), Rc<QueryPlan>>;
 
 /// What `PROFILE` measured, keyed by the address of an [`crate::plan::Operator`] or
 /// [`crate::plan::Step`] (the plan outlives the run, so addresses are stable).

@@ -2,4 +2,5 @@
 
 mod differential;
 mod legacy;
+mod legacy_matcher;
 mod vector_files;

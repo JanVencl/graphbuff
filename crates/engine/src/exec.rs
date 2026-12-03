@@ -11,14 +11,13 @@ use graphbuff_core::clock::Instant;
 use graphbuff_core::{
     ConstraintDef, ConstraintKind, Direction, Error, IndexDef, IndexEntity, NodeId, Path, RelId, Result, Value,
 };
-use graphbuff_cypher::ast::{IndexType, 
-    Clause, Expr, IndexTarget, NodePattern, PatternPart, RelDirection, RemoveItem,
-    SetItem, SortItem,
+use graphbuff_cypher::ast::{
+    Clause, Expr, IndexTarget, IndexType, NodePattern, PatternPart, Projection, ProjectionItem, Query, QueryMode,
+    RelDirection, RemoveItem, SetItem, SingleQuery, SortItem,
 };
 
 use crate::aggregate::{Accumulator, AggSpec, extract_aggregates};
 use crate::context::{Env, Executor, Frame, Row, Scope};
-use crate::matcher::MatchState;
 use crate::ops::{cypher_eq, order_cmp};
 use crate::plan::{Item, Operator, PartPlan, QueryPlan};
 
@@ -872,6 +871,9 @@ impl Executor<'_> {
         Ok(Frame::new(scope, rows))
     }
 
+    /// `MERGE`: per input row, the matches of `pattern` (a `MATCH` planned once for the
+    /// clause), or else the pattern created. Rows are taken one at a time, so a later row
+    /// matches what an earlier one created.
     pub(crate) fn exec_merge(
         &mut self,
         pattern: &PatternPart,
@@ -880,26 +882,32 @@ impl Executor<'_> {
         frame: Frame,
     ) -> Result<Frame> {
         let (scope, old_len) = extend_scope(frame.scope, std::iter::once(pattern));
+        let finder = MergeFinder::new(self, pattern, &scope, old_len)?;
+        self.merge_rows(pattern, on_create, on_match, scope, old_len, frame.rows, &|ex, row| finder.find(ex, row))
+    }
+
+    /// `MERGE` over `rows` (in `scope`, whose first `old_len` slots are bound), with
+    /// `find` giving the matches for a row: each a copy of the row with the pattern's
+    /// variables filled in.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn merge_rows(
+        &mut self,
+        pattern: &PatternPart,
+        on_create: &[SetItem],
+        on_match: &[SetItem],
+        scope: Scope,
+        old_len: usize,
+        rows: Vec<Row>,
+        find: &dyn Fn(&Executor<'_>, &Row) -> Result<Vec<Row>>,
+    ) -> Result<Frame> {
         let mut out = Vec::new();
-        for mut row in frame.rows {
+        for mut row in rows {
             self.check_interrupt()?;
             row.resize(scope.len(), Value::Null);
-            let bound = initial_bound(old_len, scope.len());
             self.check_merge_props(&scope, pattern, &row)?;
-            let mut matches: Vec<Row> = Vec::new();
-            let mut st = MatchState::new(row.clone(), bound.clone());
-            self.match_parts(
-                &scope,
-                std::slice::from_ref(pattern),
-                0,
-                &mut st,
-                &mut |st| {
-                    matches.push(st.row.clone());
-                    Ok(true)
-                },
-            )?;
+            let matches = find(self, &row)?;
             if matches.is_empty() {
-                let mut bound = bound;
+                let mut bound = initial_bound(old_len, scope.len());
                 // An undirected relationship is created pointing left to right.
                 let mut created = pattern.clone();
                 for (r, _) in &mut created.chain {
@@ -1330,6 +1338,70 @@ impl Executor<'_> {
 }
 
 /// Adds every variable introduced by `patterns` to `scope`; returns the new scope and the old length.
+/// The matching half of `MERGE`: `MATCH pattern RETURN <its new variables>`, planned
+/// with the clause's input variables imported, as for a subquery.
+struct MergeFinder {
+    plan: QueryPlan,
+    /// The imported variables, and their slots in the clause's scope.
+    imported: Scope,
+    imported_slots: Vec<usize>,
+    /// The pattern's new variables, by name, and their slots in the clause's scope.
+    new_slots: HashMap<String, usize>,
+}
+
+impl MergeFinder {
+    fn new(ex: &Executor, pattern: &PatternPart, scope: &Scope, old_len: usize) -> Result<MergeFinder> {
+        let names = scope.names();
+        let imported: Vec<String> = names[..old_len].iter().filter(|n| !n.starts_with('\u{0}')).cloned().collect();
+        let mut items: Vec<ProjectionItem> = names[old_len..]
+            .iter()
+            .map(|v| ProjectionItem { expr: Expr::Var(v.clone()), alias: v.clone() })
+            .collect();
+        // A pattern without new variables still returns a row per match.
+        items.push(ProjectionItem { expr: Expr::Literal(Value::Int(1)), alias: "\u{0}row".into() });
+        let query = Query {
+            parts: vec![SingleQuery {
+                clauses: vec![
+                    Clause::Match { optional: false, patterns: vec![pattern.clone()], search: None, where_: None },
+                    Clause::Return(Projection {
+                        distinct: false,
+                        star: false,
+                        items,
+                        order_by: Vec::new(),
+                        skip: None,
+                        limit: None,
+                        where_: None,
+                    }),
+                ],
+            }],
+            union_all: false,
+            mode: QueryMode::Run,
+        };
+        let (plan, _) = QueryPlan::build_subquery(&query, ex, &imported)?;
+        let imported_slots = imported.iter().map(|n| scope.get(n).expect("imported from the scope")).collect();
+        let new_slots = (old_len..names.len()).map(|i| (names[i].clone(), i)).collect();
+        Ok(MergeFinder { plan, imported: Scope::from_names(imported)?, imported_slots, new_slots })
+    }
+
+    fn find(&self, ex: &Executor, row: &Row) -> Result<Vec<Row>> {
+        let args: Row = self.imported_slots.iter().map(|&i| row[i].clone()).collect();
+        let (columns, found) = ex.stream_subquery(&self.plan, &self.imported, &args, usize::MAX)?;
+        let column_slots: Vec<Option<usize>> = columns.iter().map(|c| self.new_slots.get(c).copied()).collect();
+        Ok(found
+            .into_iter()
+            .map(|values| {
+                let mut m = row.clone();
+                for (v, slot) in values.into_iter().zip(&column_slots) {
+                    if let Some(i) = *slot {
+                        m[i] = v;
+                    }
+                }
+                m
+            })
+            .collect())
+    }
+}
+
 pub(crate) fn extend_scope<'p>(
     mut scope: Scope,
     patterns: impl Iterator<Item = &'p PatternPart>,

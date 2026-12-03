@@ -40,7 +40,7 @@ use graphbuff_cypher::ast::{
 
 use crate::context::{Executor, Profile};
 use crate::result::{PlanDescription, PlanLine};
-use crate::matcher::{SeekKind, extract_hints};
+use crate::seek::{SeekKind, extract_hints};
 use crate::procedures::Procedure;
 use crate::typecheck::{self, Ty, TyEnv};
 use crate::vector_search::VectorSearch;
