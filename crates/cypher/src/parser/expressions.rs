@@ -9,24 +9,39 @@ impl Parser<'_> {
 
     pub(super) fn parse_or(&mut self) -> Result<Expr> {
         let mut l = self.parse_xor()?;
+        let mut d = self.tree_depth;
         while self.eat_kw("OR") {
+            if d > MAX_TREE_DEPTH {
+                return self.too_deep();
+            }
             l = Expr::Binary(BinaryOp::Or, Box::new(l), Box::new(self.parse_xor()?));
+            d = self.grow(d, self.tree_depth);
         }
         Ok(l)
     }
 
     pub(super) fn parse_xor(&mut self) -> Result<Expr> {
         let mut l = self.parse_and()?;
+        let mut d = self.tree_depth;
         while self.eat_kw("XOR") {
+            if d > MAX_TREE_DEPTH {
+                return self.too_deep();
+            }
             l = Expr::Binary(BinaryOp::Xor, Box::new(l), Box::new(self.parse_and()?));
+            d = self.grow(d, self.tree_depth);
         }
         Ok(l)
     }
 
     pub(super) fn parse_and(&mut self) -> Result<Expr> {
         let mut l = self.parse_not()?;
+        let mut d = self.tree_depth;
         while self.eat_kw("AND") {
+            if d > MAX_TREE_DEPTH {
+                return self.too_deep();
+            }
             l = Expr::Binary(BinaryOp::And, Box::new(l), Box::new(self.parse_not()?));
+            d = self.grow(d, self.tree_depth);
         }
         Ok(l)
     }
@@ -40,8 +55,12 @@ impl Parser<'_> {
 
     pub(super) fn parse_comparison(&mut self) -> Result<Expr> {
         let first = self.parse_predicate()?;
+        let mut d = self.tree_depth;
         let mut pairs: Vec<(BinaryOp, Expr)> = Vec::new();
         loop {
+            if d > MAX_TREE_DEPTH {
+                return self.too_deep();
+            }
             let op = match self.peek() {
                 Tok::Eq => BinaryOp::Eq,
                 Tok::Neq => BinaryOp::Neq,
@@ -53,7 +72,10 @@ impl Parser<'_> {
                 _ => break,
             };
             self.advance();
-            pairs.push((op, self.parse_predicate()?));
+            let r = self.parse_predicate()?;
+            // Each pair after the first adds an `AND` above the comparisons.
+            d = self.grow(d, self.tree_depth);
+            pairs.push((op, r));
         }
         // `a < b < c` means `a < b AND b < c`.
         let mut result: Option<Expr> = None;
@@ -71,7 +93,11 @@ impl Parser<'_> {
 
     pub(super) fn parse_predicate(&mut self) -> Result<Expr> {
         let mut e = self.parse_additive()?;
+        let mut d = self.tree_depth;
         loop {
+            if d > MAX_TREE_DEPTH {
+                return self.too_deep();
+            }
             if self.eat_kw("IS") {
                 let negated = self.eat_kw("NOT");
                 // `s IS [NOT] [NFC | NFD | NFKC | NFKD] NORMALIZED`
@@ -84,6 +110,10 @@ impl Parser<'_> {
                 }
                 if form.is_some() || self.is_kw("NORMALIZED") {
                     self.advance();
+                    d = self.grow(d, 0);
+                    if negated {
+                        d = self.grow(d, 0);
+                    }
                     let form = Expr::Literal(Value::String(form.unwrap_or("NFC").into()));
                     let test = Expr::Function {
                         name: IS_NORMALIZED.into(),
@@ -94,34 +124,27 @@ impl Parser<'_> {
                     continue;
                 }
                 self.expect_kw("NULL")?;
+                d = self.grow(d, 0);
                 e = Expr::IsNull {
                     expr: Box::new(e),
                     negated,
                 };
             } else if self.eat_kw("IN") {
                 e = Expr::Binary(BinaryOp::In, Box::new(e), Box::new(self.parse_additive()?));
+                d = self.grow(d, self.tree_depth);
             } else if self.is_kw("STARTS") && self.kw_at(1, "WITH") {
                 self.advance();
                 self.advance();
-                e = Expr::Binary(
-                    BinaryOp::StartsWith,
-                    Box::new(e),
-                    Box::new(self.parse_additive()?),
-                );
+                e = Expr::Binary(BinaryOp::StartsWith, Box::new(e), Box::new(self.parse_additive()?));
+                d = self.grow(d, self.tree_depth);
             } else if self.is_kw("ENDS") && self.kw_at(1, "WITH") {
                 self.advance();
                 self.advance();
-                e = Expr::Binary(
-                    BinaryOp::EndsWith,
-                    Box::new(e),
-                    Box::new(self.parse_additive()?),
-                );
+                e = Expr::Binary(BinaryOp::EndsWith, Box::new(e), Box::new(self.parse_additive()?));
+                d = self.grow(d, self.tree_depth);
             } else if self.eat_kw("CONTAINS") {
-                e = Expr::Binary(
-                    BinaryOp::Contains,
-                    Box::new(e),
-                    Box::new(self.parse_additive()?),
-                );
+                e = Expr::Binary(BinaryOp::Contains, Box::new(e), Box::new(self.parse_additive()?));
+                d = self.grow(d, self.tree_depth);
             } else {
                 return Ok(e);
             }
@@ -130,7 +153,11 @@ impl Parser<'_> {
 
     pub(super) fn parse_additive(&mut self) -> Result<Expr> {
         let mut l = self.parse_multiplicative()?;
+        let mut d = self.tree_depth;
         loop {
+            if d > MAX_TREE_DEPTH {
+                return self.too_deep();
+            }
             let op = match self.peek() {
                 Tok::Plus => BinaryOp::Add,
                 Tok::Minus => BinaryOp::Sub,
@@ -138,12 +165,17 @@ impl Parser<'_> {
             };
             self.advance();
             l = Expr::Binary(op, Box::new(l), Box::new(self.parse_multiplicative()?));
+            d = self.grow(d, self.tree_depth);
         }
     }
 
     pub(super) fn parse_multiplicative(&mut self) -> Result<Expr> {
         let mut l = self.parse_power()?;
+        let mut d = self.tree_depth;
         loop {
+            if d > MAX_TREE_DEPTH {
+                return self.too_deep();
+            }
             let op = match self.peek() {
                 Tok::Star => BinaryOp::Mul,
                 Tok::Slash => BinaryOp::Div,
@@ -152,13 +184,19 @@ impl Parser<'_> {
             };
             self.advance();
             l = Expr::Binary(op, Box::new(l), Box::new(self.parse_power()?));
+            d = self.grow(d, self.tree_depth);
         }
     }
 
     pub(super) fn parse_power(&mut self) -> Result<Expr> {
         let mut l = self.parse_unary()?;
+        let mut d = self.tree_depth;
         while self.eat(&Tok::Caret) {
+            if d > MAX_TREE_DEPTH {
+                return self.too_deep();
+            }
             l = Expr::Binary(BinaryOp::Pow, Box::new(l), Box::new(self.parse_unary()?));
+            d = self.grow(d, self.tree_depth);
         }
         Ok(l)
     }
@@ -167,6 +205,7 @@ impl Parser<'_> {
         if self.eat(&Tok::Minus) {
             if *self.peek() == Tok::Int(i64::MIN) {
                 self.advance();
+                self.grow(0, 0);
                 return Ok(Expr::Literal(Value::Int(i64::MIN)));
             }
             return Ok(match self.nested(Self::parse_unary)? {
@@ -183,24 +222,37 @@ impl Parser<'_> {
 
     pub(super) fn parse_postfix(&mut self) -> Result<Expr> {
         let mut e = self.parse_atom()?;
+        let mut d = self.tree_depth;
         loop {
+            if d > MAX_TREE_DEPTH {
+                return self.too_deep();
+            }
             match self.peek() {
                 Tok::Dot => {
                     self.advance();
+                    d = self.grow(d, 0);
                     e = Expr::Property(Box::new(e), self.ident()?);
                 }
                 Tok::LBracket => {
                     self.advance();
                     if self.eat(&Tok::DotDot) {
                         let to = self.parse_optional_slice_end()?;
+                        let r = if to.is_some() { self.tree_depth } else { 0 };
+                        d = self.grow(d, r);
                         e = Expr::Slice(Box::new(e), None, to);
                     } else {
                         let a = self.parse_expr()?;
+                        let mut r = self.tree_depth;
                         if self.eat(&Tok::DotDot) {
                             let to = self.parse_optional_slice_end()?;
+                            if to.is_some() {
+                                r = r.max(self.tree_depth);
+                            }
+                            d = self.grow(d, r);
                             e = Expr::Slice(Box::new(e), Some(Box::new(a)), to);
                         } else {
                             self.expect(Tok::RBracket, "']'")?;
+                            d = self.grow(d, r);
                             e = Expr::Index(Box::new(e), Box::new(a));
                         }
                     }
@@ -208,6 +260,7 @@ impl Parser<'_> {
                 Tok::Colon => {
                     let pipe = !self.pipe_ends_where;
                     let expr = self.parse_label_exprs(pipe)?.expect("starts with ':'");
+                    d = self.grow(d, 0);
                     e = match expr.as_conjunction() {
                         Some(labels) => Expr::HasLabels(Box::new(e), labels),
                         None => Expr::HasLabelExpr(Box::new(e), expr),

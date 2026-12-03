@@ -84,6 +84,11 @@ struct Parser<'a> {
     /// How deep the parse is in [`Parser::nested`] calls: atoms, `NOT`, signs, label
     /// expressions and clauses, which are where the parser recurses.
     depth: usize,
+    /// The depth of the tree of what was parsed last: an atom, a chain of operators, or
+    /// anything else that went through [`Parser::nested`] or [`Parser::deeper`].
+    tree_depth: usize,
+    /// The deepest tree finished inside the innermost [`Parser::nested`] call so far.
+    deepest: usize,
 }
 
 /// How deep [`Parser::nested`] calls may go. Each level of an expression is a dozen or so
@@ -91,6 +96,13 @@ struct Parser<'a> {
 /// planning and running the query walk it recursively again, so without a limit a deep
 /// enough query (`[[[[…`) overflows the stack.
 const MAX_DEPTH: usize = 128;
+
+/// How deep the tree of an expression may be. A chain of operators (`1 + 1 + …`,
+/// `a AND b AND …`, `m.a.b…`) is parsed in a loop, but makes a tree one level deeper per
+/// operator, which planning, running and even dropping the query then walk recursively:
+/// about 1 KiB of stack per level in a release build. Brackets add to it too, so chains
+/// inside brackets inside chains count in full.
+const MAX_TREE_DEPTH: usize = 1000;
 
 /// What [`Parser`] parses tentatively, going back to its start if it is something else.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -110,6 +122,8 @@ impl<'a> Parser<'a> {
             pipe_ends_where: false,
             given_up: HashSet::new(),
             depth: 0,
+            tree_depth: 0,
+            deepest: 0,
         })
     }
 
@@ -119,9 +133,32 @@ impl<'a> Parser<'a> {
             return self.err(format!("the query nests more than {MAX_DEPTH} levels deep"));
         }
         self.depth += 1;
+        let outer = std::mem::replace(&mut self.deepest, 0);
         let r = f(self);
         self.depth -= 1;
+        let tree = self.deepest + 1;
+        self.deepest = outer.max(tree);
+        self.tree_depth = tree;
+        if tree > MAX_TREE_DEPTH {
+            return self.too_deep();
+        }
         r
+    }
+
+    /// The depth of a tree that joins trees `left` and `right` deep. Called by each step
+    /// of a chain of operators, with `right` 0 for a step that has no right-hand side
+    /// (`IS NULL`, `.prop`). The chain checks it against [`MAX_TREE_DEPTH`] before its
+    /// next step, and [`Parser::nested`] at the end of the enclosing atom: one check per
+    /// loop keeps the parser's stack frames small, which is what bounds its own nesting.
+    fn grow(&mut self, left: usize, right: usize) -> usize {
+        let tree = left.max(right) + 1;
+        self.tree_depth = tree;
+        self.deepest = self.deepest.max(tree);
+        tree
+    }
+
+    fn too_deep<T>(&self) -> Result<T> {
+        self.err(format!("the expression is more than {MAX_TREE_DEPTH} levels deep"))
     }
 
     // ---- token helpers ----------------------------------------------------------------
