@@ -1028,6 +1028,9 @@ fn slow_queries_and_failed_logins_are_logged() {
     b.success();
     b.send(COMMIT, vec![]);
     b.success();
+    // An administrative statement is logged as what it does: never its password.
+    b.run("CREATE USER bob SET PASSWORD 'bobs-long-password'", empty(), empty());
+    assert_eq!(b.failure(), "Neo.ClientError.Statement.FeatureNotSupported");
     drop(b);
     server.shutdown();
 
@@ -1037,6 +1040,8 @@ fn slow_queries_and_failed_logins_are_logged() {
     let queries = std::fs::read_to_string(dir.join("query.log")).unwrap();
     assert!(queries.contains(" bolt graphbuff token RETURN 1 AS autocommit"), "{queries}");
     assert!(queries.contains(" bolt graphbuff token CREATE (:Logged)"), "{queries}");
+    assert!(queries.contains(" bolt graphbuff token CREATE USER bob\n"), "{queries}");
+    assert!(!queries.contains("bobs-long-password"), "{queries}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

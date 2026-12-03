@@ -491,10 +491,11 @@ impl OAuth {
         let access = if get("access") == Some("write") && best >= Access::Write { TokenAccess::Write } else { TokenAccess::Read };
         let mut databases = Vec::new();
         for d in get("databases").unwrap_or("").split(',').map(str::trim).filter(|d| !d.is_empty()) {
-            if ctx.mgr.database(d).is_err() || ctx.access_on(&who, &d.to_ascii_lowercase()) < Access::Read {
+            if ctx.mgr.database(d).is_err() || ctx.access_to(&who, d) < Access::Read {
                 return html(400, consent_page(ticket, &p, Some(&format!("no database `{d}` that you may read"))));
             }
-            databases.push(d.to_ascii_lowercase());
+            // By the database's name, as `CREATE TOKEN … ON DATABASE` keeps it.
+            databases.push(ctx.mgr.resolve_name(d));
         }
         {
             // A form gives one code, however often it is sent.

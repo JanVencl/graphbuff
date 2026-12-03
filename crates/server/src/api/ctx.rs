@@ -253,7 +253,7 @@ impl Ctx {
             Statement::User(_) | Statement::Transaction(_) | Statement::Settings(_) => return Ok(()),
         };
         // Roles are granted on databases, not on the aliases that name them.
-        check_as(who, self.access_on(who, &self.mgr.resolve_name(&db)), needed, what)
+        check_as(who, self.access_to(who, &db), needed, what)
     }
 
     /// Runs a user command for `who`.

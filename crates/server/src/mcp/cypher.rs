@@ -1,7 +1,7 @@
 //! `read_cypher` and `write_cypher`, and what MCP lets through.
 
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use graphbuff::cypher::ast::{Query, Statement};
 use graphbuff::{Error, QueryOptions, Value};
@@ -151,12 +151,9 @@ pub(crate) fn execute(i: &Input, a: &Args, write: bool) -> Output {
         },
         None => ctx.mgr.default_database(),
     };
-    let stmt = match graphbuff::cypher::parse_statement(&a.query) {
+    let stmt = match ctx.parse("mcp", &a.query) {
         Ok(s) => s,
-        Err(e) => {
-            ctx.metrics.query("mcp", Duration::ZERO, Some(&e));
-            return Output::error(render::error_text(&e));
-        }
+        Err(e) => return Output::error(render::error_text(&e)),
     };
     let (db_name, query) = match allowed(i, stmt, &current, &a.params, write) {
         Ok(v) => v,
@@ -174,15 +171,9 @@ pub(crate) fn execute(i: &Input, a: &Args, write: bool) -> Output {
     if a.dry_run {
         options.timeout = Some(options.timeout.map_or(DRY_RUN_TIMEOUT, |t| t.min(DRY_RUN_TIMEOUT)));
     }
-    let info = crate::running::Info {
-        database: db_name.clone(),
-        who: i.who.clone(),
-        protocol: "mcp",
-        connection: "mcp".into(),
-        client: i.peer.to_string(),
-    };
-    let listed = ctx.running.begin(info, crate::running::Stop::Cancel(i.cancel.clone()), Some(&a.query));
-    let started = Instant::now();
+    let caller = crate::api::Caller { protocol: "mcp", who: i.who, peer: i.peer, connection: "mcp" };
+    let stop = crate::running::Stop::Cancel(i.cancel.clone());
+    let tracked = ctx.track(&caller, &db_name, &a.query, None, crate::api::Listing::Own(stop));
     // Reads stop at the cap; a write runs to the end (stopping it would roll it back).
     let mut rows = Capped::new(a.max_rows, i.limits.max_bytes, !write);
     let result = if a.dry_run {
@@ -194,13 +185,13 @@ pub(crate) fn execute(i: &Input, a: &Args, write: bool) -> Output {
     } else {
         db.execute_query_streaming(&query, &a.params, &options, &mut rows)
     };
-    drop(listed);
+    // Stopped at the row cap: not the query's failure.
     let failure = match &result {
         Err(_) if rows.stopped => None,
         Err(e) => Some(e),
         Ok(_) => None,
     };
-    ctx.finished("mcp", &db_name, i.who, &a.query, started.elapsed(), failure);
+    tracked.end(failure, result.as_ref().err());
     match result {
         Ok(r) => {
             let mut extra = vec![("database", Json::String(db_name))];

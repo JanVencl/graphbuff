@@ -8,7 +8,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
 
 use graphbuff::cypher::ast::ExistingDatabase;
 use graphbuff::{BoxedStore, Database, GraphStore, IndexKind, QueryOptions, QueryResult, Value};
@@ -45,7 +44,7 @@ impl Memory {
 
     /// Whether `who` may use the memory: read access to its database.
     pub(crate) fn allowed(&self, ctx: &crate::api::Ctx, who: &Principal) -> bool {
-        super::cap(ctx.access_on(who, &self.name)) >= Access::Read
+        super::cap(ctx.access_to(who, &self.name)) >= Access::Read
     }
 
     /// The database, created with its constraint and indexes if it is not there.
@@ -187,16 +186,10 @@ fn write(i: &Input, db: &Database<BoxedStore>, memory: &str, statements: &[(Stri
     let ctx = i.ctx;
     let mut options: QueryOptions = ctx.query_options(Some(i.limits.query_timeout));
     options.cancel = Some(i.cancel.clone());
-    let info = crate::running::Info {
-        database: memory.to_string(),
-        who: i.who.clone(),
-        protocol: "mcp",
-        connection: "mcp".into(),
-        client: i.peer.to_string(),
-    };
+    let caller = crate::api::Caller { protocol: "mcp", who: i.who, peer: i.peer, connection: "mcp" };
     let label = statements.first().map(|(q, _)| q.as_str()).unwrap_or("");
-    let listed = ctx.running.begin(info, crate::running::Stop::Cancel(i.cancel.clone()), Some(label));
-    let started = Instant::now();
+    let stop = crate::running::Stop::Cancel(i.cancel.clone());
+    let tracked = ctx.track(&caller, memory, label, None, crate::api::Listing::Own(stop));
     let result = db.begin_with_options(&options).and_then(|mut tx| {
         let mut out = Vec::new();
         for (q, p) in statements {
@@ -211,8 +204,7 @@ fn write(i: &Input, db: &Database<BoxedStore>, memory: &str, statements: &[(Stri
         tx.commit()?;
         Ok(out)
     });
-    drop(listed);
-    ctx.finished("mcp", memory, i.who, label, started.elapsed(), result.as_ref().err());
+    tracked.end(result.as_ref().err(), result.as_ref().err());
     result.map_err(|e| render::error_text(&e))
 }
 

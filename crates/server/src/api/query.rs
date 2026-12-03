@@ -14,41 +14,23 @@ pub(super) fn run_query(&(ctx, me): &Req, db: Option<&str>, req: &Request, out: 
         Err(m) => return error(400, "BadRequest", &m),
     };
 
-    let statement = match graphbuff::cypher::parse_statement(&query) {
+    let statement = match ctx.parse("http", &query) {
         Ok(s) => s,
-        Err(e) => {
-            // Counted like a query that failed (Bolt parses as it runs).
-            ctx.metrics.query("http", Duration::ZERO, Some(&e));
-            return query_error(&e);
-        }
+        Err(e) => return query_error(&e),
     };
+    let caller = Caller { protocol: "http", who: me.who, peer: me.peer, connection: "http" };
     let action = audit_action(&statement, &params);
-    let audit = |failure: Option<&Error>| {
-        if let Some(a) = &action {
-            ctx.audit("http", me.peer, me.who, a, failure.map(|e| e as &dyn std::fmt::Display));
-        }
-    };
-    let command = match &statement {
-        Statement::User(cmd) => Some(ctx.user_command(me.who, me.access, cmd, &params)),
-        Statement::Transaction(cmd) => Some(ctx.transaction_command(me.who, me.access, cmd, &params)),
-        _ => None,
-    };
-    if let Some(result) = command {
-        audit(result.as_ref().err());
+    let current = db.map_or_else(|| ctx.mgr.default_database(), String::from);
+    if let Some(result) = ctx.command(me.who, me.access, &statement, &params) {
+        let error = result.as_ref().err();
+        ctx.track(&caller, &current, &query, action, Listing::Unlisted).end(error, error);
         return match result {
             Ok(r) => Response::json(200, encode_result(&r)),
             Err(e) => query_error(&e),
         };
     }
-    if let Statement::Settings(cmd) = &statement {
-        return match ctx.settings_command(me.access, cmd, &params) {
-            Ok(r) => Response::json(200, encode_result(&r)),
-            Err(e) => query_error(&e),
-        };
-    }
-    let current = db.map_or_else(|| ctx.mgr.default_database(), String::from);
     if let Err(e) = ctx.authorize(me.who, &statement, &current, &params) {
-        audit(Some(&e));
+        ctx.track(&caller, &current, &query, action, Listing::Unlisted).end(Some(&e), Some(&e));
         return query_error(&e);
     }
     let mut session = ctx.mgr.session();
@@ -61,26 +43,17 @@ pub(super) fn run_query(&(ctx, me): &Req, db: Option<&str>, req: &Request, out: 
             }
         }
     }
-    let started = Instant::now();
     let options = ctx.query_options(timeout);
-    let info = crate::running::Info {
-        database: session.current_database().to_string(),
-        who: me.who.clone(),
-        protocol: "http",
-        connection: "http".into(),
-        client: me.peer.to_string(),
-    };
-    let stop = crate::running::Stop::Cancel(options.cancel.clone().expect("query_options sets one"));
-    let listed = ctx.running.begin(info, stop, Some(&query));
+    let stop = Stop::Cancel(options.cancel.clone().expect("query_options sets one"));
+    let tracked = ctx.track(&caller, session.current_database(), &query, action, Listing::Own(stop));
     let mut rows = Rows { out, json: String::new(), rows: 0, chunked: false, failed: None };
     let result = session.execute_streaming(&query, &params, &options, &mut rows);
-    drop(listed);
+    // A client that left stopped the query: not the query's failure.
     let failure = match (&result, &rows.failed) {
         (Err(e), None) => Some(e),
         _ => None,
     };
-    ctx.finished("http", session.current_database(), me.who, &query, started.elapsed(), failure);
-    audit(result.as_ref().err());
+    tracked.end(failure, result.as_ref().err());
     rows.finish(result)
 }
 

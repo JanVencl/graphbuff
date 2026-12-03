@@ -31,12 +31,12 @@ impl Conn<'_> {
         let ctx = &shared.ctx;
         let system = self.is_system(&db);
         let (connection, peer) = (self.connection.clone(), self.peer.clone());
+        let caller = api::Caller { protocol: "bolt", who: &who, peer: &peer, connection: &connection };
         let base = self.tx_stop.clone().unwrap_or_else(|| ctx.abort.clone());
         let control = self.control;
         // The home database it ran on, for the driver's cache (5.8+).
         let resolved = (home && self.at_least(5, 8)).then(|| db.clone());
-        let audit_peer = self.peer.clone();
-        let mut action = None;
+        let mut tracked = None;
         let mut streamer = Streamer {
             conn: self,
             started,
@@ -48,21 +48,18 @@ impl Conn<'_> {
             ended: None,
         };
         let result = interruptible(control, &base, ctx.query_max_memory, timeout, |options| {
-            let statement = graphbuff::cypher::parse_statement(&query)?;
-            action = api::audit_action(&statement, &params);
-            if let Statement::User(cmd) = &statement {
-                return ctx.user_command(&who, access, cmd, &params)?.feed(&mut streamer);
+            let statement = ctx.parse("bolt", &query)?;
+            let action = api::audit_action(&statement, &params);
+            if let Some(result) = ctx.command(&who, access, &statement, &params) {
+                tracked = Some(ctx.track(&caller, &db, &query, action, Listing::Unlisted));
+                return result?.feed(&mut streamer);
             }
-            if let Statement::Transaction(cmd) = &statement {
-                return ctx.transaction_command(&who, access, cmd, &params)?.feed(&mut streamer);
+            if let Err(e) = ctx.authorize(&who, &statement, &db, &params) {
+                ctx.track(&caller, &db, &query, action, Listing::Unlisted).end(Some(&e), Some(&e));
+                return Err(e);
             }
-            if let Statement::Settings(cmd) = &statement {
-                return ctx.settings_command(access, cmd, &params)?.feed(&mut streamer);
-            }
-            let info = Info { database: db.clone(), who: who.clone(), protocol: "bolt", connection, client: peer };
             let stop = Stop::Cancel(options.cancel.clone().expect("interruptible sets one"));
-            let _listed = ctx.running.begin(info, stop, Some(&query));
-            ctx.authorize(&who, &statement, &db, &params)?;
+            tracked = Some(ctx.track(&caller, &db, &query, action, Listing::Own(stop)));
             let mut session = ctx.mgr.session();
             if system {
                 system_command(&statement)?;
@@ -83,11 +80,9 @@ impl Conn<'_> {
             (Some(Err(e)), None) => Some(e),
             _ => None,
         };
-        if result.is_some() {
-            ctx.finished("bolt", &db, &who, &query, started.elapsed(), failure);
-        }
-        if let (Some(a), Some(r)) = (&action, &result) {
-            ctx.audit("bolt", &audit_peer, &who, a, r.as_ref().err().map(|e| e as &dyn std::fmt::Display));
+        // Not run at all (a RESET came first): nothing to record.
+        if let (Some(t), Some(r)) = (tracked, &result) {
+            t.end(failure, r.as_ref().err());
         }
         if !opened {
             // No row came: answer the RUN, as for a result computed by it.
@@ -255,7 +250,7 @@ impl Conn<'_> {
         let prepared = self.database_name(&extra).and_then(|name| {
             let (who, _) = self.access()?;
             let ctx = &self.shared.ctx;
-            let access = if self.is_system(&name) { ctx.best_access(who) } else { ctx.access_on(who, &name) };
+            let access = if self.is_system(&name) { ctx.best_access(who) } else { ctx.access_to(who, &name) };
             api::check_as(who, access, Access::Read, "a transaction").map_err(|e| Failure::from_error(&e))?;
             let limit = self.time_limit(&extra)?;
             if self.is_system(&name) {
@@ -386,12 +381,8 @@ impl Conn<'_> {
                         let ctx = &self.shared.ctx;
                         let mut action = None;
                         let statement = match tx {
-                            Some(_) => api::transaction_query(name, &text, &params).and_then(|q| {
-                                let (needed, what) = api::authorize_query(&ctx.mgr, name, &q);
-                                api::check_as(who, ctx.access_on(who, name), needed, what)?;
-                                Ok(TxStatement::Query(q))
-                            }),
-                            None => graphbuff::cypher::parse_statement(&text).and_then(|s| {
+                            Some(_) => ctx.transaction_statement(who, name, &text, &params).map(TxStatement::Query),
+                            None => ctx.parse("bolt", &text).and_then(|s| {
                                 action = api::audit_action(&s, &params);
                                 ctx.authorize(who, &s, name, &params)?;
                                 system_command(&s)?;
@@ -420,26 +411,21 @@ impl Conn<'_> {
                     }
                     let ctx = &self.shared.ctx;
                     let who = self.who.clone().unwrap_or(Principal::Open);
+                    let peer = self.peer.clone();
+                    let connection = self.connection.clone();
+                    let caller = api::Caller { protocol: "bolt", who: &who, peer: &peer, connection: &connection };
                     let run = |options: &QueryOptions| match (&mut tx, &query) {
                         (Some(tx), TxStatement::Query(q)) => tx.execute_query_with_options(q, &params, options),
                         (_, TxStatement::System(text)) => ctx.mgr.session().execute_with_options(text, &params, options),
                         (_, TxStatement::User(cmd)) => ctx.user_command(&who, access, cmd, &params),
                         (None, TxStatement::Query(_)) => unreachable!("system transactions only take database commands"),
                     };
-                    if let Some(l) = listed {
-                        l.query(Some(&source));
-                    }
+                    let listing = listed.map_or(Listing::Unlisted, Listing::Within);
+                    let tracked = ctx.track(&caller, name, &source, action, listing);
                     let result = self.interruptible(timeout, run);
-                    if let Some(l) = listed {
-                        l.query(None);
-                    }
-                    if let Some(r) = &result {
-                        let who = self.who.clone().unwrap_or(Principal::Open);
-                        ctx.finished("bolt", name, &who, &source, started.elapsed(), r.as_ref().err());
-                        if let Some(a) = &action {
-                            let failure = r.as_ref().err().map(|e| e as &dyn std::fmt::Display);
-                            ctx.audit("bolt", &self.peer, &who, a, failure);
-                        }
+                    match &result {
+                        Some(r) => tracked.end(r.as_ref().err(), r.as_ref().err()),
+                        None => drop(tracked),
                     }
                     match result {
                         None => self.ignored()?,

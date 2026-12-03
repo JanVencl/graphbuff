@@ -118,6 +118,17 @@ the same notes.
 
 ### Fixed
 
+- Over Bolt, a user command slower than `logs.slow_query_ms` went to `query.log` as it
+  was written, password included. Administrative statements are now logged by what they
+  do (`CREATE USER bob`), as in `security.log`, over every protocol.
+- A role on a database now holds through an alias for it when opening a transaction
+  (`POST /db/{alias}/tx`, Bolt `BEGIN` with `db`) and in its statements, as it already
+  did for queries run on their own; it also holds for the databases chosen on the MCP
+  OAuth consent page and for the MCP memory database.
+- HTTP, Bolt and MCP now treat a statement alike around running it: it is listed for
+  `SHOW TRANSACTIONS` only once it is authorized (Bolt listed it first), and user,
+  transaction and settings commands are counted in the query metrics and logged if
+  slow over HTTP too, as they were over Bolt.
 - A query nested very deeply (thousands of `[`, `(`, `NOT`, …) overflowed the stack and
   ended the process; nesting past 128 levels is now a syntax error.
 - A long chain of operators (`1 + 1 + …`, `a AND b AND …`, `m.a.b…`, `x[0][0]…`: tens
