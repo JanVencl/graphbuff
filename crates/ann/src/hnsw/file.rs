@@ -97,10 +97,12 @@ impl Writer {
     }
 
     /// Writes what is left and then the checksum of everything.
+    /// Writes the checksum and flushes the file to disk.
     fn finish(mut self) -> io::Result<()> {
         self.flush()?;
         let checksum = self.hash.finish(self.len);
-        self.file.write_all(&checksum.to_le_bytes())
+        self.file.write_all(&checksum.to_le_bytes())?;
+        self.file.sync_data()
     }
 
     pub fn bytes(&mut self, mut bytes: &[u8]) -> io::Result<()> {
@@ -137,7 +139,9 @@ impl Writer {
 }
 
 /// Writes `path` with `write`, ending with the checksum: in full to a `.tmp` file next to
-/// it, which then takes its place. It need not be on disk for certain: a file cut short or
+/// it, which is flushed to disk and then takes its place, so that a crash leaves the old
+/// file or the new one, not one that must be built again. The rename itself is not made
+/// durable: an older file is as safe to load (see the module docs), and one cut short or
 /// damaged is ignored.
 pub fn save_atomically(path: &Path, write: impl FnOnce(&mut Writer) -> io::Result<()>) -> io::Result<()> {
     let tmp = path.with_extension("tmp");

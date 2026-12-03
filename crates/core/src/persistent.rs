@@ -236,7 +236,9 @@ fn open_rw(path: &Path) -> Result<File> {
         .map_err(io(path, "opening"))
 }
 
-pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+/// Flushes directory `dir` itself to disk, which makes a file created, renamed or removed
+/// in it durable.
+pub fn sync_dir(dir: &Path) -> Result<()> {
     // Makes a rename durable. Windows has no directory handles to sync; NTFS journals
     // the metadata change itself.
     #[cfg(unix)]
