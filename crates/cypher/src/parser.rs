@@ -62,6 +62,12 @@ pub fn parse_expression(src: &str) -> Result<Expr> {
     Ok(e)
 }
 
+/// The words [`Parser::parse_ident_atom`] treats specially, lower-case; matched in any case.
+const KEYWORDS: &[&str] = &[
+    "true", "false", "null", "case", "count", "all", "any", "none", "single", "reduce", "exists",
+    "collect",
+];
+
 /// The Unicode normal form keyword `word` (`NFC`, `NFD`, `NFKC`, `NFKD`, any case), upper-cased.
 fn normal_form(word: &str) -> Option<&'static str> {
     ["NFC", "NFD", "NFKC", "NFKD"]

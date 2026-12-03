@@ -167,84 +167,69 @@ fn nested_attempts_take_reasonable_time() {
 /// Each way the parser recurses stops at the limit with a syntax error.
 #[test]
 fn deep_nesting_is_refused() {
-    // Near the limit a debug build needs more than a test thread's 2 MiB.
-    std::thread::Builder::new()
-        .stack_size(64 << 20)
-        .spawn(|| {
-            let src = include_str!("../../../../fuzz/seeds/parse_statement/crash-stack-overflow.cypher");
-            assert!(matches!(parse_statement(src), Err(Error::Syntax { .. })));
-            let check = |make: &dyn Fn(usize) -> String| {
-                assert!(parse_statement(&make(MAX_DEPTH - 8)).is_ok(), "{}", make(2));
-                let e = parse_statement(&make(100_000)).unwrap_err();
-                assert!(e.to_string().contains("nests more than"), "{}: {e}", make(2));
-            };
-            for (open, atom, close) in [
-                ("[", "1", "]"),
-                ("(", "1", ")"),
-                ("{x: ", "1", "}"),
-                ("NOT ", "true", ""),
-                ("-", "1", ""),
-                ("+", "1", ""),
-                ("[x IN ", "[1]", " | x]"),
-            ] {
-                check(&|n| format!("RETURN {}{atom}{}", open.repeat(n), close.repeat(n)));
-            }
-            check(&|n| format!("MATCH (a:{}A{}) RETURN a", "(".repeat(n), ")".repeat(n)));
-            check(&|n| format!("MATCH (a:{}A) RETURN a", "!".repeat(n)));
-            check(&|n| format!("{}RETURN 1{}", "CALL { ".repeat(n), " }".repeat(n)));
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+    let src = include_str!("../../../../fuzz/seeds/parse_statement/crash-stack-overflow.cypher");
+    assert!(matches!(parse_statement(src), Err(Error::Syntax { .. })));
+    let check = |make: &dyn Fn(usize) -> String| {
+        assert!(parse_statement(&make(MAX_DEPTH - 8)).is_ok(), "{}", make(2));
+        let e = parse_statement(&make(100_000)).unwrap_err();
+        assert!(e.to_string().contains("nests more than"), "{}: {e}", make(2));
+    };
+    for (open, atom, close) in [
+        ("[", "1", "]"),
+        ("(", "1", ")"),
+        ("{x: ", "1", "}"),
+        ("NOT ", "true", ""),
+        ("-", "1", ""),
+        ("+", "1", ""),
+        ("[x IN ", "[1]", " | x]"),
+    ] {
+        check(&|n| format!("RETURN {}{atom}{}", open.repeat(n), close.repeat(n)));
+    }
+    check(&|n| format!("MATCH (a:{}A{}) RETURN a", "(".repeat(n), ")".repeat(n)));
+    check(&|n| format!("MATCH (a:{}A) RETURN a", "!".repeat(n)));
+    check(&|n| format!("{}RETURN 1{}", "CALL { ".repeat(n), " }".repeat(n)));
 }
 
 /// A chain of operators is parsed in a loop, but makes a tree one level deeper per
 /// operator, which later steps walk recursively: past `MAX_TREE_DEPTH` it is refused.
 #[test]
 fn long_operator_chains_are_refused() {
-    std::thread::Builder::new()
-        .stack_size(64 << 20)
-        .spawn(|| {
-            let refused = |src: &str| {
-                let e = parse_statement(src).unwrap_err();
-                assert!(e.to_string().contains("levels deep"), "{e}");
-            };
-            let chains: [(&str, &str, &str); 9] = [
-                ("RETURN 1", "+1", ""),
-                ("RETURN 1", " * 1", ""),
-                ("RETURN true", " AND true", ""),
-                ("RETURN true", " OR true", ""),
-                ("RETURN 1", " < 1", ""),
-                ("RETURN 1", " IS NULL", ""),
-                ("RETURN 1", " IN [1]", ""),
-                ("WITH {a: 1} AS m RETURN m", ".a", ""),
-                ("RETURN [1]", "[0]", ""),
-            ];
-            for (start, step, end) in chains {
-                let make = |n: usize| format!("{start}{}{end}", step.repeat(n));
-                assert!(parse_statement(&make(MAX_TREE_DEPTH - 20)).is_ok(), "{}", make(2));
-                refused(&make(MAX_TREE_DEPTH + 1));
-                // Far past the limit: before it, this overflowed the stack when dropped.
-                refused(&make(200_000));
-            }
-            // Chains inside brackets inside chains add up.
-            let inner = format!("(1{})", "+1".repeat(MAX_TREE_DEPTH / 2));
-            assert!(parse_statement(&format!("RETURN {inner}")).is_ok());
-            refused(&format!("RETURN {inner}{}", "+1".repeat(MAX_TREE_DEPTH / 2)));
-            // As the last operand it only adds one level.
-            assert!(parse_statement(&format!("RETURN 1{} + {inner}", "+1".repeat(MAX_TREE_DEPTH / 2))).is_ok());
-            refused(&format!("RETURN [{inner}{}]", "[0]".repeat(MAX_TREE_DEPTH / 2)));
-            // Side by side they do not.
-            let wide = format!("RETURN [{}]", vec![inner.as_str(); 100].join(", "));
-            assert!(parse_statement(&wide).is_ok());
-            let many = format!("RETURN [{}]", vec!["a + b"; 10_000].join(", "));
-            assert!(parse_statement(&many).is_ok());
-            let columns: Vec<String> = (0..5_000).map(|i| format!("{i} + 1 AS c{i}")).collect();
-            assert!(parse_statement(&format!("RETURN {}", columns.join(", "))).is_ok());
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+    let refused = |src: &str| {
+        let e = parse_statement(src).unwrap_err();
+        assert!(e.to_string().contains("levels deep"), "{e}");
+    };
+    let chains: [(&str, &str, &str); 9] = [
+        ("RETURN 1", "+1", ""),
+        ("RETURN 1", " * 1", ""),
+        ("RETURN true", " AND true", ""),
+        ("RETURN true", " OR true", ""),
+        ("RETURN 1", " < 1", ""),
+        ("RETURN 1", " IS NULL", ""),
+        ("RETURN 1", " IN [1]", ""),
+        ("WITH {a: 1} AS m RETURN m", ".a", ""),
+        ("RETURN [1]", "[0]", ""),
+    ];
+    for (start, step, end) in chains {
+        let make = |n: usize| format!("{start}{}{end}", step.repeat(n));
+        assert!(parse_statement(&make(MAX_TREE_DEPTH - 20)).is_ok(), "{}", make(2));
+        refused(&make(MAX_TREE_DEPTH + 1));
+        // Far past the limit: before it, this overflowed the stack when dropped.
+        refused(&make(200_000));
+    }
+    // Chains inside brackets inside chains add up.
+    let inner = format!("(1{})", "+1".repeat(MAX_TREE_DEPTH / 2));
+    assert!(parse_statement(&format!("RETURN {inner}")).is_ok());
+    refused(&format!("RETURN {inner}{}", "+1".repeat(MAX_TREE_DEPTH / 2)));
+    // As the last operand it only adds one level.
+    assert!(parse_statement(&format!("RETURN 1{} + {inner}", "+1".repeat(MAX_TREE_DEPTH / 2))).is_ok());
+    refused(&format!("RETURN [{inner}{}]", "[0]".repeat(MAX_TREE_DEPTH / 2)));
+    // Side by side they do not.
+    let wide = format!("RETURN [{}]", vec![inner.as_str(); 100].join(", "));
+    assert!(parse_statement(&wide).is_ok());
+    let many = format!("RETURN [{}]", vec!["a + b"; 10_000].join(", "));
+    assert!(parse_statement(&many).is_ok());
+    let columns: Vec<String> = (0..5_000).map(|i| format!("{i} + 1 AS c{i}")).collect();
+    assert!(parse_statement(&format!("RETURN {}", columns.join(", "))).is_ok());
 }
 
 /// Going back from an attempt gives the same expression as parsing it directly.

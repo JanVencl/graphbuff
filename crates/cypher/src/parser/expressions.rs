@@ -328,24 +328,29 @@ impl Parser<'_> {
         }
     }
 
-    pub(super) fn parse_ident_atom(&mut self, name: String) -> Result<Expr> {
-        let mut lower = name.to_ascii_lowercase();
+    pub(super) fn parse_ident_atom(&mut self, mut name: String) -> Result<Expr> {
         // A namespaced function: `duration.between(…)`, `datetime.fromepoch(…)`.
         let mut k = 1;
         while *self.peek_at(k) == Tok::Dot && matches!(self.peek_at(k + 1), Tok::Ident(_)) {
             k += 2;
         }
-        if k > 1 && *self.peek_at(k) == Tok::LParen {
+        let namespaced = k > 1 && *self.peek_at(k) == Tok::LParen;
+        if namespaced {
             for _ in 0..(k - 1) / 2 {
                 self.advance();
                 self.advance();
-                if let Tok::Ident(part) = self.peek_at(0).clone() {
-                    lower.push('.');
-                    lower.push_str(&part.to_ascii_lowercase());
+                if let Tok::Ident(part) = self.peek_at(0) {
+                    name.push('.');
+                    name.push_str(part);
                 }
             }
         }
-        match lower.as_str() {
+        // Matched without lower-casing `name`, which most often is a variable's.
+        let keyword = match namespaced {
+            false => KEYWORDS.iter().copied().find(|kw| name.eq_ignore_ascii_case(kw)),
+            true => None,
+        };
+        match keyword.unwrap_or("") {
             "true" => {
                 self.advance();
                 return Ok(Expr::Literal(Value::Bool(true)));
@@ -374,10 +379,10 @@ impl Parser<'_> {
                     && matches!(self.peek_at(2), Tok::Ident(_) | Tok::QuotedIdent(_))
                     && self.kw_at(3, "IN") =>
             {
-                let kind = match lower.as_str() {
-                    "all" => Quantifier::All,
-                    "any" => Quantifier::Any,
-                    "none" => Quantifier::None,
+                let kind = match keyword {
+                    Some("all") => Quantifier::All,
+                    Some("any") => Quantifier::Any,
+                    Some("none") => Quantifier::None,
                     _ => Quantifier::Single,
                 };
                 self.advance();
@@ -421,9 +426,9 @@ impl Parser<'_> {
                 });
             }
             "exists" | "count" | "collect" if *self.peek_at(1) == Tok::LBrace => {
-                let kind = match lower.as_str() {
-                    "exists" => SubqueryKind::Exists,
-                    "count" => SubqueryKind::Count,
+                let kind = match keyword {
+                    Some("exists") => SubqueryKind::Exists,
+                    Some("count") => SubqueryKind::Count,
                     _ => SubqueryKind::Collect,
                 };
                 self.advance();
@@ -432,6 +437,10 @@ impl Parser<'_> {
             _ => {}
         }
         if *self.peek_at(1) == Tok::LParen {
+            // Function names are case-insensitive: lower-cased in place, as they are
+            // matched lower-case.
+            let mut lower = name;
+            lower.make_ascii_lowercase();
             self.advance();
             self.advance();
             let distinct = self.eat_kw("DISTINCT");

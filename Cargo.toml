@@ -67,6 +67,12 @@ opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 
+# The Cypher parser descends a dozen functions per level of nesting. Unoptimized, each
+# level takes about 25 KiB of stack against 5 KiB optimized, so near the parser's nesting
+# limit a debug build overflows a 2 MiB thread. Lightly optimized it stays as in release.
+[profile.dev.package.graphbuff-cypher]
+opt-level = 1
+
 # The browser module: small rather than fast to compile.
 # cargo build -p graphbuff-wasm --target wasm32-unknown-unknown --profile wasm
 [profile.wasm]
