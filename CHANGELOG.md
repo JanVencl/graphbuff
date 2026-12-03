@@ -120,6 +120,11 @@ the same notes.
 
 - A query nested very deeply (thousands of `[`, `(`, `NOT`, …) overflowed the stack and
   ended the process; nesting past 128 levels is now a syntax error.
+- A long chain of operators (`1 + 1 + …`, `a AND b AND …`, `m.a.b…`, `x[0][0]…`: tens
+  of thousands of terms, well within the request size limit) overflowed the stack when
+  the query was planned, run or dropped, and ended the process. An expression more than
+  1000 levels deep, counting brackets and chained operators together, is now a syntax
+  error; items of a list, arguments and columns side by side do not add up.
 - A Bolt `Time` or `DateTime` parameter whose offset is the smallest 64-bit integer
   panicked the connection's thread instead of being refused.
 - The request for an OAuth client's metadata document (`mcp.oauth_client_hosts`) is sent
