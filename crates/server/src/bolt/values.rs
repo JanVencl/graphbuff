@@ -231,7 +231,7 @@ pub(super) fn structure_value(tag: u8, fields: &[PackValue]) -> Result<Value, Fa
             .collect()
     };
     let check_offset = |o: i64, what: &str| -> Result<i32, Failure> {
-        if o.abs() <= 18 * 3600 { Ok(o as i32) } else { Err(bad(what)) }
+        if o.unsigned_abs() <= 18 * 3600 { Ok(o as i32) } else { Err(bad(what)) }
     };
     // Days and time of day from nanoseconds since the epoch, with the year in range.
     let local = |ns: i128, what: &str| -> Result<(i64, i64), Failure> {

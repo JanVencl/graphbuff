@@ -34,7 +34,7 @@ impl Parser<'_> {
     pub(super) fn parse_single(&mut self) -> Result<SingleQuery> {
         let mut clauses = Vec::new();
         while !matches!(self.peek(), Tok::Eof | Tok::Semicolon | Tok::RBrace) && !self.is_kw("UNION") {
-            clauses.push(self.parse_clause()?);
+            clauses.push(self.nested(Self::parse_clause)?);
         }
         if clauses.is_empty() {
             return self.err(format!(
@@ -648,13 +648,13 @@ impl Parser<'_> {
 
     pub(super) fn parse_label_not(&mut self) -> Result<LabelExpr> {
         if self.eat(&Tok::Bang) {
-            return Ok(LabelExpr::Not(Box::new(self.parse_label_not()?)));
+            return Ok(LabelExpr::Not(Box::new(self.nested(Self::parse_label_not)?)));
         }
         if self.eat(&Tok::Percent) {
             return Ok(LabelExpr::Any);
         }
         if self.eat(&Tok::LParen) {
-            let e = self.parse_label_or(true)?;
+            let e = self.nested(|p| p.parse_label_or(true))?;
             self.expect(Tok::RParen, "')' to close the label expression")?;
             return Ok(e);
         }

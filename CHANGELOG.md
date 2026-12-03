@@ -118,6 +118,10 @@ the same notes.
 
 ### Fixed
 
+- A query nested very deeply (thousands of `[`, `(`, `NOT`, …) overflowed the stack and
+  ended the process; nesting past 128 levels is now a syntax error.
+- A Bolt `Time` or `DateTime` parameter whose offset is the smallest 64-bit integer
+  panicked the connection's thread instead of being refused.
 - The request for an OAuth client's metadata document (`mcp.oauth_client_hosts`) is sent
   with `\r\n` line endings and no indented header line; a strict server could refuse it.
 
