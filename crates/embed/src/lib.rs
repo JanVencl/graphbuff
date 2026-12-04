@@ -21,6 +21,7 @@
 //! ```
 
 pub mod encoder;
+pub mod kernels;
 pub mod cache;
 pub mod manifest;
 pub mod registry;
@@ -33,7 +34,7 @@ use std::time::{Duration, Instant};
 use burn::tensor::Device;
 use graphbuff::{EmbedOptions, EmbedStats, EmbedTask, Embedder, Error, ModelInfo, Result, TokenSpans, accounting};
 
-pub use manifest::{Architecture, Manifest, Matryoshka, Pooling};
+pub use manifest::{Architecture, Manifest, Matryoshka, Pooling, Precision};
 pub use registry::{FeedForward, ModelConfig, ModelSpec, Positions, Registry, Skipped};
 
 use encoder::{Encoder, Heads};
@@ -62,11 +63,20 @@ pub struct EmbedderConfig {
     /// Models kept in memory at once.
     pub max_loaded_models: usize,
     pub device: DeviceKind,
+    /// The precision of models whose `model.toml` sets none.
+    pub precision: Precision,
 }
 
 impl Default for EmbedderConfig {
     fn default() -> Self {
-        EmbedderConfig { default_model: None, batch_size: 32, threads: 0, max_loaded_models: 2, device: DeviceKind::Cpu }
+        EmbedderConfig {
+            default_model: None,
+            batch_size: 32,
+            threads: 0,
+            max_loaded_models: 2,
+            device: DeviceKind::Cpu,
+            precision: Precision::F32,
+        }
     }
 }
 
@@ -84,6 +94,10 @@ pub struct LoadInfo<'a> {
     /// The size of its weights file.
     pub bytes: u64,
     pub took: Duration,
+    /// The precision it runs in.
+    pub precision: Precision,
+    /// Why that is f32 and not the precision asked for (the device cannot run it).
+    pub fallback: Option<&'a str>,
 }
 
 /// Called with every model loaded.
@@ -248,14 +262,24 @@ impl LocalEmbedder {
                 let model = accounting::exempt(|| -> std::result::Result<LoadedModel, String> {
                     let tokenizer = TextTokenizer::load(&spec.dir.join(registry::TOKENIZER), spec.max_tokens())?;
                     let heads = Heads { sparse: spec.manifest.sparse, multi_vector: spec.manifest.multi_vector };
-                    let encoder = self.on_pool(|| Encoder::load(&weights, &spec.config, heads, &self.device))?;
+                    let precision = spec.manifest.precision.unwrap_or(self.config.precision);
+                    let gpu = self.config.device == DeviceKind::Gpu;
+                    let encoder =
+                        self.on_pool(|| Encoder::load(&weights, &spec.config, heads, &self.device, precision, gpu))?;
                     Ok(LoadedModel { tokenizer, encoder })
                 })?;
                 let took = started.elapsed();
                 self.counters.load_nanos.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
                 if let Some(f) = &self.on_load {
                     let bytes = std::fs::metadata(&weights).map_or(0, |m| m.len());
-                    f(&LoadInfo { name: &spec.name, dimensions: spec.manifest.dimensions, bytes, took });
+                    f(&LoadInfo {
+                        name: &spec.name,
+                        dimensions: spec.manifest.dimensions,
+                        bytes,
+                        took,
+                        precision: model.encoder.precision(),
+                        fallback: model.encoder.fallback(),
+                    });
                 }
                 Ok(model)
             })

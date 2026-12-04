@@ -12,6 +12,7 @@
 //! rotary_scaling = 2      # optional, nomic-bert: inputs past the trained length
 //! sparse       = false    # the weights have `sparse_linear` (bge-m3's lexical weights)
 //! multi_vector = false    # the weights have `colbert_linear` (bge-m3's ColBERT vectors)
+//! precision    = "f32"    # f32 | f16 | int8: the weights in memory and the matrix products
 //! ```
 //!
 //! `matryoshka` says the model was trained so that the start of its vector is a good
@@ -27,6 +28,10 @@
 //! model takes inputs up to its `n_positions` (8192 for nomic-embed-text v1.5) instead of
 //! the 2048 it was trained on, as its model card says (factor 2). Inputs up to the
 //! trained length embed as without it. It overrides the `config.json` value.
+//!
+//! `precision` trades a little accuracy for less memory and, where the hardware has the
+//! instructions for it, faster matrix products (see [`Precision`]). Without it, the
+//! embedder's default applies (the server's `embedding.precision`, else `f32`).
 //!
 //! The file is a flat list of `key = value` lines (strings, integers, booleans) with `#`
 //! comments; unknown keys are errors, so typos do not go unnoticed.
@@ -100,6 +105,51 @@ impl Matryoshka {
     }
 }
 
+/// The number format a model's weights are kept and multiplied in. Whatever it is, the
+/// vectors come out as f32, and everything but the large matrix products (layer norms,
+/// attention scores, pooling) runs in f32.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Precision {
+    /// The weights as f32 (half-precision files are widened as they load).
+    #[default]
+    F32,
+    /// The weights as f16. On the CPU the products widen them to f32 as they read them
+    /// (half the memory, f32 arithmetic); on a GPU with f16 shaders the products run in
+    /// f16.
+    F16,
+    /// The projection weights as int8, one scale per output (symmetric, quantized as the
+    /// model loads), and each token's activations quantized to int8 per product: integer
+    /// products on CPUs with AVX2 or AVX-512 VNNI. The embedding tables are int8 per row.
+    Int8,
+}
+
+impl Precision {
+    pub const ALL: [Precision; 3] = [Precision::F32, Precision::F16, Precision::Int8];
+
+    /// Its name in `model.toml` and the server config.
+    pub fn name(self) -> &'static str {
+        match self {
+            Precision::F32 => "f32",
+            Precision::F16 => "f16",
+            Precision::Int8 => "int8",
+        }
+    }
+}
+
+impl std::fmt::Display for Precision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for Precision {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Precision, String> {
+        Precision::ALL.into_iter().find(|p| p.name() == s).ok_or_else(|| format!("unknown precision `{s}` (f32, f16 or int8)"))
+    }
+}
+
 /// What `model.toml` says.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Manifest {
@@ -119,6 +169,8 @@ pub struct Manifest {
     pub sparse: bool,
     /// A vector per token from `colbert_linear` (`vector.embedMulti`).
     pub multi_vector: bool,
+    /// `None`: the embedder's default.
+    pub precision: Option<Precision>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -188,10 +240,16 @@ impl Manifest {
         };
         let sparse = flag("sparse")?;
         let multi_vector = flag("multi_vector")?;
+        let precision = match take("precision") {
+            None => None,
+            Some(Toml::Str(s)) => Some(s.parse::<Precision>()?),
+            Some(_) => return Err("`precision` is \"f32\", \"f16\" or \"int8\"".into()),
+        };
         if let Some(key) = values.keys().next() {
             return Err(format!("unknown key `{key}`"));
         }
         Ok(Manifest {
+            precision,
             sparse,
             multi_vector,
             architecture,
@@ -305,6 +363,11 @@ mod tests {
             let m = Manifest::parse(&format!("architecture = \"nomic-bert\"\ndimensions = 8\nrotary_scaling = {text}")).unwrap();
             assert_eq!(m.rotary_scaling, Some(want));
         }
+        assert_eq!(Manifest::parse("architecture = \"bert\"\ndimensions = 8").unwrap().precision, None);
+        for p in Precision::ALL {
+            let m = Manifest::parse(&format!("architecture = \"bert\"\ndimensions = 8\nprecision = \"{p}\"")).unwrap();
+            assert_eq!(m.precision, Some(p));
+        }
         for (text, want) in [("truncate", Matryoshka::Truncate), ("layer-norm", Matryoshka::LayerNorm)] {
             let m = Manifest::parse(&format!("architecture = \"nomic-bert\"\ndimensions = 8\nmatryoshka = \"{text}\"")).unwrap();
             assert_eq!(m.matryoshka, Some(want));
@@ -342,6 +405,8 @@ mod tests {
             ("architecture = \"bert\"\ndimensions = 8\nsparse = 1", "`sparse`"),
             ("architecture = \"bert\"\ndimensions = 8\nmulti_vector = \"yes\"", "`multi_vector`"),
             ("architecture = \"bert\"\ndimensions = 8\nmatryoshka = \"slice\"", "`matryoshka`"),
+            ("architecture = \"bert\"\ndimensions = 8\nprecision = \"int4\"", "unknown precision `int4`"),
+            ("architecture = \"bert\"\ndimensions = 8\nprecision = 16", "`precision`"),
             ("architecture = \"bert\"\ndimensions = 8\ndims = 8", "unknown key `dims`"),
             ("architecture = \"bert\"\ndimensions = 8\ndimensions = 9", "set twice"),
             ("[model]\narchitecture = \"bert\"", "tables"),

@@ -16,6 +16,7 @@ The vectors are ordinary `LIST<FLOAT>` properties, so they go straight into a
 - [Long texts: chunks](#long-texts-chunks)
 - [Models](#models)
 - [Configuration](#configuration)
+- [Precision](#precision)
 - [Performance](#performance)
 - [How it works](#how-it-works)
 - [Limits](#limits)
@@ -294,6 +295,7 @@ matryoshka   = "truncate"  # optional: truncate or layer-norm, for Matryoshka mo
 rotary_scaling = 2      # optional, nomic-bert only: inputs past the trained length
 sparse       = false    # optional: has sparse_linear (bge-m3), for vector.embedSparse
 multi_vector = false    # optional: has colbert_linear (bge-m3), for vector.embedMulti
+precision    = "f32"    # optional: f32, f16 or int8; default: embedding.precision (see Precision)
 ```
 
 - The folder's name is the model's name: 1 to 64 of `a-z 0-9 . _ -`.
@@ -343,6 +345,7 @@ The `[embedding]` section of `graphbuff.toml`:
 | `threads` | 0 (half the cores) | Threads that run the models, apart from the query threads |
 | `max_loaded_models` | 2 | Models kept in memory; the least recently used one is unloaded |
 | `device` | `cpu` | `gpu` runs the models through wgpu (a build with `embed` and `gpu`, such as the macOS, Windows and `-gpu` Linux release archives) |
+| `precision` | `f32` | `f32`, `f16` or `int8`: how the models compute (see [Precision](#precision)). A model's own `precision` in `model.toml` wins |
 
 ## Performance
 
@@ -401,9 +404,9 @@ cargo run --release -p graphbuff-embed --example embedbench -- --model path/to/m
 ## Limits
 
 - **Architectures:** BERT-family encoders only, with F32, F16 or BF16 safetensors
-  weights. Half-precision weights halve the download and the disk, not the memory: they
-  are widened to F32 as they load, and the model runs in F32. No int8 or other quantized
-  weights, no ONNX.
+  weights. Half-precision weights halve the download and the disk; in `f32` they are
+  widened as they load. `f16` and `int8` (see [Precision](#precision)) are made from
+  these weights as the model loads: no pre-quantized weight files, no ONNX.
 - **No downloads:** the server never downloads models. Use `fetch-model.py`, or copy
   the files yourself.
 - **Long text:** `vector.embed` and `embedBatch` cut (or refuse) text longer than the
