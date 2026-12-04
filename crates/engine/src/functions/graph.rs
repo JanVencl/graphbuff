@@ -26,8 +26,8 @@ impl Executor<'_> {
                 arity(name, args, 1, 1)?;
                 match a0 {
                     Value::Null => Value::Null,
-                    Value::Node(id) => Value::String(format!("n:{id}")),
-                    Value::Rel(id) => Value::String(format!("r:{id}")),
+                    Value::Node(id) => Value::string(format!("n:{id}")),
+                    Value::Rel(id) => Value::string(format!("r:{id}")),
                     o => return Err(wrong_type(name, o)),
                 }
             }
@@ -47,9 +47,9 @@ impl Executor<'_> {
                 match a0 {
                     Value::Null => Value::Null,
                     Value::Rel(id) => match store.relationship_type(*id)? {
-                        Some(t) => Value::String(t),
+                        Some(t) => Value::string(t),
                         // A relationship deleted by this query keeps its type.
-                        None => self.deleted_rels.get(id).cloned().map_or(Value::Null, Value::String),
+                        None => self.deleted_rels.get(id).cloned().map_or(Value::Null, Value::from),
                     },
                     o => return Err(wrong_type(name, o)),
                 }
@@ -61,10 +61,10 @@ impl Executor<'_> {
                     Value::Null => return Ok(Some(Value::Null)),
                     Value::Node(id) => store.node_properties(*id)?,
                     Value::Rel(id) => store.relationship_properties(*id)?,
-                    Value::Map(m) => m.clone(),
+                    Value::Map(m) => (**m).clone(),
                     o => return Err(wrong_type(name, o)),
                 };
-                if name == "keys" { Value::List(props.into_keys().map(Value::String).collect()) } else { Value::Map(props) }
+                if name == "keys" { Value::list(props.into_keys().map(Value::from).collect()) } else { Value::map(props) }
             }
             "startnode" | "endnode" => {
                 arity(name, args, 1, 1)?;
@@ -80,8 +80,8 @@ impl Executor<'_> {
                 arity(name, args, 1, 1)?;
                 match a0 {
                     Value::Null => Value::Null,
-                    Value::Path(p) if name == "nodes" => Value::List(p.nodes.iter().copied().map(Value::Node).collect()),
-                    Value::Path(p) => Value::List(p.rels.iter().copied().map(Value::Rel).collect()),
+                    Value::Path(p) if name == "nodes" => Value::list(p.nodes.iter().copied().map(Value::Node).collect()),
+                    Value::Path(p) => Value::list(p.rels.iter().copied().map(Value::Rel).collect()),
                     o => return Err(wrong_type(name, o)),
                 }
             }

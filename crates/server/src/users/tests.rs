@@ -469,7 +469,7 @@ fn tokens_persist_in_the_system_database() {
         system
             .execute_with_params(
                 "CREATE (:User {name: 'bob', password: $p, roles: ['admin'], databaseRoles: []})",
-                &BTreeMap::from([("p".to_string(), Value::String(hash))]),
+                &BTreeMap::from([("p".to_string(), Value::string(hash))]),
             )
             .unwrap();
     }

@@ -1355,7 +1355,7 @@ impl DatabaseManager {
                 })
                 .collect::<Result<_>>()?,
             Expr::Param(p) => match lookup(p)? {
-                Value::Map(m) => m,
+                Value::Map(m) => Arc::unwrap_or_clone(m),
                 other => {
                     return Err(Error::Type(format!(
                         "OPTIONS must be a map, got {}",
@@ -1699,7 +1699,7 @@ fn resolve(name: &DbName, params: &BTreeMap<String, Value>) -> Result<String> {
     match name {
         DbName::Name(n) => Ok(n.clone()),
         DbName::Param(p) => match params.get(p) {
-            Some(Value::String(s)) => Ok(s.clone()),
+            Some(Value::String(s)) => Ok(s.to_string()),
             Some(v) => Err(Error::Type(format!(
                 "database name parameter ${p} must be a string, got {}",
                 v.type_name()

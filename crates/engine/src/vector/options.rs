@@ -17,7 +17,7 @@ pub fn index_kind(kind: IndexType, options: &BTreeMap<String, Value>) -> Result<
     for (k, v) in options {
         match (k.as_str(), v) {
             ("indexProvider", Value::String(_) | Value::Null) => {}
-            ("indexConfig", Value::Map(m)) => config = m.clone(),
+            ("indexConfig", Value::Map(m)) => config = (**m).clone(),
             ("indexConfig", Value::Null) => {}
             ("indexProvider" | "indexConfig", o) => {
                 return Err(Error::Type(format!("index option `{k}` does not accept {}", o.type_name())));
@@ -185,7 +185,7 @@ pub fn embedding_model(options: &BTreeMap<String, Value>) -> Result<Option<Strin
     let Some(Value::Map(config)) = options.get("indexConfig") else { return Ok(None) };
     match config.get("vector.embedding_model") {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(m)) if !m.trim().is_empty() => Ok(Some(m.clone())),
+        Some(Value::String(m)) if !m.trim().is_empty() => Ok(Some(m.to_string())),
         Some(o) => Err(Error::Type(format!("`vector.embedding_model` needs a model name (a STRING), not {o}"))),
     }
 }
@@ -196,7 +196,7 @@ pub fn index_row(d: IndexDef) -> Vec<Value> {
     let options = match d.kind {
         IndexKind::Range => BTreeMap::new(),
         IndexKind::Point | IndexKind::Text | IndexKind::Lookup => {
-            BTreeMap::from([("indexConfig".to_string(), Value::Map(BTreeMap::new()))])
+            BTreeMap::from([("indexConfig".to_string(), Value::map(BTreeMap::new()))])
         }
         IndexKind::Vector { dimensions, similarity, hnsw } => {
             let mut config = BTreeMap::from([
@@ -205,13 +205,13 @@ pub fn index_row(d: IndexDef) -> Vec<Value> {
                 ("vector.hnsw.enabled".to_string(), Value::Bool(hnsw.is_some())),
             ]);
             if let Some(m) = &d.embedding_model {
-                config.insert("vector.embedding_model".into(), Value::String(m.clone()));
+                config.insert("vector.embedding_model".into(), Value::string(m.clone()));
             }
             if let Some(h) = hnsw {
                 config.insert("vector.hnsw.m".into(), Value::Int(i64::from(h.m)));
                 config.insert("vector.hnsw.ef_construction".into(), Value::Int(i64::from(h.ef_construction)));
             }
-            BTreeMap::from([("indexConfig".to_string(), Value::Map(config))])
+            BTreeMap::from([("indexConfig".to_string(), Value::map(config))])
         }
         IndexKind::SparseVector | IndexKind::MultiVector { .. } => {
             let mut config = BTreeMap::new();
@@ -235,13 +235,13 @@ pub fn index_row(d: IndexDef) -> Vec<Value> {
                 config.insert("vector.type".to_string(), Value::String("sparse".into()));
             }
             if let Some(m) = &d.embedding_model {
-                config.insert("vector.embedding_model".into(), Value::String(m.clone()));
+                config.insert("vector.embedding_model".into(), Value::string(m.clone()));
             }
-            BTreeMap::from([("indexConfig".to_string(), Value::Map(config))])
+            BTreeMap::from([("indexConfig".to_string(), Value::map(config))])
         }
         IndexKind::Fulltext { analyzer } => BTreeMap::from([(
             "indexConfig".to_string(),
-            Value::Map(BTreeMap::from([
+            Value::map(BTreeMap::from([
                 ("fulltext.analyzer".to_string(), Value::String(analyzer.name().into())),
                 ("fulltext.eventually_consistent".to_string(), Value::Bool(false)),
             ])),
@@ -252,16 +252,16 @@ pub fn index_row(d: IndexDef) -> Vec<Value> {
         (Value::Null, Value::Null)
     } else {
         (
-            Value::String(d.labels().collect::<Vec<_>>().join("|")),
-            Value::List(d.properties.into_iter().map(Value::String).collect()),
+            Value::string(d.labels().collect::<Vec<_>>().join("|")),
+            Value::list(d.properties.into_iter().map(Value::from).collect()),
         )
     };
     vec![
-        Value::String(d.name),
+        Value::string(d.name),
         Value::String(d.entity.text().into()),
         labels,
         properties,
         Value::String(d.kind.text().into()),
-        Value::Map(options),
+        Value::map(options),
     ]
 }

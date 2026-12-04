@@ -134,7 +134,7 @@ impl<'a> Expander<'a> for VarExpandStep<'a> {
                     if self.reversed {
                         seg.reverse();
                     }
-                    let seg = Value::List(seg.into_iter().map(Value::Rel).collect());
+                    let seg = Value::list(seg.into_iter().map(Value::Rel).collect());
                     if !self.c.rel_bound || self.row[self.c.rel] == seg {
                         let mut r = self.row.clone();
                         if !self.c.rel_bound {
@@ -229,7 +229,7 @@ impl<'a> ShortestStep<'a> {
     pub(super) fn bind(&self, ex: &Executor<'_>, path: Path) -> Result<Option<Row>> {
         let mut r = self.row.clone();
         r[self.rel] = if self.list {
-            Value::List(path.rels.iter().map(|&id| Value::Rel(id)).collect())
+            Value::list(path.rels.iter().map(|&id| Value::Rel(id)).collect())
         } else {
             match path.rels.first() {
                 Some(&id) => Value::Rel(id),

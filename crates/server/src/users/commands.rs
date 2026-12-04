@@ -12,7 +12,7 @@ pub(crate) fn resolve(name: &DbName, params: &BTreeMap<String, Value>, what: &st
     match name {
         DbName::Name(n) => Ok(n.clone()),
         DbName::Param(p) => match params.get(p) {
-            Some(Value::String(s)) => Ok(s.clone()),
+            Some(Value::String(s)) => Ok(s.to_string()),
             Some(_) => Err(Error::Type(format!("${p} must be a string {what}"))),
             None => Err(Error::Semantic(format!("missing parameter ${p}"))),
         },

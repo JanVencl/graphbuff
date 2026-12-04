@@ -294,8 +294,8 @@ fn property_rows(props: &[PropertySchema], mut row: impl FnMut(Value, Value, Val
         row(Value::Null, Value::Null, Value::Bool(false));
     }
     for p in props {
-        let types = Value::List(p.types.iter().map(|t| Value::String((*t).into())).collect());
-        row(Value::String(p.name.clone()), types, Value::Bool(p.mandatory));
+        let types = Value::list(p.types.iter().map(|t| Value::String((*t).into())).collect());
+        row(Value::string(p.name.clone()), types, Value::Bool(p.mandatory));
     }
 }
 
@@ -305,8 +305,8 @@ pub(crate) fn node_type_properties(ctx: &ProcedureContext<'_>, args: &[Value]) -
     let s = of_call(ctx, "db.schema.nodeTypeProperties", args)?;
     let mut rows = Vec::new();
     for t in s.node_types {
-        let name = Value::String(type_name(&t.labels));
-        let labels = Value::List(t.labels.iter().cloned().map(Value::String).collect());
+        let name = Value::string(type_name(&t.labels));
+        let labels = Value::list(t.labels.iter().cloned().map(Value::from).collect());
         property_rows(&t.properties, |p, ty, m| rows.push(vec![name.clone(), labels.clone(), p, ty, m]));
     }
     Ok(rows)
@@ -317,7 +317,7 @@ pub(crate) fn rel_type_properties(ctx: &ProcedureContext<'_>, args: &[Value]) ->
     let s = of_call(ctx, "db.schema.relTypeProperties", args)?;
     let mut rows = Vec::new();
     for t in s.relationship_types {
-        let name = Value::String(type_name(std::slice::from_ref(&t.name)));
+        let name = Value::string(type_name(std::slice::from_ref(&t.name)));
         property_rows(&t.properties, |p, ty, m| rows.push(vec![name.clone(), p, ty, m]));
     }
     Ok(rows)
@@ -327,18 +327,18 @@ pub(crate) fn rel_type_properties(ctx: &ProcedureContext<'_>, args: &[Value]) ->
 /// `count`) and `relationships` (maps with `type`, `start` and `end` labels).
 pub(crate) fn visualization(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
     let s = of_call(ctx, "db.schema.visualization", args)?;
-    let map = |items: Vec<(&str, Value)>| Value::Map(items.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+    let map = |items: Vec<(&str, Value)>| Value::map(items.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
     let nodes = s
         .labels
         .into_iter()
-        .map(|l| map(vec![("name", Value::String(l.name)), ("count", Value::Int(l.count as i64))]))
+        .map(|l| map(vec![("name", Value::string(l.name)), ("count", Value::Int(l.count as i64))]))
         .collect();
     let rels = s
         .patterns
         .into_iter()
-        .map(|p| map(vec![("type", Value::String(p.rel_type)), ("start", Value::String(p.start)), ("end", Value::String(p.end))]))
+        .map(|p| map(vec![("type", Value::string(p.rel_type)), ("start", Value::string(p.start)), ("end", Value::string(p.end))]))
         .collect();
-    Ok(vec![vec![Value::List(nodes), Value::List(rels)]])
+    Ok(vec![vec![Value::list(nodes), Value::list(rels)]])
 }
 
 #[cfg(test)]
@@ -347,10 +347,10 @@ mod tests {
 
     #[test]
     fn type_names() {
-        assert_eq!(property_type(&Value::List(vec![Value::Int(1), Value::Float(2.0)])), "DoubleArray");
-        assert_eq!(property_type(&Value::List(vec![Value::Int(1), Value::Int(2)])), "LongArray");
-        assert_eq!(property_type(&Value::List(vec![Value::Int(1), Value::String("a".into())])), "List");
-        assert_eq!(property_type(&Value::List(vec![])), "List");
+        assert_eq!(property_type(&Value::list(vec![Value::Int(1), Value::Float(2.0)])), "DoubleArray");
+        assert_eq!(property_type(&Value::list(vec![Value::Int(1), Value::Int(2)])), "LongArray");
+        assert_eq!(property_type(&Value::list(vec![Value::Int(1), Value::String("a".into())])), "List");
+        assert_eq!(property_type(&Value::list(vec![])), "List");
         assert_eq!(type_name(&["A".into(), "b`c".into()]), ":`A`:`b``c`");
     }
 }

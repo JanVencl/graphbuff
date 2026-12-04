@@ -1,6 +1,7 @@
 //! Seek hints: property constraints from a pattern's inline maps and from `WHERE` that
 //! the planner can turn into index seeks, and the checks on them.
 
+use std::sync::Arc;
 use std::collections::{BTreeMap, HashSet};
 
 use graphbuff_core::{Error, Result, Value};
@@ -214,7 +215,7 @@ impl Executor<'_> {
             }
             Some(Expr::Param(p)) => {
                 if let Some(Value::Map(m)) = self.params.get(p) {
-                    for (k, v) in m {
+                    for (k, v) in m.iter() {
                         out.push((k.clone(), SeekKind::Eq, Expr::Literal(v.clone())));
                     }
                 }
@@ -247,7 +248,7 @@ impl Executor<'_> {
         env: &Env,
     ) -> Result<BTreeMap<String, Value>> {
         match self.eval(expr, env)? {
-            Value::Map(m) => Ok(m),
+            Value::Map(m) => Ok(Arc::unwrap_or_clone(m)),
             Value::Null => Ok(BTreeMap::new()),
             other => Err(Error::Type(format!(
                 "expected a map of properties, got {}",

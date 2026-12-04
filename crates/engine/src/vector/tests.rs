@@ -125,16 +125,16 @@ fn with_filtered_search() -> crate::Database {
         crate::ProcedureSignature::new("test.nearest", ["index", "k", "q", "filter"], ["id", "score"]),
         |ctx, args| {
             let [Value::String(name), Value::Int(k), q, Value::List(filter)] = args else { panic!("{args:?}") };
-            let def = ctx.store().indexes().into_iter().find(|d| d.name == *name).expect("an index");
+            let def = ctx.store().indexes().into_iter().find(|d| *d.name == **name).expect("an index");
             let filter: Vec<Predicate> = filter
                 .iter()
                 .map(|p| {
                     let Value::List(p) = p else { panic!("{p:?}") };
                     let [Value::Int(column), Value::String(op), v] = &p[..] else { panic!("{p:?}") };
                     let (c, v) = (*column as usize, v.clone());
-                    match (op.as_str(), v) {
+                    match (op.as_ref(), v) {
                         ("=", v) => Predicate::equal(c, v),
-                        ("IN", Value::List(list)) => Predicate::one_of(c, list),
+                        ("IN", Value::List(list)) => Predicate::one_of(c, std::sync::Arc::unwrap_or_clone(list)),
                         ("<", v) => Predicate::compare(c, Compare::Lt, v),
                         ("<=", v) => Predicate::compare(c, Compare::Le, v),
                         (">", v) => Predicate::compare(c, Compare::Gt, v),

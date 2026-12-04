@@ -344,7 +344,7 @@ impl PropIndex {
         for k in &self.keys {
             values.push(index_key(props.get(k)?));
         }
-        Some(Value::List(values))
+        Some(Value::list(values))
     }
 }
 
@@ -356,7 +356,7 @@ fn seek_key(values: &[Value]) -> Option<Value> {
     }
     Some(match values {
         [v] => index_key(v),
-        _ => Value::List(values.iter().map(index_key).collect()),
+        _ => Value::list(values.iter().map(index_key).collect()),
     })
 }
 
@@ -397,7 +397,7 @@ fn ord_key(v: &Value) -> Option<OrdKey> {
     match v {
         Value::Int(i) => Some(OrdKey::Num(OrdF64(*i as f64), 0, *i as u64)),
         Value::Float(f) => Some(OrdKey::Num(OrdF64(*f), 1, f.to_bits())),
-        Value::String(s) => Some(OrdKey::Str(s.clone())),
+        Value::String(s) => Some(OrdKey::Str(s.to_string())),
         _ => None,
     }
 }
@@ -565,7 +565,7 @@ impl IndexEntries {
                     ),
                     Some(false) => {
                         let s = |v: Value| match v {
-                            Value::String(s) => s,
+                            Value::String(s) => s.to_string(),
                             _ => String::new(),
                         };
                         (
@@ -615,7 +615,7 @@ pub(crate) fn index_key(v: &Value) -> Value {
         Value::Float(f) if f.is_finite() && f.fract() == 0.0 && f.abs() < 9.0e15 => {
             Value::Int(*f as i64)
         }
-        Value::List(items) => Value::List(items.iter().map(index_key).collect()),
+        Value::List(items) => Value::list(items.iter().map(index_key).collect()),
         // Zoned values at the same instant are equal: index them in UTC.
         Value::Temporal(t) => Value::Temporal(t.canonical()),
         // Points keep no negative zeros (see `Point::new`): Cypher-equal points encode alike.
@@ -1629,7 +1629,7 @@ mod tests {
     #[test]
     fn rejects_map_properties() {
         let mut g = MemoryGraph::new();
-        let bad = props(&[("m", Value::Map(BTreeMap::new()))]);
+        let bad = props(&[("m", Value::map(BTreeMap::new()))]);
         assert!(matches!(g.create_node(&[], bad), Err(Error::Type(_))));
     }
 

@@ -20,8 +20,8 @@ pub(super) struct Built {
 pub(super) fn hash_key(v: &Value) -> Value {
     match v {
         Value::Float(f) if f.is_finite() && f.fract() == 0.0 && f.abs() < 9.0e15 => Value::Int(*f as i64),
-        Value::List(items) => Value::List(items.iter().map(hash_key).collect()),
-        Value::Map(m) => Value::Map(m.iter().map(|(k, v)| (k.clone(), hash_key(v))).collect()),
+        Value::List(items) => Value::list(items.iter().map(hash_key).collect()),
+        Value::Map(m) => Value::map(m.iter().map(|(k, v)| (k.clone(), hash_key(v))).collect()),
         other => other.clone(),
     }
 }

@@ -60,7 +60,7 @@ impl Executor<'_> {
                 };
                 let unit = match &args[0] {
                     Value::Null => return Ok(Some(Value::Null)),
-                    Value::String(u) => u.as_str(),
+                    Value::String(u) => u.as_ref(),
                     o => return Err(wrong_type(name, o)),
                 };
                 let empty = BTreeMap::new();

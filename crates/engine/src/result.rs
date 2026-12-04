@@ -56,16 +56,16 @@ impl ResultValue {
             Value::Bool(b) => ResultValue::Bool(b),
             Value::Int(i) => ResultValue::Int(i),
             Value::Float(f) => ResultValue::Float(f),
-            Value::String(s) => ResultValue::String(s),
+            Value::String(s) => ResultValue::String(s.to_string()),
             Value::List(items) => ResultValue::List(
                 items
-                    .into_iter()
-                    .map(|v| Self::materialize(v, store))
+                    .iter()
+                    .map(|v| Self::materialize(v.clone(), store))
                     .collect::<Result<_>>()?,
             ),
             Value::Map(m) => ResultValue::Map(
-                m.into_iter()
-                    .map(|(k, v)| Ok((k, Self::materialize(v, store)?)))
+                m.iter()
+                    .map(|(k, v)| Ok((k.clone(), Self::materialize(v.clone(), store)?)))
                     .collect::<Result<_>>()?,
             ),
             Value::Node(id) => ResultValue::Node(node_data(id, store)?),

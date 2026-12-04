@@ -1,5 +1,6 @@
 //! Cypher value semantics: three-valued equality, comparison, ordering and arithmetic.
 
+use std::sync::Arc;
 use std::cmp::Ordering;
 
 use graphbuff_core::{Error, Result, Temporal as T, Value, format_float};
@@ -17,7 +18,7 @@ pub fn cypher_eq(a: &Value, b: &Value) -> Option<bool> {
                 return Some(false);
             }
             let mut unknown = false;
-            for (p, q) in x.iter().zip(y) {
+            for (p, q) in x.iter().zip(y.iter()) {
                 match cypher_eq(p, q) {
                     Some(false) => return Some(false),
                     None => unknown = true,
@@ -54,7 +55,7 @@ pub fn cypher_cmp(a: &Value, b: &Value) -> Option<Ordering> {
         (Bool(x), Bool(y)) => Some(x.cmp(y)),
         (Temporal(x), Temporal(y)) => x.cypher_cmp(y),
         (List(x), List(y)) => {
-            for (p, q) in x.iter().zip(y) {
+            for (p, q) in x.iter().zip(y.iter()) {
                 match cypher_cmp(p, q)? {
                     Ordering::Equal => continue,
                     o => return Some(o),
@@ -99,7 +100,7 @@ pub fn order_cmp(a: &Value, b: &Value) -> Ordering {
         (String(x), String(y)) => x.cmp(y),
         (Bool(x), Bool(y)) => x.cmp(y),
         (List(x), List(y)) => {
-            for (p, q) in x.iter().zip(y) {
+            for (p, q) in x.iter().zip(y.iter()) {
                 match order_cmp(p, q) {
                     Ordering::Equal => continue,
                     o => return o,
@@ -108,7 +109,7 @@ pub fn order_cmp(a: &Value, b: &Value) -> Ordering {
             x.len().cmp(&y.len())
         }
         (Map(x), Map(y)) => {
-            for ((ka, va), (kb, vb)) in x.iter().zip(y) {
+            for ((ka, va), (kb, vb)) in x.iter().zip(y.iter()) {
                 match ka.cmp(kb).then_with(|| order_cmp(va, vb)) {
                     Ordering::Equal => continue,
                     o => return o,
@@ -128,7 +129,7 @@ pub fn order_cmp(a: &Value, b: &Value) -> Ordering {
 /// String form used by `toString()` and string concatenation.
 pub fn to_plain_string(v: &Value) -> String {
     match v {
-        Value::String(s) => s.clone(),
+        Value::String(s) => s.to_string(),
         Value::Float(f) => format_float(*f),
         other => other.to_string(),
     }
@@ -158,19 +159,19 @@ pub fn add(a: Value, b: Value) -> Result<Value> {
             Float(a.as_float().unwrap() + b.as_float().unwrap())
         }
         (String(x), b @ (String(_) | Int(_) | Float(_) | Bool(_))) => {
-            String(x + &to_plain_string(&b))
+            Value::string(format!("{x}{}", to_plain_string(&b)))
         }
-        (a @ (Int(_) | Float(_) | Bool(_)), String(y)) => String(to_plain_string(&a) + &y),
+        (a @ (Int(_) | Float(_) | Bool(_)), String(y)) => Value::string(to_plain_string(&a) + &y),
         (List(mut x), List(y)) => {
-            x.extend(y);
+            Arc::make_mut(&mut x).extend(y.iter().cloned());
             List(x)
         }
         (List(mut x), b) => {
-            x.push(b);
+            Arc::make_mut(&mut x).push(b);
             List(x)
         }
         (a, List(mut y)) => {
-            y.insert(0, a);
+            Arc::make_mut(&mut y).insert(0, a);
             List(y)
         }
         (a, b) => return Err(type_err("+", &a, &b)),
@@ -249,14 +250,14 @@ mod tests {
         assert_eq!(
             cypher_eq(
                 &Value::from(vec![1i64, 2]),
-                &Value::List(vec![Value::Int(1), Value::Null])
+                &Value::list(vec![Value::Int(1), Value::Null])
             ),
             None
         );
         assert_eq!(
             cypher_eq(
                 &Value::from(vec![1i64, 2]),
-                &Value::List(vec![Value::Int(3), Value::Null])
+                &Value::list(vec![Value::Int(3), Value::Null])
             ),
             Some(false)
         );

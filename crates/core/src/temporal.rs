@@ -1056,7 +1056,7 @@ impl Temporal {
                 (TemporalKind::DateTime, Some(z)) => z.name().to_string(),
                 _ => offset_text(offset),
             };
-            m.insert("timezone".to_string(), Value::String(zone));
+            m.insert("timezone".to_string(), Value::from(zone));
         }
         for (k, v) in fields {
             m.insert(k.clone(), v.clone());
@@ -1114,12 +1114,12 @@ impl Temporal {
         if let Some(o) = self.offset() {
             match key {
                 "timezone" => {
-                    return Some(Value::String(match self.zone() {
+                    return Some(Value::from(match self.zone() {
                         Some(z) => z.name().to_string(),
                         None => offset_text(o),
                     }));
                 }
-                "offset" => return Some(Value::String(offset_text(o))),
+                "offset" => return Some(Value::from(offset_text(o))),
                 "offsetMinutes" => return int(o as i64 / 60),
                 "offsetSeconds" => return int(o as i64),
                 _ => {}

@@ -758,7 +758,7 @@ mod tests {
         let hub = g.create_node(&["Hub".into()], props(&[])).unwrap();
         let mut ids = vec![hub];
         for i in 0..400 {
-            let p = props(&[("i", Value::Int(i)), ("s", Value::String("x".repeat(i as usize % 300)))]);
+            let p = props(&[("i", Value::Int(i)), ("s", Value::string("x".repeat(i as usize % 300)))]);
             let n = g.create_node(&["P".into()], p).unwrap();
             let t = if i % 2 == 0 { "R" } else { "S" };
             g.create_relationship(hub, n, t, props(&[("w", Value::Int(i % 7))])).unwrap();
@@ -811,7 +811,7 @@ mod tests {
         g.begin().unwrap();
         let alive: Vec<NodeId> = ids.iter().copied().filter(|&n| g.node_exists(n).unwrap()).collect();
         for &n in alive.iter().skip(1).step_by(4) {
-            g.set_node_property(n, "s", Value::String("changed".repeat(40))).unwrap();
+            g.set_node_property(n, "s", Value::string("changed".repeat(40))).unwrap();
         }
         for i in 0..300 {
             let n = g.create_node(&["New".into()], props(&[("k", Value::Int(i))])).unwrap();

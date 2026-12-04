@@ -5,6 +5,7 @@
 //! row, and hands its rows to the stream above. Every clause therefore sees the effects
 //! of the clauses before it, and a `LIMIT` above an update never skips part of it.
 
+use std::sync::Arc;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use graphbuff_core::clock::Instant;
 
@@ -385,7 +386,7 @@ impl Executor<'_> {
         for row in &frame.rows {
             let items = match self.eval(list, &Env::new(&frame.scope, row))? {
                 Value::Null => Vec::new(),
-                Value::List(items) => items,
+                Value::List(items) => Arc::unwrap_or_clone(items),
                 other => {
                     return Err(Error::Type(format!(
                         "FOREACH needs a list for `{}`, got {}",
@@ -468,7 +469,7 @@ impl Executor<'_> {
                     Some(e) => {
                         let scope = Scope::default();
                         match self.eval(e, &Env::new(&scope, &[]))? {
-                            Value::Map(m) => m,
+                            Value::Map(m) => Arc::unwrap_or_clone(m),
                             Value::Null => BTreeMap::new(),
                             o => return Err(Error::Type(format!("OPTIONS must be a map, not {}", o.type_name()))),
                         }
@@ -1093,7 +1094,7 @@ impl Executor<'_> {
 
     fn property_map(&self, v: Value) -> Result<BTreeMap<String, Value>> {
         match v {
-            Value::Map(m) => Ok(m),
+            Value::Map(m) => Ok(Arc::unwrap_or_clone(m)),
             Value::Null => Ok(BTreeMap::new()),
             Value::Node(id) => self.store().node_properties(id),
             Value::Rel(id) => self.store().relationship_properties(id),
@@ -1531,13 +1532,13 @@ pub(crate) const CONSTRAINT_COLUMNS: [&str; 6] = ["name", "type", "label", "prop
 /// `propertyType` is null unless the constraint is a property type constraint.
 pub(crate) fn constraint_row(c: ConstraintDef) -> Vec<Value> {
     vec![
-        Value::String(c.name),
+        Value::string(c.name),
         Value::String(c.kind.text(c.entity).into()),
-        Value::String(c.label),
-        Value::List(c.properties.into_iter().map(Value::String).collect()),
+        Value::string(c.label),
+        Value::list(c.properties.into_iter().map(Value::from).collect()),
         Value::String(c.entity.text().into()),
         match c.kind {
-            ConstraintKind::Typed(t) => Value::String(t.to_string()),
+            ConstraintKind::Typed(t) => Value::string(t.to_string()),
             _ => Value::Null,
         },
     ]

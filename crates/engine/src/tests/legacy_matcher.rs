@@ -209,7 +209,7 @@ impl Executor<'_> {
             };
             let values = match (kind, v) {
                 (SeekKind::Eq, v) => vec![v],
-                (SeekKind::In, Value::List(items)) => items,
+                (SeekKind::In, Value::List(items)) => std::sync::Arc::unwrap_or_clone(items),
                 (SeekKind::In, Value::Null) => Vec::new(),
                 (SeekKind::In, _) => continue,
                 (_, _) => continue,
@@ -481,7 +481,7 @@ impl Executor<'_> {
             if plan.reversed {
                 seg.reverse();
             }
-            let seg_value = Value::List(seg.into_iter().map(Value::Rel).collect());
+            let seg_value = Value::list(seg.into_iter().map(Value::Rel).collect());
             let rel_slot = rp.var.as_deref().and_then(|v| scope.get(v));
             let rel_ok = match rel_slot.filter(|i| st.bound[*i]) {
                 Some(i) => st.row[i] == seg_value,

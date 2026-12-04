@@ -49,7 +49,7 @@ fn main() -> Result<()> {
     store.begin()?;
     for _ in 0..docs {
         let properties = BTreeMap::from([
-            ("emb".to_string(), Value::List(vector(&mut rng))),
+            ("emb".to_string(), Value::list(vector(&mut rng))),
             // In steps of a tenth of a percent.
             ("p".to_string(), Value::Float((unit(&mut rng) * 1000.0).floor() / 10.0)),
         ]);
@@ -71,7 +71,7 @@ fn main() -> Result<()> {
     );
 
     let query = |rng: &mut u64| -> BTreeMap<String, Value> {
-        BTreeMap::from([("q".to_string(), Value::List(vector(rng)))])
+        BTreeMap::from([("q".to_string(), Value::list(vector(rng)))])
     };
     let via_index = format!(
         "CALL db.index.vector.queryNodes('doc_emb', {K}, $q) YIELD node, score RETURN id(node) AS id, score"

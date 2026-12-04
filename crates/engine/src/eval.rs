@@ -1,5 +1,6 @@
 //! Expression evaluation.
 
+use std::sync::Arc;
 use std::collections::BTreeMap;
 
 use graphbuff_core::{Error, Result, Value};
@@ -128,7 +129,7 @@ impl Executor<'_> {
         Ok(match kind {
             SubqueryKind::Exists => Value::Bool(!rows.is_empty()),
             SubqueryKind::Count => Value::Int(rows.len() as i64),
-            SubqueryKind::Collect => Value::List(rows.into_iter().map(|mut r| r.swap_remove(0)).collect()),
+            SubqueryKind::Collect => Value::list(rows.into_iter().map(|mut r| r.swap_remove(0)).collect()),
         })
     }
 
@@ -148,13 +149,13 @@ impl Executor<'_> {
             }
             Expr::Index(target, idx) => self.eval_index(target, idx, env),
             Expr::Slice(target, from, to) => self.eval_slice(target, from.as_deref(), to.as_deref(), env),
-            Expr::List(items) => Ok(Value::List(items.iter().map(|i| self.eval(i, env)).collect::<Result<_>>()?)),
+            Expr::List(items) => Ok(Value::list(items.iter().map(|i| self.eval(i, env)).collect::<Result<_>>()?)),
             Expr::Map(items) => {
                 let mut m = BTreeMap::new();
                 for (k, v) in items {
                     m.insert(k.clone(), self.eval(v, env)?);
                 }
-                Ok(Value::Map(m))
+                Ok(Value::map(m))
             }
             Expr::Unary(op, inner) => eval_unary(*op, self.eval(inner, env)?),
             Expr::Binary(op, l, r) => self.eval_binary(*op, l, r, env),
@@ -209,7 +210,7 @@ impl Executor<'_> {
     fn list_operand(&self, list: &Expr, env: &Env, what: &str) -> Result<Option<Vec<Value>>> {
         match self.eval(list, env)? {
             Value::Null => Ok(None),
-            Value::List(items) => Ok(Some(items)),
+            Value::List(items) => Ok(Some(Arc::unwrap_or_clone(items))),
             o => Err(Error::Type(format!("{what} expects a list, got {}", o.type_name()))),
         }
     }
@@ -245,7 +246,7 @@ impl Executor<'_> {
             }
         };
         let (a, b) = (bound(from, 0)?, bound(to, items.len())?);
-        Ok(Value::List(if a < b { items[a..b].to_vec() } else { Vec::new() }))
+        Ok(Value::list(if a < b { items[a..b].to_vec() } else { Vec::new() }))
     }
 
     /// `target:A:B`: whether a node has every label, or a relationship has every type.
@@ -303,7 +304,7 @@ impl Executor<'_> {
                     let all = match &b {
                         Value::Node(id) => self.store().node_properties(*id)?,
                         Value::Rel(id) => self.store().relationship_properties(*id)?,
-                        Value::Map(m) => m.clone(),
+                        Value::Map(m) => (**m).clone(),
                         _ => unreachable!("checked above"),
                     };
                     out.extend(all);
@@ -316,7 +317,7 @@ impl Executor<'_> {
                 }
             }
         }
-        Ok(Value::Map(out))
+        Ok(Value::map(out))
     }
 
     /// `CASE [subject] WHEN … THEN … [ELSE …] END`.
@@ -359,7 +360,7 @@ impl Executor<'_> {
                 None => item,
             });
         }
-        Ok(Value::List(out))
+        Ok(Value::list(out))
     }
 
     /// `all`, `any`, `none` and `single(var IN list WHERE pred)`, in three-valued logic.
@@ -465,7 +466,7 @@ impl Executor<'_> {
                         return Ok(if items.is_empty() { Value::Bool(false) } else { Value::Null });
                     }
                     let mut unknown = false;
-                    for item in &items {
+                    for item in items.iter() {
                         match cypher_eq(&a, item) {
                             Some(true) => return Ok(Value::Bool(true)),
                             None => unknown = true,
@@ -485,20 +486,20 @@ impl Executor<'_> {
             },
             BinaryOp::StartsWith | BinaryOp::EndsWith | BinaryOp::Contains => match (&a, &b) {
                 (Value::String(x), Value::String(y)) => Ok(Value::Bool(match op {
-                    BinaryOp::StartsWith => x.starts_with(y.as_str()),
-                    BinaryOp::EndsWith => x.ends_with(y.as_str()),
-                    _ => x.contains(y.as_str()),
+                    BinaryOp::StartsWith => x.starts_with(y.as_ref()),
+                    BinaryOp::EndsWith => x.ends_with(y.as_ref()),
+                    _ => x.contains(y.as_ref()),
                 })),
                 _ => Ok(Value::Null),
             },
             BinaryOp::RegexMatch => match (&a, &b) {
                 (Value::String(s), Value::String(re)) => {
-                    let cached = self.regexes.borrow().get(re).cloned();
+                    let cached = self.regexes.borrow().get(&**re).cloned();
                     let regex = match cached {
                         Some(r) => r,
                         None => {
                             let r = Rc::new(crate::regex::Regex::new(re)?);
-                            self.regexes.borrow_mut().insert(re.clone(), r.clone());
+                            self.regexes.borrow_mut().insert(re.to_string(), r.clone());
                             r
                         }
                     };

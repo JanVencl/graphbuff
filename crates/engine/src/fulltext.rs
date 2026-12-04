@@ -1171,7 +1171,7 @@ pub fn query_index(ctx: &ProcedureContext<'_>, entity: IndexEntity, args: &[Valu
         Value::String(s) => s.clone(),
         o => return Err(Error::Type(format!("{procedure}: queryString must be a STRING, not {}", o.type_name()))),
     };
-    let Some(def) = ctx.store().indexes().into_iter().find(|d| d.name == name && d.is_fulltext()) else {
+    let Some(def) = ctx.store().indexes().into_iter().find(|d| *d.name == *name && d.is_fulltext()) else {
         return Err(Error::Semantic(format!("{procedure}: there is no full-text index named `{name}`")));
     };
     if def.entity != entity {
@@ -1188,7 +1188,7 @@ pub fn query_index(ctx: &ProcedureContext<'_>, entity: IndexEntity, args: &[Valu
     match args.get(2) {
         None | Some(Value::Null) => {}
         Some(Value::Map(m)) => {
-            for (k, v) in m {
+            for (k, v) in m.iter() {
                 match (k.as_str(), v) {
                     ("skip", Value::Int(n)) if *n >= 0 => skip = *n as usize,
                     ("limit", Value::Int(n)) if *n >= 0 => limit = Some(*n as usize),
@@ -1237,7 +1237,7 @@ pub fn list_analyzers() -> ProcedureRows {
             vec![
                 Value::String(a.name().into()),
                 Value::String(description(a).into()),
-                Value::List(stop.into_iter().map(|w| Value::String(w.into())).collect()),
+                Value::list(stop.into_iter().map(|w| Value::String(w.into())).collect()),
             ]
         })
         .collect()

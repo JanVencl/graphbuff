@@ -114,7 +114,7 @@ pub(crate) fn transaction_query(name: &str, text: &str, params: &BTreeMap<String
                 let other = match other {
                     DbName::Name(n) => Some(n),
                     DbName::Param(p) => match params.get(&p) {
-                        Some(Value::String(s)) => Some(s.clone()),
+                        Some(Value::String(s)) => Some(s.to_string()),
                         _ => None,
                     },
                 };

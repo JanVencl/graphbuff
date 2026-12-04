@@ -149,7 +149,8 @@ fn build_op<'a>(ex: &'a Executor<'_>, op: &'a Operator, base: Frame) -> Result<B
                     in_scope: scope,
                     width,
                     row: Vec::new(),
-                    items: Vec::new().into_iter(),
+                    items: Default::default(),
+                    next: 0,
                 },
             ))
         }
@@ -530,7 +531,7 @@ fn build_path(ex: &Executor<'_>, row: &[Value], nodes: &[usize], rels: &[(usize,
                 return Err(Error::Runtime("path segment is not bound".into()));
             };
             let mut cur = *path.nodes.last().expect("starts with a node");
-            for item in items {
+            for item in items.iter() {
                 let Value::Rel(r) = item else {
                     return Err(Error::Runtime("path segment holds a non-relationship".into()));
                 };

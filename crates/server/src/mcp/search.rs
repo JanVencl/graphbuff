@@ -255,8 +255,8 @@ pub(crate) fn search(i: &Input) -> Output {
 
         if let Some(v) = &p.vector {
             let m = model(&db, v, c.string("model").map_err(e)?).map_err(e)?;
-            let mut ps = params([("text", Value::String(query_text.clone())), ("k", Value::Int(k))]);
-            ps.insert("model".into(), m.clone().map_or(Value::Null, Value::String));
+            let mut ps = params([("text", Value::string(query_text.clone())), ("k", Value::Int(k))]);
+            ps.insert("model".into(), m.clone().map_or(Value::Null, Value::from));
             // The index's length, so that a Matryoshka model cuts its vector to fit.
             let IndexKind::Vector { dimensions, .. } = v.kind else { unreachable!("a vector index") };
             ps.insert("dims".into(), Value::Int(i64::from(dimensions)));
@@ -292,7 +292,7 @@ pub(crate) fn search(i: &Input) -> Output {
                     return Err(e("`text` has no words to look for".into()));
                 }
             } else {
-                let mut ps = params([("q", Value::String(w)), ("index", Value::String(t.name.clone()))]);
+                let mut ps = params([("q", Value::string(w)), ("index", Value::string(t.name.clone()))]);
                 let mut cond = String::new();
                 if let Some(f) = filters {
                     let allowed = p.vector.as_ref().map(|v| v.filter_properties());

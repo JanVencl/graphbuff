@@ -55,16 +55,16 @@ fn num_fn(name: &str, v: &Value, f: impl Fn(f64) -> f64) -> Result<Value> {
 fn str_fn(name: &str, v: &Value, f: impl Fn(&str) -> String) -> Result<Value> {
     match v {
         Value::Null => Ok(Value::Null),
-        Value::String(s) => Ok(Value::String(f(s))),
+        Value::String(s) => Ok(Value::string(f(s))),
         o => Err(wrong_type(name, o)),
     }
 }
 
 /// A list argument; `None` for null.
-fn list_arg(name: &str, v: &Value) -> Result<Option<Vec<Value>>> {
+fn list_arg<'v>(name: &str, v: &'v Value) -> Result<Option<&'v [Value]>> {
     match v {
         Value::Null => Ok(None),
-        Value::List(l) => Ok(Some(l.clone())),
+        Value::List(l) => Ok(Some(l)),
         o => Err(wrong_type(name, o)),
     }
 }

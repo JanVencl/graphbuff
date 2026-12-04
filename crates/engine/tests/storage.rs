@@ -286,7 +286,7 @@ fn direct_store_writes_autocommit() {
         g.set_node_property(a, "k", 2.into()).unwrap();
         // A failing write outside a transaction leaves nothing behind.
         assert!(
-            g.set_node_property(a, "m", graphbuff::Value::Map(BTreeMap::new()))
+            g.set_node_property(a, "m", graphbuff::Value::map(BTreeMap::new()))
                 .is_err()
         );
         assert_eq!(g.last_sequence(), 2);

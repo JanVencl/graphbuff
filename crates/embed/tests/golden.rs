@@ -87,8 +87,8 @@ fn check_chunks(dir: &Path, name: &str) {
         assert!(fit + specials <= max, "{name}: fit {fit}");
         for (size, overlap) in [(fit, 0), (fit / 2, fit / 8)] {
             let params = [
-                ("t".to_string(), graphbuff::Value::String(text.clone())),
-                ("o".to_string(), graphbuff::Value::Map([
+                ("t".to_string(), graphbuff::Value::string(text.clone())),
+                ("o".to_string(), graphbuff::Value::map([
                     ("task".to_string(), graphbuff::Value::String(task.into())),
                     ("size".to_string(), graphbuff::Value::Int(size as i64)),
                     ("overlap".to_string(), graphbuff::Value::Int(overlap as i64)),

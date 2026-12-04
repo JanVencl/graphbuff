@@ -517,9 +517,9 @@ impl Procedures {
         self.signatures()
             .map(|s| {
                 vec![
-                    Value::String(s.name.clone()),
-                    Value::String(s.text()),
-                    Value::String(s.description.clone()),
+                    Value::string(s.name.clone()),
+                    Value::string(s.text()),
+                    Value::string(s.description.clone()),
                     Value::String(s.mode.name().into()),
                 ]
             })
@@ -540,7 +540,7 @@ impl AlgoConfig {
         let bad = |m: String| Error::Semantic(format!("{proc_name}: {m}"));
         let map = match v {
             Value::Null => BTreeMap::new(),
-            Value::Map(m) => m.clone(),
+            Value::Map(m) => (**m).clone(),
             o => return Err(bad(format!("the configuration must be a map, not {}", o.type_name()))),
         };
         let mut cfg = AlgoConfig {
@@ -551,15 +551,17 @@ impl AlgoConfig {
         for (k, v) in map {
             match (k.as_str(), v) {
                 (_, Value::Null) => {}
-                ("relationshipTypes", Value::String(t)) => cfg.types = if t == "*" { Vec::new() } else { vec![t] },
+                ("relationshipTypes", Value::String(t)) => {
+                    cfg.types = if &*t == "*" { Vec::new() } else { vec![t.to_string()] }
+                }
                 ("relationshipTypes", Value::List(items)) => {
-                    for t in items {
+                    for t in items.iter() {
                         match t {
-                            Value::String(t) if t == "*" => {
+                            Value::String(t) if &**t == "*" => {
                                 cfg.types.clear();
                                 break;
                             }
-                            Value::String(t) => cfg.types.push(t),
+                            Value::String(t) => cfg.types.push(t.to_string()),
                             o => return Err(bad(format!("relationshipTypes holds {}, not a string", o.type_name()))),
                         }
                     }
@@ -677,7 +679,7 @@ fn algo_bfs(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows>
 }
 
 fn strings(items: impl IntoIterator<Item = String>) -> Value {
-    Value::List(items.into_iter().map(Value::String).collect())
+    Value::list(items.into_iter().map(Value::from).collect())
 }
 
 const NONE: [&str; 0] = [];
@@ -695,7 +697,7 @@ fn register_builtins(p: &mut Procedures) {
             let s = ctx.store();
             let mut labels: Vec<String> = s.labels().into_iter().filter(|l| s.label_count(l) > 0).collect();
             labels.sort();
-            Ok(labels.into_iter().map(|l| vec![Value::String(l)]).collect())
+            Ok(labels.into_iter().map(|l| vec![Value::string(l)]).collect())
         },
     );
     add(
@@ -709,7 +711,7 @@ fn register_builtins(p: &mut Procedures) {
                 .filter(|t| s.relationship_type_count(t) > 0)
                 .collect();
             types.sort();
-            Ok(types.into_iter().map(|t| vec![Value::String(t)]).collect())
+            Ok(types.into_iter().map(|t| vec![Value::string(t)]).collect())
         },
     );
     add(
@@ -719,7 +721,7 @@ fn register_builtins(p: &mut Procedures) {
             let mut keys = ctx.store().property_keys();
             keys.sort();
             keys.dedup();
-            Ok(keys.into_iter().map(|k| vec![Value::String(k)]).collect())
+            Ok(keys.into_iter().map(|k| vec![Value::string(k)]).collect())
         },
     );
     for (name, outputs, what, body) in [
@@ -822,13 +824,13 @@ fn register_builtins(p: &mut Procedures) {
     );
     add(
         ProcedureSignature::new("db.index.fulltext.queryNodes", ["indexName", "queryString"], ["node", "score"])
-            .optional("options", Value::Map(BTreeMap::new()))
+            .optional("options", Value::map(BTreeMap::new()))
             .description("The nodes of a full-text index matching a query (Lucene syntax), best first, with their scores."),
         |ctx, args| crate::fulltext::query_index(ctx, graphbuff_core::IndexEntity::Node, args),
     );
     add(
         ProcedureSignature::new("db.index.fulltext.queryRelationships", ["indexName", "queryString"], ["relationship", "score"])
-            .optional("options", Value::Map(BTreeMap::new()))
+            .optional("options", Value::map(BTreeMap::new()))
             .description(
                 "The relationships of a full-text index matching a query (Lucene syntax), best first, with their scores.",
             ),
@@ -865,7 +867,7 @@ fn register_builtins(p: &mut Procedures) {
             .description("The built-in functions (as SHOW FUNCTIONS)."),
         |_, _| Ok(crate::catalog::function_rows()),
     );
-    let config = || Value::Map(BTreeMap::new());
+    let config = || Value::map(BTreeMap::new());
     add(
         ProcedureSignature::new("algo.pageRank", NONE, ["node", "score"])
             .optional("config", config())

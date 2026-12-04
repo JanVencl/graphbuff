@@ -33,7 +33,7 @@ pub(super) fn list_function(name: &str, args: &[Value]) -> Result<Option<Value>>
             arity(name, args, 1, 1)?;
             match a0 {
                 Value::Null => Value::Null,
-                Value::List(l) => Value::List(l.iter().skip(1).cloned().collect()),
+                Value::List(l) => Value::list(l.iter().skip(1).cloned().collect()),
                 o => return Err(wrong_type(name, o)),
             }
         }
@@ -42,8 +42,8 @@ pub(super) fn list_function(name: &str, args: &[Value]) -> Result<Option<Value>>
             arity(name, args, 1, 1)?;
             match a0 {
                 Value::Null => Value::Null,
-                Value::List(l) => Value::List(l.iter().rev().cloned().collect()),
-                Value::String(s) => Value::String(s.chars().rev().collect()),
+                Value::List(l) => Value::list(l.iter().rev().cloned().collect()),
+                Value::String(s) => Value::string(s.chars().rev().collect::<String>()),
                 o => return Err(wrong_type(name, o)),
             }
         }
@@ -86,5 +86,5 @@ fn range(name: &str, args: &[Value]) -> Result<Value> {
             None => break,
         };
     }
-    Ok(Value::List(out))
+    Ok(Value::list(out))
 }

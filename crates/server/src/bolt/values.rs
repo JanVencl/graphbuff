@@ -38,7 +38,7 @@ impl Encoder {
             Value::Bool(b) => PackValue::Bool(*b),
             Value::Int(i) => PackValue::Int(*i),
             Value::Float(f) => PackValue::Float(*f),
-            Value::String(s) => PackValue::String(s.clone()),
+            Value::String(s) => PackValue::String(s.to_string()),
             Value::List(items) => PackValue::List(items.iter().map(|x| self.value(x)).collect()),
             Value::Map(m) => self.props(m),
             Value::Temporal(t) => self.temporal(t),
@@ -202,12 +202,12 @@ pub(super) fn to_value(v: PackValue) -> Result<Value, Failure> {
         PackValue::Bool(b) => Value::Bool(b),
         PackValue::Int(i) => Value::Int(i),
         PackValue::Float(f) => Value::Float(f),
-        PackValue::String(s) => Value::String(s),
+        PackValue::String(s) => Value::string(s),
         PackValue::Bytes(_) => {
             return Err(Failure::new(NOT_SUPPORTED, "byte array parameters are not supported"));
         }
-        PackValue::List(items) => Value::List(items.into_iter().map(to_value).collect::<Result<_, _>>()?),
-        PackValue::Map(m) => Value::Map(
+        PackValue::List(items) => Value::list(items.into_iter().map(to_value).collect::<Result<_, _>>()?),
+        PackValue::Map(m) => Value::map(
             m.into_iter()
                 .map(|(k, x)| Ok((k, to_value(x)?)))
                 .collect::<Result<_, Failure>>()?,

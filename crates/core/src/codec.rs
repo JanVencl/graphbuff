@@ -81,7 +81,7 @@ impl Encoder {
             Value::List(items) => {
                 self.u8(5);
                 self.len(items.len());
-                for i in items {
+                for i in items.iter() {
                     self.value(i);
                 }
             }
@@ -346,12 +346,12 @@ impl<'a> Decoder<'a> {
             1 => Value::Bool(self.bool()?),
             2 => Value::Int(self.u64()? as i64),
             3 => Value::Float(f64::from_bits(self.u64()?)),
-            4 => Value::String(self.str()?),
+            4 => Value::string(self.str()?),
             5 => {
                 let n = self.len(1)?;
-                Value::List((0..n).map(|_| self.value()).collect::<Result<_>>()?)
+                Value::list((0..n).map(|_| self.value()).collect::<Result<_>>()?)
             }
-            6 => Value::Map(self.props()?),
+            6 => Value::map(self.props()?),
             7 => Value::Node(NodeId(self.u64()?)),
             8 => Value::Rel(RelId(self.u64()?)),
             9 => {
@@ -501,14 +501,14 @@ mod tests {
     #[test]
     fn values_round_trip() {
         let mut m = BTreeMap::new();
-        m.insert("k".to_string(), Value::List(vec![1.into(), "x".into()]));
+        m.insert("k".to_string(), Value::list(vec![1.into(), "x".into()]));
         let values = vec![
             Value::Null,
             true.into(),
             (-7i64).into(),
             Value::Float(-0.5),
             "héllo".into(),
-            Value::Map(m),
+            Value::map(m),
             Value::Node(NodeId(3)),
             Value::Rel(RelId(4)),
             Value::Path(Path {

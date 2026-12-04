@@ -416,7 +416,7 @@ mod tests {
     #[test]
     fn options() {
         let cfg = |k: &str, v: Value| BTreeMap::from([(k.to_string(), v)]);
-        let nums = |n: &[f64]| Value::List(n.iter().map(|x| Value::Float(*x)).collect());
+        let nums = |n: &[f64]| Value::list(n.iter().map(|x| Value::Float(*x)).collect());
         assert_eq!(point_kind(&BTreeMap::new()).unwrap(), IndexKind::Point);
         assert!(point_kind(&cfg("spatial.cartesian.min", nums(&[-100.0, -100.0]))).is_ok());
         assert!(point_kind(&cfg("spatial.wgs-84-3d.max", nums(&[180.0, 90.0, 1e6]))).is_ok());

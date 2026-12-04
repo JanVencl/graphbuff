@@ -1,6 +1,7 @@
 //! `UNWIND`, procedure calls, `LOAD CSV` and read-only `CALL` subqueries: steps that
 //! turn each input row into the rows they make of it.
 
+use std::sync::Arc;
 use super::*;
 
 /// `CALL proc(args) YIELD …`: the procedure's rows per input row.
@@ -98,7 +99,7 @@ impl<'a> Expander<'a> for CsvStep<'a> {
         };
         // An unquoted empty field is null; `""` is an empty string.
         let value = |(s, quoted): (String, bool)| {
-            if s.is_empty() && !quoted { Value::Null } else { Value::String(s) }
+            if s.is_empty() && !quoted { Value::Null } else { Value::string(s) }
         };
         let v = if self.headers {
             let mut map = std::collections::BTreeMap::new();
@@ -106,9 +107,9 @@ impl<'a> Expander<'a> for CsvStep<'a> {
             for h in &self.header {
                 map.insert(h.clone(), fields.next().map(value).unwrap_or(Value::Null));
             }
-            Value::Map(map)
+            Value::map(map)
         } else {
-            Value::List(record.into_iter().map(value).collect())
+            Value::list(record.into_iter().map(value).collect())
         };
         let mut r = self.row.clone();
         r.push(v);
@@ -171,27 +172,32 @@ pub(super) struct UnwindStep<'a> {
     pub(super) in_scope: Scope,
     pub(super) width: usize,
     pub(super) row: Row,
-    pub(super) items: std::vec::IntoIter<Value>,
+    /// The list being unwound (shared with the value it came from, not copied).
+    pub(super) items: Arc<Vec<Value>>,
+    /// The next item of `items` to emit.
+    pub(super) next: usize,
 }
 
 impl<'a> Expander<'a> for UnwindStep<'a> {
     fn begin(&mut self, ex: &'a Executor<'_>, row: Row) -> Result<()> {
         let v = ex.eval(self.expr, &Env::new(&self.in_scope, &row[..self.width]))?;
         self.items = match v {
-            Value::Null => Vec::new(),
+            Value::Null => Default::default(),
             Value::List(items) => items,
-            other => vec![other],
-        }
-        .into_iter();
+            other => Arc::new(vec![other]),
+        };
+        self.next = 0;
         self.row = row;
         Ok(())
     }
 
     fn next_row(&mut self, _: &'a Executor<'_>) -> Result<Option<Row>> {
-        Ok(self.items.next().map(|item| {
-            let mut r = self.row.clone();
-            r.push(item);
-            r
-        }))
+        let Some(item) = self.items.get(self.next) else {
+            return Ok(None);
+        };
+        self.next += 1;
+        let mut r = self.row.clone();
+        r.push(item.clone());
+        Ok(Some(r))
     }
 }

@@ -281,7 +281,7 @@ mod tests {
             props.insert("id".to_string(), Value::Int(i as i64));
             props.insert("group".to_string(), Value::Int((i % 10) as i64));
             if i % 5 == 0 {
-                props.insert("bio".to_string(), Value::String(format!("{}{i}", "x".repeat(400))));
+                props.insert("bio".to_string(), Value::string(format!("{}{i}", "x".repeat(400))));
             }
             nodes.push((labels, props));
         }
@@ -366,7 +366,7 @@ mod tests {
                 v.sort();
                 v
             }));
-            let bio = Value::String(format!("{}{v}", "x".repeat(400)));
+            let bio = Value::string(format!("{}{v}", "x".repeat(400)));
             out.push(g.schema_index_seek(IndexEntity::Node, "Person", &["bio".into()], &[bio]).unwrap());
         }
         let range = ValueRange::Between {
@@ -475,7 +475,7 @@ mod tests {
         let mut b = PersistentGraph::bulk_loader(opts(&d.0)).unwrap();
         for i in 0..60_000i64 {
             let mut p = BTreeMap::new();
-            p.insert("k".to_string(), Value::String(format!("{:0>100}", i % 20_000)));
+            p.insert("k".to_string(), Value::string(format!("{:0>100}", i % 20_000)));
             b.create_node(&["L".into()], p).unwrap();
         }
         b.create_index(IndexDef::node("ix", "L", "k")).unwrap();
@@ -486,7 +486,7 @@ mod tests {
         let stats = g.schema_index_stats(IndexEntity::Node, "L", &["k".into()]).unwrap();
         assert_eq!((stats.entries, stats.distinct), (60_000, 20_000));
         for v in [0u64, 1, 9_999, 19_999] {
-            let key = Value::String(format!("{v:0>100}"));
+            let key = Value::string(format!("{v:0>100}"));
             let hits = g.schema_index_seek(IndexEntity::Node, "L", &["k".into()], &[key]).unwrap().unwrap();
             assert_eq!(hits, vec![v, v + 20_000, v + 40_000]);
         }

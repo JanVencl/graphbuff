@@ -102,7 +102,7 @@ impl EmbedOptions {
             Value::Map(m) => m,
             other => return Err(Error::Type(format!("{what}: options must be a map, not {}", other.type_name()))),
         };
-        for (k, v) in map {
+        for (k, v) in map.iter() {
             match (k.as_str(), v) {
                 ("task", Value::String(t)) => {
                     o.task = match t.to_ascii_lowercase().as_str() {
@@ -159,13 +159,13 @@ impl ChunkOptions {
             Value::Int(n) => Err(Error::Semantic(format!("{what}: `{k}` must be at least {least}, not {n}"))),
             other => Err(Error::Type(format!("{what}: `{k}` must be an integer, not {}", other.type_name()))),
         };
-        for (k, v) in map {
+        for (k, v) in map.iter() {
             match (k.as_str(), v) {
                 (_, Value::Null) if matches!(k.as_str(), "size" | "overlap" | "task" | "dimensions") => {}
                 ("size", v) => o.size = Some(count(k, v, 1)?),
                 ("overlap", v) => o.overlap = count(k, v, 0)?,
                 ("task" | "dimensions", _) => {
-                    let single = Value::Map([(k.clone(), v.clone())].into_iter().collect());
+                    let single = Value::map([(k.clone(), v.clone())].into_iter().collect());
                     let e = EmbedOptions::from_value(what, &single)?;
                     match k.as_str() {
                         "task" => o.task = e.task,
@@ -319,12 +319,12 @@ fn embed_values(
         Output::Sparse => embedder
             .embed_sparse(model, texts, options, interrupt)?
             .into_iter()
-            .map(|w| Value::Map(w.into_iter().map(|(t, x)| (t, Value::Float(x as f64))).collect()))
+            .map(|w| Value::map(w.into_iter().map(|(t, x)| (t, Value::Float(x as f64))).collect()))
             .collect(),
         Output::Multi => embedder
             .embed_multi(model, texts, options, interrupt)?
             .into_iter()
-            .map(|vs| Value::List(vs.into_iter().map(vector_value).collect()))
+            .map(|vs| Value::list(vs.into_iter().map(vector_value).collect()))
             .collect(),
     };
     if out.len() != texts.len() {
@@ -362,7 +362,7 @@ fn embed_checked(
 }
 
 fn vector_value(v: Vec<f32>) -> Value {
-    Value::List(v.into_iter().map(|x| Value::Float(x as f64)).collect())
+    Value::list(v.into_iter().map(|x| Value::Float(x as f64)).collect())
 }
 
 /// The model argument: a name, or `null` for the default.
@@ -391,7 +391,7 @@ pub(crate) fn embed_function(
         let options = EmbedOptions::from_value(name, args.get(2).unwrap_or(&Value::Null))?;
         let text = match &args[0] {
             Value::Null => return Ok(Value::Null),
-            Value::String(s) => s.as_str(),
+            Value::String(s) => s.as_ref(),
             other => return Err(Error::Type(format!("{name} does not accept {}", other.type_name()))),
         };
         let embedder = embedder.ok_or_else(not_available)?;
@@ -403,7 +403,7 @@ pub(crate) fn embed_function(
     let options = EmbedOptions::from_value(NAME, args.get(2).unwrap_or(&Value::Null))?;
     let text = match &args[0] {
         Value::Null => return Ok(Value::Null),
-        Value::String(s) => s.as_str(),
+        Value::String(s) => s.as_ref(),
         other => return Err(Error::Type(format!("{NAME} does not accept {}", other.type_name()))),
     };
     let embedder = embedder.ok_or_else(not_available)?;
@@ -424,7 +424,7 @@ pub(crate) fn embed_batch(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<
     let model = model_arg(NAME, args.get(1))?;
     let mut opts = args.get(2).cloned().unwrap_or(Value::Null);
     let output = match &mut opts {
-        Value::Map(m) => match m.remove("output") {
+        Value::Map(m) => match Arc::make_mut(m).remove("output") {
             None | Some(Value::Null) => Output::Dense,
             Some(Value::String(s)) => match s.to_ascii_lowercase().as_str() {
                 "dense" => Output::Dense,
@@ -438,10 +438,10 @@ pub(crate) fn embed_batch(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<
     };
     let options = EmbedOptions::from_value(NAME, &opts)?;
     let mut texts = Vec::with_capacity(items.len());
-    for v in items {
+    for v in items.iter() {
         match v {
             Value::Null => {}
-            Value::String(s) => texts.push(s.as_str()),
+            Value::String(s) => texts.push(s.as_ref()),
             other => return Err(Error::Type(format!("{NAME}: `texts` must hold strings, not {}", other.type_name()))),
         }
     }
@@ -469,7 +469,7 @@ pub(crate) fn models(ctx: &ProcedureContext<'_>, _args: &[Value]) -> Result<Proc
         .into_iter()
         .map(|m| {
             vec![
-                Value::String(m.name),
+                Value::string(m.name),
                 Value::Int(m.dimensions as i64),
                 Value::Int(m.max_tokens as i64),
                 Value::Bool(m.loaded),
@@ -571,7 +571,7 @@ type Chunked<'a> = (&'a str, Vec<Chunk>, Option<&'a str>, ChunkOptions);
 fn chunks_of<'a>(what: &str, embedder: &dyn Embedder, args: &'a [Value]) -> Result<Option<Chunked<'a>>> {
     let text = match &args[0] {
         Value::Null => return Ok(None),
-        Value::String(s) => s.as_str(),
+        Value::String(s) => s.as_ref(),
         other => return Err(Error::Type(format!("{what}: `text` must be a string, not {}", other.type_name()))),
     };
     let model = model_arg(what, args.get(1))?;
@@ -642,7 +642,7 @@ fn chunk_rows(text: &str, chunks: &[Chunk]) -> Vec<Vec<Value>> {
             let piece = &text[c.bytes.clone()];
             vec![
                 Value::Int(i as i64),
-                Value::String(piece.to_string()),
+                Value::string(piece.to_string()),
                 Value::Int(chars as i64),
                 Value::Int(piece.chars().count() as i64),
                 Value::Int(c.tokens as i64),
@@ -865,7 +865,7 @@ impl Embedder for HashEmbedder {
 /// An option map from pairs, for tests.
 #[cfg(test)]
 fn options(pairs: &[(&str, Value)]) -> Value {
-    Value::Map(pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<std::collections::BTreeMap<_, _>>())
+    Value::map(pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<std::collections::BTreeMap<_, _>>())
 }
 
 #[cfg(test)]

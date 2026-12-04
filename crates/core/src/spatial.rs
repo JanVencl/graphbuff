@@ -297,7 +297,7 @@ impl Point {
             "longitude" if geo => Value::Float(self.x()),
             "latitude" if geo => Value::Float(self.y()),
             "height" if geo => Value::Float(self.z()?),
-            "crs" => Value::String(self.crs.name().to_string()),
+            "crs" => Value::from(self.crs.name()),
             "srid" => Value::Int(self.crs.srid()),
             _ => return None,
         })
