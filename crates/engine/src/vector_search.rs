@@ -1,7 +1,6 @@
 //! `MATCH … SEARCH v IN (VECTOR INDEX name FOR query [WHERE …] LIMIT k) [SCORE AS s]`: what
 //! the clause accepts, and running its search.
 
-use std::sync::Arc;
 use graphbuff_core::{Error, IndexDef, IndexEntity, NodeId, RelId, Result, Value};
 use graphbuff_cypher::ast::{BinaryOp, Expr, PatternPart, RelDirection, RelPattern, Search, UnaryOp};
 
@@ -236,7 +235,7 @@ impl VectorSearch {
             (Test::In, Value::Null) => Predicate::one_of(c.column, Vec::new()),
             (Test::In, Value::List(items)) => match items.iter().find(|v| !scalar(v)) {
                 Some(v) => return wrong(v),
-                None => Predicate::one_of(c.column, Arc::unwrap_or_clone(items)),
+                None => Predicate::one_of(c.column, graphbuff_core::take_items(items)),
             },
             (Test::In, v) => {
                 return Err(Error::Type(format!("SEARCH: IN needs a list, not a {}", v.type_name())));

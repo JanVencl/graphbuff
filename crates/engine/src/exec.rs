@@ -386,7 +386,7 @@ impl Executor<'_> {
         for row in &frame.rows {
             let items = match self.eval(list, &Env::new(&frame.scope, row))? {
                 Value::Null => Vec::new(),
-                Value::List(items) => Arc::unwrap_or_clone(items),
+                Value::List(items) => graphbuff_core::take_items(items),
                 other => {
                     return Err(Error::Type(format!(
                         "FOREACH needs a list for `{}`, got {}",

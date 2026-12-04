@@ -91,7 +91,7 @@ impl Executor<'_> {
             let v = self.eval(expr, &Env::new(&scope, &row[..old_len]))?;
             let items = match v {
                 Value::Null => continue,
-                Value::List(items) => std::sync::Arc::unwrap_or_clone(items),
+                Value::List(items) => graphbuff_core::take_items(items),
                 other => vec![other],
             };
             for item in items.into_iter().take(cap - rows.len()) {

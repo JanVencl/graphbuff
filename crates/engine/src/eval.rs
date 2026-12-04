@@ -1,6 +1,5 @@
 //! Expression evaluation.
 
-use std::sync::Arc;
 use std::collections::BTreeMap;
 
 use graphbuff_core::{Error, Result, Value};
@@ -210,7 +209,7 @@ impl Executor<'_> {
     fn list_operand(&self, list: &Expr, env: &Env, what: &str) -> Result<Option<Vec<Value>>> {
         match self.eval(list, env)? {
             Value::Null => Ok(None),
-            Value::List(items) => Ok(Some(Arc::unwrap_or_clone(items))),
+            Value::List(items) => Ok(Some(graphbuff_core::take_items(items))),
             o => Err(Error::Type(format!("{what} expects a list, got {}", o.type_name()))),
         }
     }

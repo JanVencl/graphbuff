@@ -1,7 +1,6 @@
 //! Where a pattern starts: node scans and index seeks (property, composite, point and
 //! text), relationship seeks, and vector index searches.
 
-use std::sync::Arc;
 use super::*;
 
 /// The tighter of two lower (or upper) bounds `(value, inclusive)`; `None` if they are
@@ -161,7 +160,7 @@ pub(super) fn seek_ids(
         };
         let values = match (src.kind, v) {
             (SeekKind::Eq, v) => vec![v],
-            (SeekKind::In, Value::List(items)) => Arc::unwrap_or_clone(items),
+            (SeekKind::In, Value::List(items)) => graphbuff_core::take_items(items),
             (SeekKind::In, Value::Null) => Vec::new(),
             (SeekKind::In, _) => continue,
             (SeekKind::StartsWith | SeekKind::EndsWith | SeekKind::Contains, Value::Null) => {
@@ -291,7 +290,7 @@ pub(super) fn point_seek(
         return Ok(None);
     };
     let Value::List(items) = value else { return Ok(None) };
-    let [a, b] = items.as_slice() else { return Ok(None) };
+    let [a, b] = &items[..] else { return Ok(None) };
     let key = [key.to_string()];
     let Some(def) = accel
         .snapshot

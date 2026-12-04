@@ -173,7 +173,7 @@ pub(super) struct UnwindStep<'a> {
     pub(super) width: usize,
     pub(super) row: Row,
     /// The list being unwound (shared with the value it came from, not copied).
-    pub(super) items: Arc<Vec<Value>>,
+    pub(super) items: Arc<[Value]>,
     /// The next item of `items` to emit.
     pub(super) next: usize,
 }
@@ -184,7 +184,7 @@ impl<'a> Expander<'a> for UnwindStep<'a> {
         self.items = match v {
             Value::Null => Default::default(),
             Value::List(items) => items,
-            other => Arc::new(vec![other]),
+            other => Arc::from([other]),
         };
         self.next = 0;
         self.row = row;

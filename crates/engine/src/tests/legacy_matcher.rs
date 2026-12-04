@@ -209,7 +209,7 @@ impl Executor<'_> {
             };
             let values = match (kind, v) {
                 (SeekKind::Eq, v) => vec![v],
-                (SeekKind::In, Value::List(items)) => std::sync::Arc::unwrap_or_clone(items),
+                (SeekKind::In, Value::List(items)) => graphbuff_core::take_items(items),
                 (SeekKind::In, Value::Null) => Vec::new(),
                 (SeekKind::In, _) => continue,
                 (_, _) => continue,

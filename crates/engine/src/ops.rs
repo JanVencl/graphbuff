@@ -1,9 +1,8 @@
 //! Cypher value semantics: three-valued equality, comparison, ordering and arithmetic.
 
-use std::sync::Arc;
 use std::cmp::Ordering;
 
-use graphbuff_core::{Error, Result, Temporal as T, Value, format_float};
+use graphbuff_core::{Error, Result, Temporal as T, Value, format_float, take_items};
 
 /// Cypher `=`: `None` means the result is `null`.
 pub fn cypher_eq(a: &Value, b: &Value) -> Option<bool> {
@@ -169,17 +168,21 @@ pub fn add(a: Value, b: Value) -> Result<Value> {
         (String(x), String(y)) => concat(&x, &y),
         (String(x), b @ (Int(_) | Float(_) | Bool(_))) => concat(&x, &to_plain_string(&b)),
         (a @ (Int(_) | Float(_) | Bool(_)), String(y)) => concat(&to_plain_string(&a), &y),
-        (List(mut x), List(y)) => {
-            Arc::make_mut(&mut x).extend(y.iter().cloned());
-            List(x)
+        (List(x), List(y)) => {
+            let mut items = take_items(x);
+            items.extend(y.iter().cloned());
+            Value::list(items)
         }
-        (List(mut x), b) => {
-            Arc::make_mut(&mut x).push(b);
-            List(x)
+        (List(x), b) => {
+            let mut items = take_items(x);
+            items.push(b);
+            Value::list(items)
         }
-        (a, List(mut y)) => {
-            Arc::make_mut(&mut y).insert(0, a);
-            List(y)
+        (a, List(y)) => {
+            let mut items = Vec::with_capacity(y.len() + 1);
+            items.push(a);
+            items.extend(take_items(y));
+            Value::list(items)
         }
         (a, b) => return Err(type_err("+", &a, &b)),
     })

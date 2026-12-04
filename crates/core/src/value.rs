@@ -52,7 +52,7 @@ pub enum Value {
     Int(i64),
     Float(f64),
     String(Arc<str>),
-    List(Arc<Vec<Value>>),
+    List(Arc<[Value]>),
     Map(Arc<BTreeMap<String, Value>>),
     Node(NodeId),
     Rel(RelId),
@@ -63,15 +63,24 @@ pub enum Value {
     Point(Point),
 }
 
+/// The items of a shared list as a `Vec`: moved out if nothing else holds the list,
+/// cloned otherwise.
+pub fn take_items(mut items: Arc<[Value]>) -> Vec<Value> {
+    match Arc::get_mut(&mut items) {
+        Some(unique) => unique.iter_mut().map(std::mem::take).collect(),
+        None => items.to_vec(),
+    }
+}
+
 impl Value {
     /// A string value.
     pub fn string(s: impl Into<Arc<str>>) -> Value {
         Value::String(s.into())
     }
 
-    /// A list value.
+    /// A list value. Its items are moved into one allocation with the reference count.
     pub fn list(items: Vec<Value>) -> Value {
-        Value::List(Arc::new(items))
+        Value::List(items.into())
     }
 
     /// A map value.
@@ -95,8 +104,9 @@ impl Value {
         }
     }
 
-    /// The items of a list value, to change in place (copied first if shared).
-    pub fn list_mut(&mut self) -> Option<&mut Vec<Value>> {
+    /// The items of a list value, to change in place (copied first if shared). To add or
+    /// remove items, take the list out with [`Value::into_list`] and build a new one.
+    pub fn list_mut(&mut self) -> Option<&mut [Value]> {
         match self {
             Value::List(items) => Some(Arc::make_mut(items)),
             _ => None,
@@ -114,7 +124,7 @@ impl Value {
     /// The items of a list value, taken out (copied only if shared).
     pub fn into_list(self) -> Result<Vec<Value>, Value> {
         match self {
-            Value::List(items) => Ok(Arc::unwrap_or_clone(items)),
+            Value::List(items) => Ok(take_items(items)),
             other => Err(other),
         }
     }
@@ -437,8 +447,14 @@ mod tests {
         let mut b = a.clone();
         let (Value::List(x), Value::List(y)) = (&a, &b) else { unreachable!() };
         assert!(Arc::ptr_eq(x, y));
-        b.list_mut().unwrap().push(Value::Int(1));
-        assert_eq!(a.as_list().unwrap().len(), 1);
-        assert_eq!(b.as_list().unwrap().len(), 2);
+        b.list_mut().unwrap()[0] = Value::Int(1);
+        assert_eq!(a.as_list().unwrap(), &[Value::from("x")]);
+        assert_eq!(b.as_list().unwrap(), &[Value::Int(1)]);
+
+        // Taking the items of an unshared list moves them; of a shared one, clones them.
+        let c = Value::list(vec![Value::from("y")]);
+        let d = c.clone();
+        assert_eq!(c.into_list().unwrap(), vec![Value::from("y")]);
+        assert_eq!(d.into_list().unwrap(), vec![Value::from("y")]);
     }
 }

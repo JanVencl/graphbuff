@@ -134,7 +134,7 @@ fn with_filtered_search() -> crate::Database {
                     let (c, v) = (*column as usize, v.clone());
                     match (op.as_ref(), v) {
                         ("=", v) => Predicate::equal(c, v),
-                        ("IN", Value::List(list)) => Predicate::one_of(c, std::sync::Arc::unwrap_or_clone(list)),
+                        ("IN", Value::List(list)) => Predicate::one_of(c, graphbuff_core::take_items(list)),
                         ("<", v) => Predicate::compare(c, Compare::Lt, v),
                         ("<=", v) => Predicate::compare(c, Compare::Le, v),
                         (">", v) => Predicate::compare(c, Compare::Gt, v),

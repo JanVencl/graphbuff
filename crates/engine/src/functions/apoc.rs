@@ -1,6 +1,5 @@
 //! `apoc`-style basics: a few of the APOC library's collection, text and map functions.
 
-use std::sync::Arc;
 use std::collections::BTreeMap;
 
 use graphbuff_core::{Error, Result, Value};
@@ -68,8 +67,8 @@ pub(super) fn apoc_function(name: &str, args: &[Value]) -> Result<Option<Value>>
             fn flatten(l: Vec<Value>, deep: bool, out: &mut Vec<Value>) {
                 for v in l {
                     match v {
-                        Value::List(inner) if deep => flatten(Arc::unwrap_or_clone(inner), deep, out),
-                        Value::List(inner) => out.extend(Arc::unwrap_or_clone(inner)),
+                        Value::List(inner) if deep => flatten(graphbuff_core::take_items(inner), deep, out),
+                        Value::List(inner) => out.extend(graphbuff_core::take_items(inner)),
                         v => out.push(v),
                     }
                 }
