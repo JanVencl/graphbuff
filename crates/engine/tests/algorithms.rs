@@ -89,7 +89,7 @@ fn edges<S: GraphStore>(db: &Database<S>) -> (Vec<i64>, Vec<(i64, i64, String)>)
         .iter()
         .map(|r| {
             let ResultValue::String(t) = &r[2] else { panic!() };
-            (int(&r[0]), int(&r[1]), t.clone())
+            (int(&r[0]), int(&r[1]), t.to_string())
         })
         .collect();
     (nodes, rels)

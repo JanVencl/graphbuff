@@ -21,7 +21,7 @@ impl Encoder {
             ResultValue::Bool(b) => PackValue::Bool(*b),
             ResultValue::Int(i) => PackValue::Int(*i),
             ResultValue::Float(f) => PackValue::Float(*f),
-            ResultValue::String(s) => PackValue::String(s.clone()),
+            ResultValue::String(s) => PackValue::String(s.to_string()),
             ResultValue::List(items) => PackValue::List(items.iter().map(|x| self.result(x)).collect()),
             ResultValue::Map(m) => PackValue::Map(m.iter().map(|(k, x)| (k.clone(), self.result(x))).collect()),
             ResultValue::Node(n) => self.node(n),

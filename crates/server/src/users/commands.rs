@@ -42,7 +42,7 @@ pub(super) fn user_row(users: &Users, name: &str, roles: &[Role]) -> Vec<ResultV
     let databases = users.database_roles(name).unwrap_or_default();
     let roles_of = |roles: &[Role]| ResultValue::List(roles.iter().map(|r| ResultValue::String(r.name().into())).collect());
     vec![
-        ResultValue::String(name.to_string()),
+        ResultValue::String(name.into()),
         roles_of(roles),
         ResultValue::Bool(false),
         ResultValue::Bool(false),
@@ -68,14 +68,14 @@ pub(super) fn token_row(t: &TokenInfo) -> Vec<ResultValue> {
             .map_or(ResultValue::Null, ResultValue::Temporal)
     };
     vec![
-        ResultValue::String(t.name.clone()),
-        ResultValue::String(t.user.clone()),
+        ResultValue::String(t.name.as_str().into()),
+        ResultValue::String(t.user.as_str().into()),
         ResultValue::String(t.access.name().into()),
-        ResultValue::List(t.databases.iter().map(|d| ResultValue::String(d.clone())).collect()),
+        ResultValue::List(t.databases.iter().map(|d| ResultValue::String(d.as_str().into())).collect()),
         time(Some(t.created)),
         time(t.expires),
         time(t.last_used),
-        ResultValue::String(t.id.clone()),
+        ResultValue::String(t.id.as_str().into()),
     ]
 }
 
@@ -255,7 +255,7 @@ pub(crate) fn run(
             };
             let (token, info) = users.create_token(&user, &name, token_access, &databases, lifetime)?;
             let mut row = token_row(&info);
-            row.push(ResultValue::String(token));
+            row.push(ResultValue::String(token.into()));
             Ok(QueryResult {
                 columns: TOKEN_COLUMNS.into_iter().chain(["token"]).map(String::from).collect(),
                 rows: vec![row],

@@ -107,7 +107,7 @@ fn check_chunks(dir: &Path, name: &str) {
                 assert_eq!(ids.len(), specials + (max - specials - own.fit) + own.spans.len(), "{name}: prefix, text and specials add up");
                 pieces.push(piece.clone());
             }
-            let refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
+            let refs: Vec<&str> = pieces.iter().map(|p| &**p).collect();
             let want = e.embed(None, &refs, &opts, &no_interrupt).unwrap();
             for (i, w) in want.iter().enumerate() {
                 let Some(ResultValue::List(v)) = r.get(i, "vector") else { panic!() };

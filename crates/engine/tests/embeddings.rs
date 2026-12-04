@@ -117,7 +117,7 @@ fn embed_batch_keeps_order_and_nulls_in_one_call() {
             assert_eq!(r.get(i, "text"), Some(&ResultValue::Null));
             assert_eq!(r.get(i, "vector"), Some(&ResultValue::Null));
         } else {
-            assert_eq!(r.get(i, "text"), Some(&ResultValue::String(text.to_string())));
+            assert_eq!(r.get(i, "text"), Some(&ResultValue::String((*text).into())));
             assert_eq!(floats(r.get(i, "vector").unwrap()), expected(&e, Some("large"), text, &EmbedOptions::default()));
         }
     }
@@ -361,7 +361,7 @@ fn with_text(db: &Database<MemoryGraph>, q: &str, text: &str) -> Result<QueryRes
 fn strings(r: &QueryResult, col: &str) -> Vec<String> {
     (0..r.len())
         .map(|i| match r.get(i, col) {
-            Some(ResultValue::String(s)) => s.clone(),
+            Some(ResultValue::String(s)) => s.to_string(),
             o => panic!("{col}: {o:?}"),
         })
         .collect()

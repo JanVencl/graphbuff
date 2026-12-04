@@ -238,6 +238,16 @@ impl<'a> Decoder<'a> {
         String::from_utf8(bytes.to_vec()).map_err(|_| self.corrupt("invalid UTF-8"))
     }
 
+    /// A string as a shared value: validated in place and allocated once.
+    pub fn shared_str(&mut self) -> Result<std::sync::Arc<str>> {
+        let n = self.len(1)?;
+        let bytes = self.take(n)?;
+        match std::str::from_utf8(bytes) {
+            Ok(s) => Ok(s.into()),
+            Err(_) => Err(self.corrupt("invalid UTF-8")),
+        }
+    }
+
     pub fn strings(&mut self) -> Result<Vec<String>> {
         let n = self.len(8)?;
         (0..n).map(|_| self.str()).collect()
@@ -346,7 +356,7 @@ impl<'a> Decoder<'a> {
             1 => Value::Bool(self.bool()?),
             2 => Value::Int(self.u64()? as i64),
             3 => Value::Float(f64::from_bits(self.u64()?)),
-            4 => Value::string(self.str()?),
+            4 => Value::String(self.shared_str()?),
             5 => {
                 let n = self.len(1)?;
                 Value::list((0..n).map(|_| self.value()).collect::<Result<_>>()?)

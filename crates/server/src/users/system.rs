@@ -35,7 +35,7 @@ impl Users {
             };
             let id = match id {
                 ResultValue::Null => None,
-                ResultValue::String(id) => Some(id.clone()),
+                ResultValue::String(id) => Some(id.to_string()),
                 other => return Err(bad(format!("invalid account id {other:?} of `{name}`"))),
             };
             check_name(name).map_err(|_| bad(format!("invalid user name `{name}`")))?;
@@ -71,7 +71,7 @@ impl Users {
                 }
                 other => return Err(bad(format!("invalid database roles {other:?} of `{name}`"))),
             }
-            if accounts.insert(name.clone(), Account { id, password, roles, databases }).is_some() {
+            if accounts.insert(name.to_string(), Account { id, password, roles, databases }).is_some() {
                 return Err(bad(format!("duplicate user `{name}`")));
             }
         }

@@ -1620,7 +1620,7 @@ impl<'m> Session<'m> {
                     .aliases()
                     .into_iter()
                     .filter(|(a, _)| wanted.as_ref().is_none_or(|w| w == a))
-                    .map(|(a, t)| vec![ResultValue::String(a), ResultValue::String(t)])
+                    .map(|(a, t)| vec![ResultValue::String(a.into()), ResultValue::String(t.into())])
                     .collect();
                 Ok(QueryResult {
                     columns: vec!["name".into(), "database".into()],
@@ -1645,14 +1645,14 @@ impl<'m> Session<'m> {
                     })
                     .map(|d| {
                         vec![
-                            ResultValue::String(d.name.clone()),
+                            ResultValue::String(d.name.as_str().into()),
                             ResultValue::String(d.storage.name().into()),
                             ResultValue::Bool(d.default),
                             ResultValue::Bool(d.name == self.current),
                             ResultValue::Int(d.nodes as i64),
                             ResultValue::Int(d.relationships as i64),
                             ResultValue::String(if d.read_only { "read-only" } else { "read-write" }.into()),
-                            ResultValue::List(d.aliases.iter().cloned().map(ResultValue::String).collect()),
+                            ResultValue::List(d.aliases.iter().map(|a| ResultValue::String(a.as_str().into())).collect()),
                         ]
                     })
                     .collect();

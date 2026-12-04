@@ -33,6 +33,8 @@ BENCHMARKS = {
                  [], ["--people", "50000", "--reps", "3"]),
     "txbench": ("write transactions, read latency during writes", [],
                 [], ["20000"]),
+    "valuebench": ("queries moving strings, lists and maps through operators", [],
+                   [], ["--people", "10000", "--reps", "3"]),
     "gpubench": ("GPU kernels vs CPU kernels", ["gpu"],
                  [], ["--people", "50000", "--reps", "3"]),
     "vecbench": ("vector index queries vs ORDER BY similarity, CPU and GPU", ["gpu"],

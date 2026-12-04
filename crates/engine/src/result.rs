@@ -37,7 +37,8 @@ pub enum ResultValue {
     Bool(bool),
     Int(i64),
     Float(f64),
-    String(String),
+    /// Shared with the query's value, not copied.
+    String(std::sync::Arc<str>),
     List(Vec<ResultValue>),
     Map(BTreeMap<String, ResultValue>),
     Node(NodeData),
@@ -56,7 +57,7 @@ impl ResultValue {
             Value::Bool(b) => ResultValue::Bool(b),
             Value::Int(i) => ResultValue::Int(i),
             Value::Float(f) => ResultValue::Float(f),
-            Value::String(s) => ResultValue::String(s.to_string()),
+            Value::String(s) => ResultValue::String(s),
             Value::List(items) => ResultValue::List(
                 items
                     .iter()
