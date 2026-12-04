@@ -58,17 +58,19 @@ impl ResultValue {
             Value::Int(i) => ResultValue::Int(i),
             Value::Float(f) => ResultValue::Float(f),
             Value::String(s) => ResultValue::String(s),
-            Value::List(items) => ResultValue::List(
-                items
+            // A list or map only this value holds gives up its items; a shared one is
+            // copied item by item.
+            Value::List(items) => ResultValue::List(match std::sync::Arc::try_unwrap(items) {
+                Ok(items) => items.into_iter().map(|v| Self::materialize(v, store)).collect::<Result<_>>()?,
+                Err(items) => items.iter().map(|v| Self::materialize(v.clone(), store)).collect::<Result<_>>()?,
+            }),
+            Value::Map(m) => ResultValue::Map(match std::sync::Arc::try_unwrap(m) {
+                Ok(m) => m.into_iter().map(|(k, v)| Ok((k, Self::materialize(v, store)?))).collect::<Result<_>>()?,
+                Err(m) => m
                     .iter()
-                    .map(|v| Self::materialize(v.clone(), store))
-                    .collect::<Result<_>>()?,
-            ),
-            Value::Map(m) => ResultValue::Map(
-                m.iter()
                     .map(|(k, v)| Ok((k.clone(), Self::materialize(v.clone(), store)?)))
                     .collect::<Result<_>>()?,
-            ),
+            }),
             Value::Node(id) => ResultValue::Node(node_data(id, store)?),
             Value::Rel(id) => ResultValue::Relationship(rel_data(id, store)?),
             Value::Temporal(t) => ResultValue::Temporal(t),
