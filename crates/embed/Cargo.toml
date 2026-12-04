@@ -16,8 +16,11 @@ graphbuff.workspace = true
 burn = { version = "=0.22.1", default-features = false, features = ["std", "flex", "rayon"] }
 # Pure Rust: no onig / esaxx (C, C++).
 tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
-safetensors = "0.8"
 rayon = "1"
+
+[dev-dependencies]
+# Writes half-precision copies of the test models.
+safetensors = "0.8"
 
 [features]
 # `device = "gpu"`: run the models through wgpu (Vulkan, Direct3D 12 or Metal).

@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{Reference, TempDir, assert_close, fixture, fixture_named};
 use graphbuff::{Database, EmbedOptions, EmbedTask, Embedder, Error, ResultValue};
-use graphbuff_embed::{EmbedderConfig, LocalEmbedder, Matryoshka, ModelSpec, Registry};
+use graphbuff_embed::kernels::Isa;
+use graphbuff_embed::{EmbedderConfig, LocalEmbedder, Matryoshka, ModelSpec, Precision, Registry};
 
 fn embedder_for(dir: &Path, name: &str, batch_size: usize) -> LocalEmbedder {
     let spec = ModelSpec::read(name, dir).unwrap();
@@ -539,6 +540,202 @@ fn real_model_in_half_precision() {
     check_half(dir, dir.file_name().unwrap().to_str().unwrap(), [2e-3, 1e-2]);
 }
 
+/// An embedder of the model in `dir` in `precision` (as model.toml's `precision` would set
+/// it), with the precision it loaded in and why not the one asked for.
+/// The precision a model loaded in, and why it is not the one asked for.
+type Loaded = Arc<std::sync::Mutex<Option<(Precision, Option<String>)>>>;
+
+fn embedder_in(dir: &Path, name: &str, precision: Precision) -> (LocalEmbedder, Loaded) {
+    let mut spec = ModelSpec::read(name, dir).unwrap();
+    spec.manifest.precision = Some(precision);
+    let loaded = Arc::new(std::sync::Mutex::new(None));
+    let seen = loaded.clone();
+    let config = EmbedderConfig { batch_size: 16, threads: 2, ..Default::default() };
+    let e = LocalEmbedder::new(Registry::from_specs([spec]), config)
+        .unwrap()
+        .on_load(move |info| *seen.lock().unwrap() = Some((info.precision, info.fallback.map(str::to_string))));
+    (e, loaded)
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    let dot: f64 = a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum();
+    let norm = |v: &[f32]| v.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+    dot / (norm(a) * norm(b)).max(1e-30)
+}
+
+/// The precision `asked` runs in on this CPU, and whether it is that one.
+fn runs_as(asked: Precision) -> Precision {
+    let available = match asked {
+        Precision::F32 => true,
+        Precision::F16 => Isa::for_f16().is_some(),
+        Precision::Int8 => Isa::for_int8().is_some(),
+    };
+    if available { asked } else { Precision::F32 }
+}
+
+/// The smallest cosine between the vectors of `texts` in `precision` and in f32 (the
+/// precision is checked to be the one this CPU runs).
+fn min_cosine(dir: &Path, name: &str, precision: Precision, texts: &[&str], options: &EmbedOptions) -> (f64, Vec<Vec<f32>>) {
+    let (f32s, _) = embedder_in(dir, name, Precision::F32);
+    let want = f32s.embed(None, texts, options, &no_interrupt).unwrap();
+    let (e, loaded) = embedder_in(dir, name, precision);
+    let got = e.embed(None, texts, options, &no_interrupt).unwrap();
+    let (ran, fallback) = loaded.lock().unwrap().clone().unwrap();
+    assert_eq!(ran, runs_as(precision), "{name} {precision}");
+    assert_eq!(fallback.is_some(), ran != precision, "{name} {precision}: {fallback:?}");
+    let min = got.iter().zip(&want).map(|(g, w)| cosine(g, w)).fold(1.0, f64::min);
+    (min, got)
+}
+
+/// f16 and int8 on the tiny fixtures (random weights, so a coarse check: the real models
+/// are checked by `real_model_in_reduced_precision`), and f32 asked for explicitly is
+/// the default.
+#[test]
+fn reduced_precision_on_the_fixtures() {
+    for (name, int8) in [("tiny-bert", 0.99), ("tiny-xlmr", 0.99), ("tiny-nomic", 0.98)] {
+        let dir = fixture_named(name);
+        let texts = Reference::read(&dir.join("reference.json")).texts();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let opts = EmbedOptions::default();
+        let (min, _) = min_cosine(&dir, name, Precision::F16, &refs, &opts);
+        assert!(min >= 0.9999, "{name} f16: cosine {min}");
+        let (min, got) = min_cosine(&dir, name, Precision::Int8, &refs, &opts);
+        assert!(min >= int8, "{name} int8: cosine {min}");
+        // Batching does not change a vector beyond rounding.
+        let (e, _) = embedder_in(&dir, name, Precision::Int8);
+        let alone = e.embed(None, &refs[..1], &opts, &no_interrupt).unwrap();
+        assert!(cosine(&alone[0], &got[0]) > 0.99999, "{name}: alone and in a batch");
+        let (e, _) = embedder_in(&dir, name, Precision::F32);
+        assert_eq!(e.embed(None, &refs, &opts, &no_interrupt).unwrap(), embedder_for(&dir, name, 16).embed(None, &refs, &opts, &no_interrupt).unwrap());
+    }
+}
+
+/// The server-wide precision applies to models whose model.toml sets none; model.toml's
+/// wins.
+#[test]
+fn precision_from_config_and_manifest() {
+    let dir = TempDir::new("precision");
+    dir.add_fixture("plain", None);
+    let manifest = std::fs::read_to_string(fixture().join("model.toml")).unwrap();
+    dir.add_fixture("pinned", Some(&format!("{manifest}\nprecision = \"f32\"\n")));
+    let registry = Registry::scan(&dir.0).unwrap();
+    assert_eq!(registry.get("pinned").unwrap().manifest.precision, Some(Precision::F32));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let config = EmbedderConfig { precision: Precision::Int8, ..Default::default() };
+    let e = LocalEmbedder::new(registry, config).unwrap().on_load(move |info| log.lock().unwrap().push((info.name.to_string(), info.precision)));
+    for m in ["plain", "pinned"] {
+        e.embed(Some(m), &["graph"], &EmbedOptions::default(), &no_interrupt).unwrap();
+    }
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("plain".to_string(), runs_as(Precision::Int8)), ("pinned".to_string(), Precision::F32)]
+    );
+}
+
+/// Documents and queries of a small retrieval set: four topics, so that a query has a
+/// clear top 10 and an order inside it that small changes can move.
+const DOCUMENTS: &[&str] = &[
+    "Graph databases store nodes and the relationships between them.",
+    "A property graph attaches key-value properties to nodes and edges.",
+    "Cypher matches patterns of nodes and relationships in a graph.",
+    "Traversing a social network finds friends of friends quickly.",
+    "Indexes on node labels speed up lookups by property.",
+    "Shortest path algorithms walk the edges between two nodes.",
+    "A knowledge graph links entities such as people, places and events.",
+    "Transactions keep a graph consistent when many clients write at once.",
+    "Vector search finds the stored embeddings closest to a query embedding.",
+    "Cosine similarity compares the directions of two vectors.",
+    "An HNSW index makes approximate nearest neighbour search fast.",
+    "Sentence embedding models turn text into fixed-length vectors.",
+    "Quantizing vectors to bytes saves memory at a small cost in recall.",
+    "Hybrid search combines keyword scores with vector similarity.",
+    "Reranking reorders the top results with a slower, better model.",
+    "Matryoshka embeddings can be cut to fewer dimensions.",
+    "Bake the bread at a high temperature until the crust is brown.",
+    "Fresh basil, tomatoes and olive oil make a simple pasta sauce.",
+    "Let the dough rise overnight in a cool place.",
+    "Roast the vegetables with garlic and a pinch of salt.",
+    "A slow-cooked stew tastes better on the second day.",
+    "Whisk the eggs and sugar before folding in the flour.",
+    "Pickled cucumbers keep for months in a dark cellar.",
+    "Season the soup with pepper and a squeeze of lemon.",
+    "The river floods the valley every spring when the snow melts.",
+    "Mountain trails close in winter because of avalanches.",
+    "The city park has old oak trees and a pond with ducks.",
+    "A cold front brings rain and strong winds overnight.",
+    "Glaciers carved the deep lakes of the northern valleys.",
+    "The desert blooms for a few weeks after the rare rains.",
+    "Coral reefs need warm, clear and shallow water.",
+    "Migrating birds stop at the wetlands on their way south.",
+    "The striker scored twice in the second half of the final.",
+    "The marathon route runs along the river and through the old town.",
+    "Tennis players serve faster on grass than on clay.",
+    "The team trained at altitude before the championship.",
+    "A late goal decided the derby in front of a full stadium.",
+    "Cyclists climb the mountain pass in the hardest stage of the race.",
+    "The swimmer broke the national record in the relay.",
+    "The coach changed the tactics at half time.",
+];
+
+const QUERIES: &[&str] = &[
+    "how do graph databases model relationships",
+    "finding similar vectors with an index",
+    "recipe for homemade bread",
+    "weather and landscapes in the mountains",
+    "football match result",
+    "embedding models for semantic search",
+    "cooking vegetables",
+    "nature and animals near water",
+];
+
+/// Of each query's 10 nearest documents in `want`, how many are in its 10 nearest in `got`
+/// (the vectors of `QUERIES` then `DOCUMENTS`); the smallest over the queries.
+fn top10_overlap(got: &[Vec<f32>], want: &[Vec<f32>]) -> usize {
+    let top = |v: &[Vec<f32>], q: usize| {
+        let mut d: Vec<(f64, usize)> = (0..DOCUMENTS.len()).map(|i| (cosine(&v[q], &v[QUERIES.len() + i]), i)).collect();
+        d.sort_by(|a, b| b.0.total_cmp(&a.0));
+        d.into_iter().take(10).map(|(_, i)| i).collect::<Vec<_>>()
+    };
+    (0..QUERIES.len())
+        .map(|q| {
+            let (g, w) = (top(got, q), top(want, q));
+            w.iter().filter(|i| g.contains(i)).count()
+        })
+        .min()
+        .unwrap()
+}
+
+/// f16 and int8 against f32 on a real model: the cosine of each vector (the reference
+/// texts, the retrieval set) and the ranking of the retrieval set.
+#[test]
+#[ignore = "needs GRAPHBUFF_EMBED_TEST_MODEL (a model folder with reference.json)"]
+fn real_model_in_reduced_precision() {
+    let dir = std::env::var("GRAPHBUFF_EMBED_TEST_MODEL").expect("set GRAPHBUFF_EMBED_TEST_MODEL");
+    let dir = Path::new(&dir);
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    let texts = Reference::read(&dir.join("reference.json")).texts();
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let query = EmbedOptions { task: EmbedTask::Query, ..Default::default() };
+    let (f32s, _) = embedder_in(dir, name, Precision::F32);
+    let mut want = f32s.embed(None, QUERIES, &query, &no_interrupt).unwrap();
+    want.extend(f32s.embed(None, DOCUMENTS, &EmbedOptions::default(), &no_interrupt).unwrap());
+    // (precision, smallest cosine on the reference texts, on the retrieval set, top-10 overlap).
+    // The reference texts end with 706 tokens of one phrase repeated: int8 nomic-embed-text
+    // gives 0.983 there (natural texts of that length: 0.995 and more), hence 0.98.
+    for (precision, at_least, in_set, overlap) in [(Precision::F16, 0.999, 0.999, 9), (Precision::Int8, 0.98, 0.99, 8)] {
+        let (min, _) = min_cosine(dir, name, precision, &refs, &EmbedOptions::default());
+        let (e, _) = embedder_in(dir, name, precision);
+        let mut got = e.embed(None, QUERIES, &query, &no_interrupt).unwrap();
+        got.extend(e.embed(None, DOCUMENTS, &EmbedOptions::default(), &no_interrupt).unwrap());
+        let set = got.iter().zip(&want).map(|(g, w)| cosine(g, w)).fold(1.0, f64::min);
+        let top10 = top10_overlap(&got, &want);
+        println!("{name} {precision}: smallest cosine {min:.6} (reference texts), {set:.6} (retrieval set); top-10 overlap at least {top10}/10");
+        assert!(min >= at_least && set >= in_set, "{name} {precision}: cosine {min} / {set}");
+        assert!(top10 >= overlap, "{name} {precision}: top-10 overlap {top10}");
+    }
+}
+
 #[test]
 fn stats_and_load_callback() {
     let loads = Arc::new(AtomicUsize::new(0));
@@ -547,6 +744,7 @@ fn stats_and_load_callback() {
     let e = LocalEmbedder::new(Registry::from_specs([spec]), EmbedderConfig::default()).unwrap().on_load(move |info| {
         assert_eq!((info.name, info.dimensions), ("tiny-bert", 32));
         assert!(info.bytes > 50_000);
+        assert_eq!((info.precision, info.fallback), (Precision::F32, None));
         seen.fetch_add(1, Ordering::Relaxed);
     });
     assert_eq!(e.stats(), graphbuff::EmbedStats::default());
@@ -592,10 +790,32 @@ fn gpu_matches_transformers() {
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
         let spec = ModelSpec::read(name, &dir).unwrap();
         let config = EmbedderConfig { device: graphbuff_embed::DeviceKind::Gpu, ..Default::default() };
-        let e = LocalEmbedder::new(Registry::from_specs([spec]), config).unwrap();
+        let e = LocalEmbedder::new(Registry::from_specs([spec]), config.clone()).unwrap();
         let got = e.embed(None, &refs, &EmbedOptions::default(), &no_interrupt).unwrap();
         for (i, (g, w)) in got.iter().zip(reference.vectors("mean")).enumerate() {
             assert_close(&format!("gpu {name} {i}"), g, &w, 1e-4);
+        }
+        // f16 where the GPU has f16 shaders; int8 is CPU-only and falls back to f32.
+        for precision in [Precision::F16, Precision::Int8] {
+            let mut spec = ModelSpec::read(name, &dir).unwrap();
+            spec.manifest.precision = Some(precision);
+            let loaded: Loaded = Arc::default();
+            let seen = loaded.clone();
+            let e = LocalEmbedder::new(Registry::from_specs([spec]), config.clone())
+                .unwrap()
+                .on_load(move |info| *seen.lock().unwrap() = Some((info.precision, info.fallback.map(str::to_string))));
+            let half = e.embed(None, &refs, &EmbedOptions::default(), &no_interrupt).unwrap();
+            let (ran, fallback) = loaded.lock().unwrap().clone().unwrap();
+            eprintln!("gpu {name} {precision}: runs {ran}, fallback {fallback:?}");
+            if precision == Precision::Int8 {
+                assert_eq!(ran, Precision::F32);
+                assert!(fallback.unwrap().contains("CPU only"));
+            } else {
+                assert_eq!(fallback.is_some(), ran != precision);
+            }
+            let min = half.iter().zip(&got).map(|(h, f)| cosine(h, f)).fold(1.0, f64::min);
+            eprintln!("gpu {name} {precision}: min cosine {min:.6}");
+            assert!(min >= 0.9999, "gpu {name} {precision}: {min}");
         }
     }
 }

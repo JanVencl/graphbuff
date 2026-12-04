@@ -543,7 +543,7 @@ fn start_embedding(
     log: &Arc<Log>,
     warn: &dyn Fn(&str),
 ) -> Result<(), String> {
-    use graphbuff_embed::{DeviceKind, EmbedderConfig, LocalEmbedder, Registry};
+    use graphbuff_embed::{DeviceKind, EmbedderConfig, LocalEmbedder, Precision, Registry};
 
     let Some(dir) = e.model_dir(config_file) else {
         log.info("embedding: no model folder (no config file, no embedding.model_dir); vector.embed() is off");
@@ -579,15 +579,24 @@ fn start_embedding(
             settings::EmbedDevice::Cpu => DeviceKind::Cpu,
             settings::EmbedDevice::Gpu => DeviceKind::Gpu,
         },
+        precision: match e.precision {
+            settings::EmbedPrecision::F32 => Precision::F32,
+            settings::EmbedPrecision::F16 => Precision::F16,
+            settings::EmbedPrecision::Int8 => Precision::Int8,
+        },
     };
     let names: Vec<String> = registry.models().map(|m| format!("{} ({} dimensions)", m.name, m.manifest.dimensions)).collect();
     let load_log = Arc::clone(log);
     let embedder = LocalEmbedder::new(registry, config)?.on_load(move |m| {
+        if let Some(why) = m.fallback {
+            load_log.warn(format_args!("embedding model `{}`: {why}", m.name));
+        }
         load_log.info(format_args!(
-            "loaded embedding model `{}` ({} dimensions, {:.1} MiB of weights) in {} ms",
+            "loaded embedding model `{}` ({} dimensions, {:.1} MiB of weights, {}) in {} ms",
             m.name,
             m.dimensions,
             m.bytes as f64 / (1 << 20) as f64,
+            m.precision,
             m.took.as_millis()
         ));
     });

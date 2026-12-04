@@ -95,11 +95,39 @@ pub struct Embedding {
     pub threads: usize,
     pub max_loaded_models: usize,
     pub device: EmbedDevice,
+    /// For models whose model.toml sets none.
+    pub precision: EmbedPrecision,
 }
 
 impl Default for Embedding {
     fn default() -> Self {
-        Embedding { model_dir: None, default_model: None, batch_size: 32, threads: 0, max_loaded_models: 2, device: EmbedDevice::Cpu }
+        Embedding {
+            model_dir: None,
+            default_model: None,
+            batch_size: 32,
+            threads: 0,
+            max_loaded_models: 2,
+            device: EmbedDevice::Cpu,
+            precision: EmbedPrecision::F32,
+        }
+    }
+}
+
+/// `embedding.precision`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbedPrecision {
+    F32,
+    F16,
+    Int8,
+}
+
+impl EmbedPrecision {
+    pub fn name(self) -> &'static str {
+        match self {
+            EmbedPrecision::F32 => "f32",
+            EmbedPrecision::F16 => "f16",
+            EmbedPrecision::Int8 => "int8",
+        }
     }
 }
 
@@ -286,6 +314,11 @@ threads = 0
 max_loaded_models = 2
 # cpu, or gpu (needs a build with the `gpu` feature too).
 device = "cpu"
+# f32, f16 or int8: the precision of the models whose model.toml sets none. f16 and int8
+# take less memory and run faster where the hardware allows (int8: CPUs with AVX2 or
+# AVX-512 VNNI; f16: CPUs with AVX2, FMA and F16C, GPUs with f16 shaders), with vectors
+# a little different from f32's; elsewhere a model runs in f32 (with a warning).
+precision = "f32"
 
 [mcp]
 # The Model Context Protocol endpoint for AI agents (Claude, Cursor, ...): set an address to
@@ -419,6 +452,7 @@ const SETTINGS: &[(&str, &[(&str, Kind, &str)])] = &[
             ("threads", Kind::Count, "Threads that run the models (0: half the cores)."),
             ("max_loaded_models", Kind::Positive, "Embedding models kept in memory at once."),
             ("device", Kind::Str, "Where the models run: cpu or gpu."),
+            ("precision", Kind::Str, "Precision of models whose model.toml sets none: f32, f16 or int8."),
         ],
     ),
     (
@@ -543,6 +577,13 @@ impl Config {
                         "gpu" => EmbedDevice::Gpu,
                         other => return Err(format!("{}: embedding.device is \"cpu\" or \"gpu\", not \"{other}\"", at())),
                     }
+                }
+                ("embedding", "precision") => {
+                    let p = str_of(value);
+                    c.embedding.precision = [EmbedPrecision::F32, EmbedPrecision::F16, EmbedPrecision::Int8]
+                        .into_iter()
+                        .find(|x| x.name() == p)
+                        .ok_or_else(|| format!("{}: embedding.precision is \"f32\", \"f16\" or \"int8\", not \"{p}\"", at()))?;
                 }
                 ("mcp", "bind") => c.mcp_bind = Some(str_of(value)).filter(|b| !b.is_empty()),
                 ("mcp", "allowed_origins") => {
@@ -679,6 +720,7 @@ impl Config {
                 }
                 .into(),
             ),
+            ("embedding", "precision") => Some(self.embedding.precision.name().into()),
             ("mcp", "bind") => self.mcp_bind.clone(),
             ("mcp", "allowed_origins") => self.mcp_origins.is_on().then(|| self.mcp_origins.origins().join(", ")),
             ("mcp", "max_concurrent_per_user") => Some(self.mcp_max_concurrent.to_string()),
@@ -989,13 +1031,16 @@ max_memory_mb = 512").unwrap();
     fn embedding_section() {
         let c = parse(
             "[embedding]\nmodel_dir = \"models\"\ndefault_model = \"minilm\"\nbatch_size = 8\nthreads = 3\n\
-             max_loaded_models = 1\ndevice = \"gpu\"\n",
+             max_loaded_models = 1\ndevice = \"gpu\"\nprecision = \"int8\"\n",
         )
         .unwrap();
         let e = &c.embedding;
         assert_eq!(e.model_dir, Some(Path::new("conf").join("models")));
         assert_eq!(e.default_model.as_deref(), Some("minilm"));
         assert_eq!((e.batch_size, e.threads, e.max_loaded_models, e.device), (8, 3, 1, EmbedDevice::Gpu));
+        assert_eq!(e.precision, EmbedPrecision::Int8);
+        assert_eq!(Embedding::default().precision, EmbedPrecision::F32);
+        assert_eq!(parse("[embedding]\nprecision = \"f16\"").unwrap().embedding.precision, EmbedPrecision::F16);
         let file = Path::new("conf").join("graphbuff.toml");
         assert_eq!(e.model_dir(Some(&file)), Some(Path::new("conf").join("models")));
         let d = Embedding::default();
@@ -1004,12 +1049,15 @@ max_memory_mb = 512").unwrap();
         assert_eq!(parse("[embedding]\ndefault_model = \"\"").unwrap().embedding.default_model, None);
         let err = |t: &str| parse(t).unwrap_err();
         assert!(err("[embedding]\ndevice = \"tpu\"").contains("embedding.device"));
+        assert!(err("[embedding]\nprecision = \"int4\"").contains("embedding.precision"));
         assert!(err("[embedding]\nbatch_size = 0").contains("greater than 0"));
         assert!(err("[embedding]\nmax_loaded_models = 0").contains("greater than 0"));
         let list = c.listing();
         let get = |n: &str| list.iter().find(|s| s.name == n).unwrap_or_else(|| panic!("{n}"));
         assert_eq!(get("embedding.device").value.as_deref(), Some("gpu"));
         assert_eq!(get("embedding.device").default.as_deref(), Some("cpu"));
+        assert_eq!(get("embedding.precision").value.as_deref(), Some("int8"));
+        assert_eq!(get("embedding.precision").default.as_deref(), Some("f32"));
         assert_eq!(get("embedding.batch_size").default.as_deref(), Some("32"));
     }
 

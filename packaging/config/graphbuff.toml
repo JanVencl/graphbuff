@@ -93,6 +93,11 @@ threads = 0
 max_loaded_models = 2
 # cpu, or gpu (needs a build with the `gpu` feature too).
 device = "cpu"
+# f32, f16 or int8: the precision of the models whose model.toml sets none. f16 and int8
+# take less memory and run faster where the hardware allows (int8: CPUs with AVX2 or
+# AVX-512 VNNI; f16: CPUs with AVX2, FMA and F16C, GPUs with f16 shaders), with vectors
+# a little different from f32's; elsewhere a model runs in f32 (with a warning).
+precision = "f32"
 
 [mcp]
 # The Model Context Protocol endpoint for AI agents (Claude, Cursor, ...): set an address to

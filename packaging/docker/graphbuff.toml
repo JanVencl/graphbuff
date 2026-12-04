@@ -87,6 +87,11 @@ batch_size = 32
 threads = 0
 # Models kept in memory at once; the least recently used one is unloaded.
 max_loaded_models = 2
+# f32, f16 or int8: the precision of the models whose model.toml sets none. f16 and int8
+# take less memory and run faster where the hardware allows (int8: CPUs with AVX2 or
+# AVX-512 VNNI; f16: CPUs with AVX2, FMA and F16C, GPUs with f16 shaders), with vectors
+# a little different from f32's; elsewhere a model runs in f32 (with a warning).
+precision = "f32"
 
 [mcp]
 # The Model Context Protocol endpoint for AI agents: set an address to turn it on; agents

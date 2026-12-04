@@ -131,6 +131,8 @@ def main():
                    help="whether the model makes shorter vectors too, and how (as its model card says)")
     p.add_argument("--rotary-scaling", type=float, metavar="FACTOR",
                    help="nomic-bert: rotary scaling factor for inputs past the trained length (2 for nomic-embed-text)")
+    p.add_argument("--precision", choices=("f32", "f16", "int8"),
+                   help="the precision the model runs in (model.toml's precision; default: the server's)")
     p.add_argument("--force", action="store_true", help="replace an existing model of that name")
     a = p.parse_args()
 
@@ -189,7 +191,8 @@ def main():
                     + (f"matryoshka = \"{mr}\"\n" if mr else "")
                     + (f"rotary_scaling = {a.rotary_scaling:g}\n" if a.rotary_scaling else "")
                     + ("sparse = true\n" if "sparse_linear" in heads else "")
-                    + ("multi_vector = true\n" if "colbert_linear" in heads else ""))
+                    + ("multi_vector = true\n" if "colbert_linear" in heads else "")
+                    + (f"precision = \"{a.precision}\"\n" if a.precision else ""))
         if os.path.exists(target):
             shutil.rmtree(target)
         os.replace(work, target)

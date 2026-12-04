@@ -109,7 +109,7 @@ fn models_next_to_the_config_file() {
         "is skipped: model.toml: unknown architecture `gpt`",
         "embedding models in ",
         "tiny (32 dimensions); default: tiny; device: cpu",
-        "loaded embedding model `tiny` (32 dimensions, 0.1 MiB of weights) in ",
+        "loaded embedding model `tiny` (32 dimensions, 0.1 MiB of weights, f32) in ",
     ] {
         assert!(log.contains(line), "{line:?} not in {log}");
     }
