@@ -16,7 +16,7 @@
 //!
 //! In an internal node, key `i` is the smallest key reachable through child `i + 1`.
 
-use super::pager::{PAGE_SIZE, PageKey, Pager};
+use super::pager::{PAGE_SIZE, PageKey, PageRead, Pager};
 use crate::{Error, Result};
 
 pub(crate) const INDEX_FILE: u8 = 3;
@@ -174,7 +174,7 @@ impl Node {
     }
 }
 
-fn read(p: &mut Pager, page: u64) -> Result<Node> {
+fn read(p: &mut impl PageRead, page: u64) -> Result<Node> {
     p.read(pk(page), |b| Node::decode(page, b))?
 }
 
@@ -421,7 +421,7 @@ impl Cursor {
     }
 
     /// Appends up to `max` further matching keys to `out`.
-    pub fn next_batch(&mut self, p: &mut Pager, max: usize, out: &mut Vec<Vec<u8>>) -> Result<()> {
+    pub fn next_batch(&mut self, p: &mut impl PageRead, max: usize, out: &mut Vec<Vec<u8>>) -> Result<()> {
         if self.done {
             return Ok(());
         }
@@ -465,13 +465,13 @@ impl Cursor {
 }
 
 /// Calls `f` for every key starting with `prefix`, in ascending order.
-pub(crate) fn scan_prefix(p: &mut Pager, root: u64, prefix: &[u8], f: impl FnMut(&[u8])) -> Result<()> {
+pub(crate) fn scan_prefix(p: &mut impl PageRead, root: u64, prefix: &[u8], f: impl FnMut(&[u8])) -> Result<()> {
     scan_range(p, root, prefix, successor(prefix).as_deref(), f)
 }
 
 /// Calls `f` for every key `k` with `start <= k < end` (`end` `None` = no upper end).
 pub(crate) fn scan_range(
-    p: &mut Pager,
+    p: &mut impl PageRead,
     root: u64,
     start: &[u8],
     end: Option<&[u8]>,
@@ -498,7 +498,7 @@ pub(crate) struct PageView {
 }
 
 /// Reads and decodes tree page `page`.
-pub(crate) fn view(p: &mut Pager, page: u64) -> Result<PageView> {
+pub(crate) fn view(p: &mut impl PageRead, page: u64) -> Result<PageView> {
     let n = read(p, page)?;
     Ok(PageView {
         leaf: n.leaf,
@@ -509,7 +509,7 @@ pub(crate) fn view(p: &mut Pager, page: u64) -> Result<PageView> {
 }
 
 /// The next page on the free list after free page `page`.
-pub(crate) fn free_next(p: &mut Pager, page: u64) -> Result<u64> {
+pub(crate) fn free_next(p: &mut impl PageRead, page: u64) -> Result<u64> {
     p.read(pk(page), |b| u64::from_le_bytes(b[0..8].try_into().unwrap()))
 }
 

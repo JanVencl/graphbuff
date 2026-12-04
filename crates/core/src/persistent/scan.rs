@@ -1,15 +1,18 @@
 //! Batched scans, the shared page cache and its locking, and adjacency walks.
 
+use std::cell::UnsafeCell;
+
 use super::*;
 
 /// Keys read from an index per lock of the page cache during a scan.
 pub(super) const SCAN_BATCH: usize = 512;
 
-/// A scan that reads in batches. Each batch locks the page cache only while `fill` runs,
-/// so the caller may make other reads (which lock it too) between items.
+/// A scan that reads in batches. Each batch holds the page cache (shared, see
+/// [`PageReader`]) only while `fill` runs, so the caller may make other reads between
+/// items.
 pub(super) struct Batched<'a, T, F> {
     pub(super) pager: &'a Shared,
-    /// The snapshot version read, if any (see [`Pager::read_at`]).
+    /// The snapshot version read, if any (see [`PageReader`]).
     pub(super) at: Option<u64>,
     /// Appends the next batch to the buffer; returns whether more batches may follow.
     pub(super) fill: F,
@@ -31,7 +34,7 @@ impl<'a, T, F> Batched<'a, T, F> {
     }
 }
 
-impl<T: Copy, F: FnMut(&mut Pager, &mut Vec<T>) -> Result<bool>> Iterator for Batched<'_, T, F> {
+impl<T: Copy, F: FnMut(&mut PageReader, &mut Vec<T>) -> Result<bool>> Iterator for Batched<'_, T, F> {
     type Item = Result<T>;
 
     fn next(&mut self) -> Option<Result<T>> {
@@ -45,7 +48,7 @@ impl<T: Copy, F: FnMut(&mut Pager, &mut Vec<T>) -> Result<bool>> Iterator for Ba
             }
             self.buf.clear();
             self.pos = 0;
-            let mut p = lock_at(self.pager, self.at);
+            let mut p = PageReader::new(self.pager, self.at);
             match (self.fill)(&mut p, &mut self.buf) {
                 Ok(more) => self.more = more,
                 Err(e) => {
@@ -57,68 +60,205 @@ impl<T: Copy, F: FnMut(&mut Pager, &mut Vec<T>) -> Result<bool>> Iterator for Ba
     }
 }
 
+/// Reader lock stripes of a [`Shared`] cache.
+const STRIPES: usize = 16;
+
+/// One stripe of the lock, on a cache line of its own so readers on different stripes do
+/// not contend.
+#[repr(align(128))]
+struct Stripe(RwLock<()>);
+
+thread_local! {
+    /// The stripe this thread's readers lock.
+    static STRIPE: usize = {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed) % STRIPES
+    };
+}
+
 /// The page cache of a store, shared with its snapshots.
+///
+/// The pager is guarded by a striped reader-writer lock: a reader holds one stripe
+/// shared ([`Shared::shared`], used by [`PageReader`]), so cache hits of concurrent
+/// queries proceed in parallel without contending on one lock word; exclusive access
+/// ([`Shared::exclusive`]) holds every stripe. It is taken to load a missing page (which
+/// may evict another), by the writer, and for commits, checkpoints and backups.
 pub(super) struct Shared {
-    pub(super) pager: Mutex<Pager>,
+    stripes: [Stripe; STRIPES],
+    pager: UnsafeCell<Pager>,
     /// Snapshot readers waiting for the lock.
     pub(super) waiting: AtomicUsize,
 }
 
+// SAFETY: the pager is only reached through `SharedGuard` (with a stripe held shared,
+// so no `ExclusiveGuard` exists) or `ExclusiveGuard` (with every stripe held
+// exclusively, so no other guard exists); `Pager` is `Send + Sync`.
+unsafe impl Sync for Shared {}
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<Pager>();
+};
+
 impl Shared {
-    pub(super) fn lock(&self) -> LockResult<MutexGuard<'_, Pager>> {
-        self.pager.lock()
+    pub(super) fn new(pager: Pager) -> Shared {
+        Shared {
+            stripes: std::array::from_fn(|_| Stripe(RwLock::new(()))),
+            pager: UnsafeCell::new(pager),
+            waiting: AtomicUsize::new(0),
+        }
+    }
+
+    /// The pager, held exclusively.
+    pub(super) fn exclusive(&self) -> ExclusiveGuard<'_> {
+        // Stripes are always locked in order, so two exclusive lockers cannot deadlock.
+        let guards = self.stripes.each_ref().map(|s| s.0.write().unwrap_or_else(|e| e.into_inner()));
+        ExclusiveGuard { shared: self, guards }
+    }
+
+    /// The pager, held shared.
+    pub(super) fn shared(&self) -> SharedGuard<'_> {
+        let s = &self.stripes[STRIPE.with(|s| *s)].0;
+        SharedGuard {
+            shared: self,
+            _guard: s.read().unwrap_or_else(|e| e.into_inner()),
+        }
     }
 
     /// Locks for the writer, first yielding once if snapshot readers are waiting: the
     /// lock is not fair, and a writer that locks once per change would otherwise keep it
     /// from them for a whole transaction.
-    pub(super) fn lock_for_write(&self) -> MutexGuard<'_, Pager> {
+    pub(super) fn lock_for_write(&self) -> ExclusiveGuard<'_> {
         if self.waiting.load(Ordering::Relaxed) > 0 {
             std::thread::yield_now();
         }
-        self.lock().unwrap_or_else(|e| e.into_inner())
+        self.exclusive()
     }
-}
 
-/// The pager, locked, reading at version `at` (see [`Pager::read_at`]) until unlocked.
-pub(super) struct AtGuard<'a>(MutexGuard<'a, Pager>);
+    /// The pager held shared for a reader at `at`, counted while it waits if it reads a
+    /// snapshot (only then: the count is shared by every reader).
+    fn shared_for(&self, at: Option<u64>) -> SharedGuard<'_> {
+        let s = &self.stripes[STRIPE.with(|s| *s)].0;
+        let guard = match s.try_read() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => self.waited(at, || s.read().unwrap_or_else(|e| e.into_inner())),
+        };
+        SharedGuard { shared: self, _guard: guard }
+    }
 
-pub(super) fn lock_at(pager: &Shared, at: Option<u64>) -> AtGuard<'_> {
-    let mut g = if at.is_some() {
-        pager.waiting.fetch_add(1, Ordering::Relaxed);
-        let g = pager.lock();
-        pager.waiting.fetch_sub(1, Ordering::Relaxed);
+    /// Runs `lock` counted as a waiting snapshot reader if `at` is set.
+    fn waited<G>(&self, at: Option<u64>, lock: impl FnOnce() -> G) -> G {
+        if at.is_none() {
+            return lock();
+        }
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let g = lock();
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
         g
-    } else {
-        pager.lock()
-    }
-    .unwrap_or_else(|e| e.into_inner());
-    g.read_at = at;
-    AtGuard(g)
-}
-
-impl Drop for AtGuard<'_> {
-    fn drop(&mut self) {
-        self.0.read_at = None;
     }
 }
 
-impl std::ops::Deref for AtGuard<'_> {
+/// The pager of a [`Shared`] cache, held shared.
+pub(super) struct SharedGuard<'a> {
+    shared: &'a Shared,
+    _guard: RwLockReadGuard<'a, ()>,
+}
+
+impl std::ops::Deref for SharedGuard<'_> {
     type Target = Pager;
 
     fn deref(&self) -> &Pager {
-        &self.0
+        // SAFETY: a stripe is held shared, so nothing holds the pager exclusively.
+        unsafe { &*self.shared.pager.get() }
     }
 }
 
-impl std::ops::DerefMut for AtGuard<'_> {
+/// The pager of a [`Shared`] cache, held exclusively.
+pub(super) struct ExclusiveGuard<'a> {
+    shared: &'a Shared,
+    guards: [RwLockWriteGuard<'a, ()>; STRIPES],
+}
+
+impl<'a> ExclusiveGuard<'a> {
+    /// Goes back to holding the pager shared, with no moment in between in which another
+    /// thread could hold it exclusively.
+    pub(super) fn downgrade(self) -> SharedGuard<'a> {
+        let i = STRIPE.with(|s| *s);
+        let ExclusiveGuard { shared, guards } = self;
+        let mut own = None;
+        for (j, g) in guards.into_iter().enumerate() {
+            if j == i {
+                own = Some(RwLockWriteGuard::downgrade(g));
+            }
+        }
+        SharedGuard {
+            shared,
+            _guard: own.expect("every stripe is held"),
+        }
+    }
+}
+
+impl std::ops::Deref for ExclusiveGuard<'_> {
+    type Target = Pager;
+
+    fn deref(&self) -> &Pager {
+        // SAFETY: every stripe is held exclusively, so no other guard exists.
+        unsafe { &*self.shared.pager.get() }
+    }
+}
+
+impl std::ops::DerefMut for ExclusiveGuard<'_> {
     fn deref_mut(&mut self) -> &mut Pager {
-        &mut self.0
+        // SAFETY: as for `deref`; `&mut self` keeps this the only reference.
+        unsafe { &mut *self.shared.pager.get() }
+    }
+}
+
+/// Reads pages of a [`Shared`] cache as of version `at` (`None` = the current state,
+/// including the open transaction's changes), holding the cache shared until dropped.
+///
+/// A cache hit is read under the shared lock. A miss releases it, loads the page with
+/// the lock held exclusively, and goes back to shared by downgrading, so the page cannot
+/// be evicted before it is read. Reads made at a version stay consistent across the
+/// release: a page a commit changes in between keeps its old image for registered
+/// snapshots, and the current state only changes under the store's writer, which is not
+/// reading at the same time.
+pub(super) struct PageReader<'a> {
+    shared: &'a Shared,
+    at: Option<u64>,
+    guard: Option<SharedGuard<'a>>,
+}
+
+impl<'a> PageReader<'a> {
+    pub(super) fn new(shared: &'a Shared, at: Option<u64>) -> PageReader<'a> {
+        PageReader { shared, at, guard: None }
+    }
+}
+
+impl PageRead for PageReader<'_> {
+    fn read<R>(&mut self, key: PageKey, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        let (shared, at) = (self.shared, self.at);
+        let guard = self
+            .guard
+            .take()
+            .unwrap_or_else(|| shared.shared_for(at));
+        if let Some(b) = guard.cached(key, at) {
+            let r = f(b);
+            self.guard = Some(guard);
+            return Ok(r);
+        }
+        drop(guard);
+        let mut w = shared.waited(at, || shared.exclusive());
+        w.load(key)?;
+        let guard = w.downgrade();
+        let r = f(guard.cached(key, at).expect("loaded above, and not evicted since"));
+        self.guard = Some(guard);
+        Ok(r)
     }
 }
 
 /// Live record ids of a record file, one page per batch.
-pub(super) fn record_scan(file: u8, size: usize, count: u64) -> impl FnMut(&mut Pager, &mut Vec<u64>) -> Result<bool> {
+pub(super) fn record_scan(file: u8, size: usize, count: u64) -> impl FnMut(&mut PageReader, &mut Vec<u64>) -> Result<bool> {
     let per = (PAGE_SIZE / size) as u64;
     let mut page = 0u64;
     move |p, out| {
@@ -142,7 +282,7 @@ pub(super) fn record_scan(file: u8, size: usize, count: u64) -> impl FnMut(&mut 
 }
 
 /// Nodes carrying a label, in id order, from the label index.
-pub(super) fn label_scan(root: u64, label: Token) -> impl FnMut(&mut Pager, &mut Vec<u64>) -> Result<bool> {
+pub(super) fn label_scan(root: u64, label: Token) -> impl FnMut(&mut PageReader, &mut Vec<u64>) -> Result<bool> {
     let mut cursor = btree::Cursor::new(root, &label.to_be_bytes());
     let mut keys = Vec::new();
     move |p, out| {
@@ -165,7 +305,7 @@ pub(super) fn adjacency_walk(
     node: NodeId,
     dir: Direction,
     wanted: Option<Vec<Token>>,
-) -> impl FnMut(&mut Pager, &mut Vec<Expansion>) -> Result<bool> + '_ {
+) -> impl FnMut(&mut PageReader, &mut Vec<Expansion>) -> Result<bool> + '_ {
     let want_out = matches!(dir, Direction::Outgoing | Direction::Both);
     let mut lists: Option<std::vec::IntoIter<(u64, bool)>> = None;
     let mut outgoing = true;

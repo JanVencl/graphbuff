@@ -2,13 +2,13 @@
 
 use super::*;
 
-/// Read access: the (locked) page cache and the metadata.
-pub(super) struct Rd<'a> {
-    pub(super) p: &'a mut Pager,
+/// Read access: the page cache (held by the writer, or a [`PageReader`]) and the metadata.
+pub(super) struct Rd<'a, P = Pager> {
+    pub(super) p: &'a mut P,
     pub(super) m: &'a Meta,
 }
 
-impl Rd<'_> {
+impl<P: PageRead> Rd<'_, P> {
     pub(super) fn node(&mut self, id: NodeId) -> Result<Option<NodeRec>> {
         if id.0 >= self.m.next_node {
             return Ok(None);
