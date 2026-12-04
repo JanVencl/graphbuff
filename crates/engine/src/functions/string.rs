@@ -15,7 +15,7 @@ pub(super) fn string_function(name: &str, args: &[Value]) -> Result<Option<Value
         "replace" => {
             arity(name, args, 3, 3)?;
             match (&args[0], &args[1], &args[2]) {
-                (Value::String(s), Value::String(from), Value::String(to)) => Value::String(s.replace(from.as_str(), to)),
+                (Value::String(s), Value::String(from), Value::String(to)) => Value::string(s.replace(from.as_ref(), to)),
                 _ if args.iter().any(Value::is_null) => Value::Null,
                 _ => return Err(Error::Type("replace() expects three strings".into())),
             }
@@ -30,8 +30,8 @@ pub(super) fn string_function(name: &str, args: &[Value]) -> Result<Option<Value
             };
             let start = int_arg(name, &args[1])?.max(0) as usize;
             let chars = s.chars().skip(start);
-            Value::String(match args.get(2) {
-                Some(len) => chars.take(int_arg(name, len)?.max(0) as usize).collect(),
+            Value::string(match args.get(2) {
+                Some(len) => chars.take(int_arg(name, len)?.max(0) as usize).collect::<String>(),
                 None => chars.collect(),
             })
         }
@@ -45,8 +45,8 @@ pub(super) fn string_function(name: &str, args: &[Value]) -> Result<Option<Value
             };
             let n = int_arg(name, &args[1])?.max(0) as usize;
             let count = s.chars().count();
-            Value::String(if name == "left" {
-                s.chars().take(n).collect()
+            Value::string(if name == "left" {
+                s.chars().take(n).collect::<String>()
             } else {
                 s.chars().skip(count.saturating_sub(n)).collect()
             })
@@ -55,7 +55,7 @@ pub(super) fn string_function(name: &str, args: &[Value]) -> Result<Option<Value
             arity(name, args, 2, 2)?;
             match (&args[0], &args[1]) {
                 (Value::String(s), Value::String(d)) => {
-                    Value::List(s.split(d.as_str()).map(|p| Value::String(p.to_string())).collect())
+                    Value::list(s.split(d.as_ref()).map(|p| Value::string(p.to_string())).collect())
                 }
                 _ if args.iter().any(Value::is_null) => Value::Null,
                 _ => return Err(Error::Type("split() expects two strings".into())),
@@ -84,7 +84,7 @@ pub(super) fn string_function(name: &str, args: &[Value]) -> Result<Option<Value
             match a0 {
                 Value::Null => Value::Null,
                 Value::String(s) if name == IS_NORMALIZED => Value::Bool(is_normalized(s, form)),
-                Value::String(s) => Value::String(normalize(s, form)),
+                Value::String(s) => Value::string(normalize(s, form)),
                 o if name == IS_NORMALIZED => {
                     return Err(Error::Type(format!("IS NORMALIZED does not accept {}", o.type_name())));
                 }
@@ -113,12 +113,12 @@ fn trim(name: &str, args: &[Value], start: bool, end: bool) -> Result<Value> {
         None => c.is_whitespace(),
         Some(set) => set.contains(&c),
     };
-    let mut out = s.as_str();
+    let mut out = s.as_ref();
     if start {
         out = out.trim_start_matches(strip);
     }
     if end {
         out = out.trim_end_matches(strip);
     }
-    Ok(Value::String(out.to_string()))
+    Ok(Value::string(out.to_string()))
 }

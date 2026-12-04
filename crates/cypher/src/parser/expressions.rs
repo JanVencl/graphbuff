@@ -297,7 +297,7 @@ impl Parser<'_> {
             }
             Tok::Str(s) => {
                 self.advance();
-                Ok(Expr::Literal(Value::String(s)))
+                Ok(Expr::Literal(Value::string(s)))
             }
             Tok::Param(p) => {
                 self.advance();

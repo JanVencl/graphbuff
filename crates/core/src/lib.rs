@@ -54,4 +54,4 @@ pub use store::{
 pub use spatial::{Crs, Point};
 pub use temporal::{Duration, Temporal, TemporalKind};
 pub use tz::Tz;
-pub use value::{NodeId, Path, RelId, Value, format_float, write_quoted};
+pub use value::{NodeId, Path, RelId, Value, format_float, take_items, write_quoted};

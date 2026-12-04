@@ -167,6 +167,31 @@ impl<P: PageRead> Rd<'_, P> {
         Ok(NodeData { labels, props })
     }
 
+    /// Property `key` of a node, decoding only that value.
+    pub(super) fn node_property(&mut self, rec: &NodeRec, key: Token) -> Result<Option<Value>> {
+        let bytes = self.blob(rec.blob)?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let what = format!("node blob {}", rec.blob);
+        let mut d = Decoder::new(&bytes, &what);
+        let n = d.len(4)?;
+        for _ in 0..n {
+            decode_token(&mut d, &self.m.labels)?;
+        }
+        decode_prop(&mut d, &self.m.keys, key)
+    }
+
+    /// Property `key` of a relationship, decoding only that value.
+    pub(super) fn rel_property(&mut self, rec: &RelRec, key: Token) -> Result<Option<Value>> {
+        let bytes = self.blob(rec.blob)?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let what = format!("relationship blob {}", rec.blob);
+        decode_prop(&mut Decoder::new(&bytes, &what), &self.m.keys, key)
+    }
+
     pub(super) fn rel_props(&mut self, rec: &RelRec) -> Result<Props> {
         let bytes = self.blob(rec.blob)?;
         if bytes.is_empty() {

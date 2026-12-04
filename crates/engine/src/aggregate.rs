@@ -270,7 +270,7 @@ impl Accumulator {
         }
         if let Acc::Percentile { values, ints, p, cont } = &mut self.acc {
             let name = if *cont { "percentileCont" } else { "percentileDisc" };
-            let Value::List(mut pair) = v else { unreachable!("planned as a pair") };
+            let Ok(mut pair) = v.into_list() else { unreachable!("planned as a pair") };
             let pct = pair.pop().unwrap_or_default();
             let value = pair.pop().unwrap_or_default();
             if value.is_null() {
@@ -397,7 +397,7 @@ impl Accumulator {
                 }
             }
             Acc::Min(v) | Acc::Max(v) => v.unwrap_or_default(),
-            Acc::Collect(items) => Value::List(items),
+            Acc::Collect(items) => Value::list(items),
             Acc::Percentile {
                 mut values,
                 ints,

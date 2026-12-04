@@ -2071,7 +2071,7 @@ fn show_functions_lists_every_builtin() {
     assert_eq!(r.columns, ["name", "category", "signature", "description", "aggregating", "isBuiltIn"]);
     assert!(r.rows.len() > 100, "{}", r.rows.len());
     let names: Vec<String> = r.rows.iter().map(|row| match &row[0] {
-        ResultValue::String(s) => s.clone(),
+        ResultValue::String(s) => s.as_ref().to_owned(),
         o => panic!("{o:?}"),
     }).collect();
     let mut sorted = names.clone();

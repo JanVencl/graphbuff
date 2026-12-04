@@ -51,7 +51,7 @@ fn names(db: &Database, url: &str) -> Result<Vec<String>, String> {
     Ok(r.rows
         .iter()
         .map(|row| match &row[0] {
-            ResultValue::String(s) => s.clone(),
+            ResultValue::String(s) => s.as_ref().to_owned(),
             o => panic!("{o:?}"),
         })
         .collect())

@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use graphbuff_core::{Error, Result, Temporal as T, Value, format_float};
+use graphbuff_core::{Error, Result, Temporal as T, Value, format_float, take_items};
 
 /// Cypher `=`: `None` means the result is `null`.
 pub fn cypher_eq(a: &Value, b: &Value) -> Option<bool> {
@@ -17,7 +17,7 @@ pub fn cypher_eq(a: &Value, b: &Value) -> Option<bool> {
                 return Some(false);
             }
             let mut unknown = false;
-            for (p, q) in x.iter().zip(y) {
+            for (p, q) in x.iter().zip(y.iter()) {
                 match cypher_eq(p, q) {
                     Some(false) => return Some(false),
                     None => unknown = true,
@@ -54,7 +54,7 @@ pub fn cypher_cmp(a: &Value, b: &Value) -> Option<Ordering> {
         (Bool(x), Bool(y)) => Some(x.cmp(y)),
         (Temporal(x), Temporal(y)) => x.cypher_cmp(y),
         (List(x), List(y)) => {
-            for (p, q) in x.iter().zip(y) {
+            for (p, q) in x.iter().zip(y.iter()) {
                 match cypher_cmp(p, q)? {
                     Ordering::Equal => continue,
                     o => return Some(o),
@@ -99,7 +99,7 @@ pub fn order_cmp(a: &Value, b: &Value) -> Ordering {
         (String(x), String(y)) => x.cmp(y),
         (Bool(x), Bool(y)) => x.cmp(y),
         (List(x), List(y)) => {
-            for (p, q) in x.iter().zip(y) {
+            for (p, q) in x.iter().zip(y.iter()) {
                 match order_cmp(p, q) {
                     Ordering::Equal => continue,
                     o => return o,
@@ -108,7 +108,7 @@ pub fn order_cmp(a: &Value, b: &Value) -> Ordering {
             x.len().cmp(&y.len())
         }
         (Map(x), Map(y)) => {
-            for ((ka, va), (kb, vb)) in x.iter().zip(y) {
+            for ((ka, va), (kb, vb)) in x.iter().zip(y.iter()) {
                 match ka.cmp(kb).then_with(|| order_cmp(va, vb)) {
                     Ordering::Equal => continue,
                     o => return o,
@@ -128,7 +128,7 @@ pub fn order_cmp(a: &Value, b: &Value) -> Ordering {
 /// String form used by `toString()` and string concatenation.
 pub fn to_plain_string(v: &Value) -> String {
     match v {
-        Value::String(s) => s.clone(),
+        Value::String(s) => s.as_ref().to_owned(),
         Value::Float(f) => format_float(*f),
         other => other.to_string(),
     }
@@ -146,6 +146,14 @@ fn overflow() -> Error {
     Error::Runtime("integer overflow".into())
 }
 
+/// `a` followed by `b`, as a string value.
+fn concat(a: &str, b: &str) -> Value {
+    let mut s = String::with_capacity(a.len() + b.len());
+    s.push_str(a);
+    s.push_str(b);
+    Value::string(s)
+}
+
 pub fn add(a: Value, b: Value) -> Result<Value> {
     use Value::*;
     Ok(match (a, b) {
@@ -157,21 +165,24 @@ pub fn add(a: Value, b: Value) -> Result<Value> {
         (a @ (Int(_) | Float(_)), b @ (Int(_) | Float(_))) => {
             Float(a.as_float().unwrap() + b.as_float().unwrap())
         }
-        (String(x), b @ (String(_) | Int(_) | Float(_) | Bool(_))) => {
-            String(x + &to_plain_string(&b))
+        (String(x), String(y)) => concat(&x, &y),
+        (String(x), b @ (Int(_) | Float(_) | Bool(_))) => concat(&x, &to_plain_string(&b)),
+        (a @ (Int(_) | Float(_) | Bool(_)), String(y)) => concat(&to_plain_string(&a), &y),
+        (List(x), List(y)) => {
+            let mut items = take_items(x);
+            items.extend(y.iter().cloned());
+            Value::list(items)
         }
-        (a @ (Int(_) | Float(_) | Bool(_)), String(y)) => String(to_plain_string(&a) + &y),
-        (List(mut x), List(y)) => {
-            x.extend(y);
-            List(x)
+        (List(x), b) => {
+            let mut items = take_items(x);
+            items.push(b);
+            Value::list(items)
         }
-        (List(mut x), b) => {
-            x.push(b);
-            List(x)
-        }
-        (a, List(mut y)) => {
-            y.insert(0, a);
-            List(y)
+        (a, List(y)) => {
+            let mut items = Vec::with_capacity(y.len() + 1);
+            items.push(a);
+            items.extend(take_items(y));
+            Value::list(items)
         }
         (a, b) => return Err(type_err("+", &a, &b)),
     })
@@ -249,14 +260,14 @@ mod tests {
         assert_eq!(
             cypher_eq(
                 &Value::from(vec![1i64, 2]),
-                &Value::List(vec![Value::Int(1), Value::Null])
+                &Value::list(vec![Value::Int(1), Value::Null])
             ),
             None
         );
         assert_eq!(
             cypher_eq(
                 &Value::from(vec![1i64, 2]),
-                &Value::List(vec![Value::Int(3), Value::Null])
+                &Value::list(vec![Value::Int(3), Value::Null])
             ),
             Some(false)
         );

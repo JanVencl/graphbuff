@@ -35,7 +35,7 @@ impl Users {
             };
             let id = match id {
                 ResultValue::Null => None,
-                ResultValue::String(id) => Some(id.clone()),
+                ResultValue::String(id) => Some(id.as_ref().to_owned()),
                 other => return Err(bad(format!("invalid account id {other:?} of `{name}`"))),
             };
             check_name(name).map_err(|_| bad(format!("invalid user name `{name}`")))?;
@@ -71,7 +71,7 @@ impl Users {
                 }
                 other => return Err(bad(format!("invalid database roles {other:?} of `{name}`"))),
             }
-            if accounts.insert(name.clone(), Account { id, password, roles, databases }).is_some() {
+            if accounts.insert(name.to_string(), Account { id, password, roles, databases }).is_some() {
                 return Err(bad(format!("duplicate user `{name}`")));
             }
         }
@@ -140,7 +140,7 @@ pub(super) fn load_tokens(db: &Database<BoxedStore>) -> Result<BTreeMap<String, 
 
 /// An API token as the properties of its node.
 pub(super) fn token_record(t: &ApiToken) -> Value {
-    let s = |v: &str| Value::String(v.to_string());
+    let s = |v: &str| Value::string(v.to_string());
     let time = |v: Option<i64>| v.map_or(Value::Null, Value::Int);
     let fields = [
         ("id", s(&t.info.id)),
@@ -149,14 +149,14 @@ pub(super) fn token_record(t: &ApiToken) -> Value {
         ("user", s(&t.info.user)),
         ("accountId", s(&t.account)),
         ("access", s(t.info.access.name())),
-        ("databases", Value::List(t.info.databases.iter().map(|d| s(d)).collect())),
+        ("databases", Value::list(t.info.databases.iter().map(|d| s(d)).collect())),
         ("created", Value::Int(t.info.created)),
         ("expires", time(t.info.expires)),
         ("lastUsed", time(t.info.last_used)),
         ("client", t.info.client.as_deref().map_or(Value::Null, s)),
         ("audience", t.info.audience.as_deref().map_or(Value::Null, s)),
     ];
-    Value::Map(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    Value::map(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }
 
 /// The OAuth grants in the system database, by family.
@@ -210,22 +210,22 @@ pub(super) fn load_grants(db: &Database<BoxedStore>) -> Result<BTreeMap<String, 
 
 /// An OAuth grant as the properties of its node.
 pub(super) fn grant_record(g: &Grant) -> Value {
-    let s = |v: &str| Value::String(v.to_string());
+    let s = |v: &str| Value::string(v.to_string());
     let fields = [
         ("family", s(&g.family)),
         ("user", s(&g.user)),
         ("accountId", s(&g.account)),
         ("client", s(&g.client)),
         ("access", s(g.access.name())),
-        ("databases", Value::List(g.databases.iter().map(|d| s(d)).collect())),
+        ("databases", Value::list(g.databases.iter().map(|d| s(d)).collect())),
         ("audience", s(&g.audience)),
         ("created", Value::Int(g.created)),
         ("hash", s(&crypto::hex(&g.hash))),
-        ("usedHashes", Value::List(g.used.iter().map(|h| s(&crypto::hex(h))).collect())),
+        ("usedHashes", Value::list(g.used.iter().map(|h| s(&crypto::hex(h))).collect())),
         ("expires", Value::Int(g.expires)),
         ("token", s(&g.token)),
     ];
-    Value::Map(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    Value::map(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }
 
 /// Writes the difference between `old` and `new` to the system database, in one
@@ -233,18 +233,18 @@ pub(super) fn grant_record(g: &Grant) -> Value {
 /// and changed ones are written.
 pub(super) fn save_system(db: &Database<BoxedStore>, old: &Data, new: &Data) -> Result<()> {
     let drop_tokens: Vec<Value> =
-        old.tokens.keys().filter(|id| !new.tokens.contains_key(*id)).map(|id| Value::String(id.clone())).collect();
+        old.tokens.keys().filter(|id| !new.tokens.contains_key(*id)).map(|id| Value::string(id.clone())).collect();
     let tokens: Vec<Value> =
         new.tokens.iter().filter(|(id, t)| old.tokens.get(*id) != Some(*t)).map(|(_, t)| token_record(t)).collect();
     let drop_grants: Vec<Value> =
-        old.grants.keys().filter(|id| !new.grants.contains_key(*id)).map(|id| Value::String(id.clone())).collect();
+        old.grants.keys().filter(|id| !new.grants.contains_key(*id)).map(|id| Value::string(id.clone())).collect();
     let grants: Vec<Value> =
         new.grants.iter().filter(|(id, g)| old.grants.get(*id) != Some(*g)).map(|(_, g)| grant_record(g)).collect();
     let (old, new) = (&old.accounts, &new.accounts);
     let remove: Vec<Value> = old
         .keys()
         .filter(|name| !new.contains_key(*name))
-        .map(|name| Value::String(name.clone()))
+        .map(|name| Value::string(name.clone()))
         .collect();
     let upsert: Vec<Value> = new
         .iter()
@@ -253,20 +253,20 @@ pub(super) fn save_system(db: &Database<BoxedStore>, old: &Data, new: &Data) -> 
                 .is_none_or(|o| o.id != a.id || o.roles != a.roles || o.databases != a.databases || o.password != a.password)
         })
         .map(|(name, a)| {
-            Value::Map(BTreeMap::from([
-                ("name".to_string(), Value::String(name.clone())),
-                ("accountId".to_string(), a.id.clone().map_or(Value::Null, Value::String)),
-                ("password".to_string(), Value::String(a.password.encode())),
+            Value::map(BTreeMap::from([
+                ("name".to_string(), Value::string(name.clone())),
+                ("accountId".to_string(), a.id.clone().map_or(Value::Null, Value::from)),
+                ("password".to_string(), Value::string(a.password.encode())),
                 (
                     "roles".to_string(),
-                    Value::List(a.roles.iter().map(|r| Value::String(r.name().into())).collect()),
+                    Value::list(a.roles.iter().map(|r| Value::String(r.name().into())).collect()),
                 ),
                 (
                     "databaseRoles".to_string(),
-                    Value::List(
+                    Value::list(
                         a.databases
                             .iter()
-                            .flat_map(|(db, roles)| roles.iter().map(move |r| Value::String(format!("{}:{db}", r.name()))))
+                            .flat_map(|(db, roles)| roles.iter().map(move |r| Value::string(format!("{}:{db}", r.name()))))
                             .collect(),
                     ),
                 ),
@@ -298,12 +298,12 @@ pub(super) fn save_system(db: &Database<BoxedStore>, old: &Data, new: &Data) -> 
          FOREACH (t IN $tokens | MERGE (k:ApiToken {id: t.id}) SET k = t) \
          FOREACH (g IN $grants | MERGE (k:OAuthGrant {family: g.family}) SET k = g)",
         &BTreeMap::from([
-            ("remove".to_string(), Value::List(remove)),
-            ("upsert".to_string(), Value::List(upsert)),
-            ("dropTokens".to_string(), Value::List(drop_tokens)),
-            ("tokens".to_string(), Value::List(tokens)),
-            ("dropGrants".to_string(), Value::List(drop_grants)),
-            ("grants".to_string(), Value::List(grants)),
+            ("remove".to_string(), Value::list(remove)),
+            ("upsert".to_string(), Value::list(upsert)),
+            ("dropTokens".to_string(), Value::list(drop_tokens)),
+            ("tokens".to_string(), Value::list(tokens)),
+            ("dropGrants".to_string(), Value::list(drop_grants)),
+            ("grants".to_string(), Value::list(grants)),
         ]),
     )
     .map_err(|e| Error::Storage(format!("saving the accounts in the system database: {e}")))?;

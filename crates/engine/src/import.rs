@@ -266,7 +266,7 @@ fn column(field: &str, nodes: bool, at: &str) -> Result<Column> {
 fn parse_scalar(text: &str, col: &PropCol) -> std::result::Result<Value, String> {
     let t = text.trim();
     match col.ty {
-        Scalar::String => Ok(Value::String(text.to_string())),
+        Scalar::String => Ok(Value::string(text.to_string())),
         Scalar::Int => t.parse::<i64>().map(Value::Int).map_err(|_| format!("`{t}` is not an integer")),
         Scalar::Float => t.parse::<f64>().map(Value::Float).map_err(|_| format!("`{t}` is not a number")),
         Scalar::Bool => match t.to_ascii_lowercase().as_str() {
@@ -281,7 +281,7 @@ fn parse_scalar(text: &str, col: &PropCol) -> std::result::Result<Value, String>
                 && !map.contains_key("crs")
                 && !map.contains_key("srid")
             {
-                map.insert("crs".into(), Value::String(crs.clone()));
+                map.insert("crs".into(), Value::string(crs.clone()));
             }
             match Point::from_map(&map) {
                 Ok(Some(p)) => Ok(Value::Point(p)),
@@ -306,13 +306,13 @@ fn parse_map(text: &str) -> std::result::Result<BTreeMap<String, Value>, String>
             .and_then(|s| s.strip_suffix('\''))
             .or_else(|| v.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
         {
-            Value::String(s.to_string())
+            Value::string(s.to_string())
         } else if let Ok(i) = v.parse::<i64>() {
             Value::Int(i)
         } else if let Ok(f) = v.parse::<f64>() {
             Value::Float(f)
         } else {
-            Value::String(v.to_string())
+            Value::string(v.to_string())
         };
         map.insert(k, value);
     }
@@ -330,7 +330,7 @@ fn field_value(field: &Field, col: &PropCol, array_delimiter: char) -> std::resu
             .split(array_delimiter)
             .map(|item| parse_scalar(item, col))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        return Ok(Some(Value::List(items)));
+        return Ok(Some(Value::list(items)));
     }
     let v = parse_scalar(text, col)?;
     Ok((!v.is_null()).then_some(v))
@@ -433,7 +433,7 @@ pub fn import_csv(loader: &mut BulkLoader, opts: &ImportOptions) -> Result<Impor
                         let key = id_key(&field.0, opts.id_type, &at)?;
                         if let Some(p) = prop {
                             let v = match opts.id_type {
-                                IdType::String => Value::String(field.0.clone()),
+                                IdType::String => Value::string(field.0.clone()),
                                 IdType::Integer => Value::Int(key.parse().expect("checked by id_key")),
                             };
                             props.insert(p.clone(), v);

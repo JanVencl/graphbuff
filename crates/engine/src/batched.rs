@@ -128,14 +128,14 @@ fn count(db_eval: &dyn Fn(&Expr) -> Result<Value>, e: &Expr, what: &str) -> Resu
 
 /// The status map `REPORT STATUS AS var` gives each row.
 fn status(started: bool, committed: bool, transaction: Option<usize>, error: Option<String>) -> Value {
-    Value::Map(BTreeMap::from([
+    Value::map(BTreeMap::from([
         ("started".to_string(), Value::Bool(started)),
         ("committed".to_string(), Value::Bool(committed)),
         (
             "transactionId".to_string(),
-            transaction.map_or(Value::Null, |n| Value::String(format!("graphbuff-transaction-{n}"))),
+            transaction.map_or(Value::Null, |n| Value::string(format!("graphbuff-transaction-{n}"))),
         ),
-        ("errorMessage".to_string(), error.map_or(Value::Null, Value::String)),
+        ("errorMessage".to_string(), error.map_or(Value::Null, Value::from)),
     ]))
 }
 
@@ -180,7 +180,7 @@ impl Batches<'_> {
         }
         self.started += 1;
         let mut params = params.clone();
-        params.insert(ROWS.into(), Value::List(batch.iter().cloned().map(Value::List).collect()));
+        params.insert(ROWS.into(), Value::list(batch.iter().cloned().map(Value::list).collect()));
         match db.commit_batch(&self.inner, &params, interrupt.clone()) {
             Ok((rows, stats)) => {
                 add_stats(&mut self.stats, &stats);
@@ -436,7 +436,7 @@ impl<S: GraphStore> Database<S> {
             q.extend(after.iter().cloned());
             let q = single(q);
             let mut params = params.clone();
-            params.insert(ROWS.into(), Value::List(batches.rows.into_iter().map(Value::List).collect()));
+            params.insert(ROWS.into(), Value::list(batches.rows.into_iter().map(Value::list).collect()));
             self.view(|store| {
                 let mut ex = self.executor(StoreRef::Read(store), &params);
                 ex.interrupt = interrupt.clone();

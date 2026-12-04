@@ -235,7 +235,7 @@ impl VectorSearch {
             (Test::In, Value::Null) => Predicate::one_of(c.column, Vec::new()),
             (Test::In, Value::List(items)) => match items.iter().find(|v| !scalar(v)) {
                 Some(v) => return wrong(v),
-                None => Predicate::one_of(c.column, items),
+                None => Predicate::one_of(c.column, graphbuff_core::take_items(items)),
             },
             (Test::In, v) => {
                 return Err(Error::Type(format!("SEARCH: IN needs a list, not a {}", v.type_name())));

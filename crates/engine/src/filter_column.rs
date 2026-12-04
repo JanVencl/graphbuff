@@ -363,7 +363,7 @@ mod tests {
     #[test]
     fn predicates_are_cypher_comparisons() {
         let samples = samples();
-        let lists = || samples.iter().cloned().chain([Value::Null, Value::List(vec![Value::Int(1)])]);
+        let lists = || samples.iter().cloned().chain([Value::Null, Value::list(vec![Value::Int(1)])]);
         for with in lists() {
             let equal = Predicate::equal(0, with.clone());
             for v in samples.iter().chain([&Value::Null]) {
@@ -423,7 +423,7 @@ mod tests {
     #[test]
     fn only_scalars_are_kept() {
         assert_eq!(filter_value(Some(Value::Int(3))), Value::Int(3));
-        assert_eq!(filter_value(Some(Value::List(vec![Value::Int(3)]))), Value::Null);
+        assert_eq!(filter_value(Some(Value::list(vec![Value::Int(3)]))), Value::Null);
         assert_eq!(filter_value(None), Value::Null);
     }
 }

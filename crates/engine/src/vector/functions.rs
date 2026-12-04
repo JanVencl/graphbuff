@@ -64,13 +64,13 @@ fn sparse_score(args: &[Value]) -> Result<Value> {
             (Value::Null, _) | (_, Value::Null) => None,
             (Value::List(t), Value::List(w)) if t.len() == w.len() => {
                 let mut m = std::collections::BTreeMap::new();
-                for (t, w) in t.iter().zip(w) {
+                for (t, w) in t.iter().zip(w.iter()) {
                     let Value::String(t) = t else {
                         return Err(Error::Type(format!("{NAME}(): tokens must be strings, not {}", t.type_name())));
                     };
-                    m.insert(t.clone(), w.clone());
+                    m.insert(t.to_string(), w.clone());
                 }
-                weights(&Value::Map(m))?
+                weights(&Value::map(m))?
             }
             (Value::List(t), Value::List(w)) => {
                 return Err(Error::Semantic(format!("{NAME}(): {} tokens but {} weights", t.len(), w.len())));

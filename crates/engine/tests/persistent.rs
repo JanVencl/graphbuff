@@ -167,10 +167,10 @@ fn value_pool() -> Vec<Value> {
         Value::Float(2.5),
         Value::String("a".into()),
         Value::String("b".into()),
-        Value::String("x".repeat(300)),
-        Value::String(format!("{}y", "x".repeat(300))),
-        Value::String("z".repeat(1000)),
-        Value::List(vec![Value::Int(1), Value::Int(2)]),
+        Value::string("x".repeat(300)),
+        Value::string(format!("{}y", "x".repeat(300))),
+        Value::string("z".repeat(1000)),
+        Value::list(vec![Value::Int(1), Value::Int(2)]),
         Value::Bool(true),
     ]
 }
@@ -330,8 +330,8 @@ fn test_ranges() -> Vec<ValueRange> {
         ValueRange::Between { lower: Unbounded, upper: Included(Value::Float(1.0)) },
         ValueRange::Between { lower: Included(Value::Int(3)), upper: Included(Value::Int(1)) },
         ValueRange::Between { lower: Included("a".into()), upper: Excluded("y".into()) },
-        ValueRange::Between { lower: Excluded(Value::String(long.clone())), upper: Unbounded },
-        ValueRange::Between { lower: Unbounded, upper: Included(Value::String(long.clone())) },
+        ValueRange::Between { lower: Excluded(Value::string(long.clone())), upper: Unbounded },
+        ValueRange::Between { lower: Unbounded, upper: Included(Value::string(long.clone())) },
         ValueRange::Between { lower: Included(Value::Int(1)), upper: Included("b".into()) },
         ValueRange::Prefix("x".into()),
         ValueRange::Prefix(format!("{long}y")),
@@ -442,7 +442,7 @@ fn random_op(rng: &mut Rng, pool: &[Value], mem: &mut MemoryGraph, disk: &mut Pe
             let v = if rng.chance(20) {
                 Value::Null
             } else if rng.chance(5) {
-                Value::Map(BTreeMap::new())
+                Value::map(BTreeMap::new())
             } else {
                 pool[rng.below(pool.len() as u64) as usize].clone()
             };

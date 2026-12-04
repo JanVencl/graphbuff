@@ -191,9 +191,9 @@ pub fn to_value(j: Json) -> Value {
         Json::Bool(b) => Value::Bool(b),
         Json::Int(i) => Value::Int(i),
         Json::Float(f) => Value::Float(f),
-        Json::String(s) => Value::String(s),
-        Json::Array(items) => Value::List(items.into_iter().map(to_value).collect()),
-        Json::Object(m) => Value::Map(m.into_iter().map(|(k, v)| (k, to_value(v))).collect()),
+        Json::String(s) => Value::string(s),
+        Json::Array(items) => Value::list(items.into_iter().map(to_value).collect()),
+        Json::Object(m) => Value::map(m.into_iter().map(|(k, v)| (k, to_value(v))).collect()),
     }
 }
 

@@ -31,7 +31,7 @@ pub(super) fn scalar_function(name: &str, args: &[Value]) -> Result<Option<Value
             let kind = &name[2..name.len() - 4];
             match list_arg(name, a0)? {
                 None => Value::Null,
-                Some(l) => Value::List(l.iter().map(|v| convert(kind, v)).collect()),
+                Some(l) => Value::list(l.iter().map(|v| convert(kind, v)).collect()),
             }
         }
         "nullif" => {
@@ -40,11 +40,11 @@ pub(super) fn scalar_function(name: &str, args: &[Value]) -> Result<Option<Value
         }
         "valuetype" => {
             arity(name, args, 1, 1)?;
-            Value::String(value_type(a0))
+            Value::string(value_type(a0))
         }
         "randomuuid" => {
             arity(name, args, 0, 0)?;
-            Value::String(random_uuid())
+            Value::string(random_uuid())
         }
         "timestamp" => Value::Int(graphbuff_core::clock::unix_time().map(|d| d.as_millis() as i64).unwrap_or(0)),
         _ => return Ok(None),
@@ -85,7 +85,8 @@ fn convert(kind: &str, v: &Value) -> Value {
         ("boolean", Value::Int(i)) => Value::Bool(*i != 0),
         ("boolean", Value::String(s)) if s.trim().eq_ignore_ascii_case("true") => Value::Bool(true),
         ("boolean", Value::String(s)) if s.trim().eq_ignore_ascii_case("false") => Value::Bool(false),
-        ("string", v) if accepts("string", v) => Value::String(to_plain_string(v)),
+        ("string", Value::String(_)) => v.clone(),
+        ("string", v) if accepts("string", v) => Value::string(to_plain_string(v)),
         _ => Value::Null,
     }
 }

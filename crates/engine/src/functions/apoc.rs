@@ -35,9 +35,9 @@ pub(super) fn apoc_function(name: &str, args: &[Value]) -> Result<Option<Value>>
             let Some(l) = list_arg(name, a0)? else {
                 return Ok(Some(Value::Null));
             };
-            let it = l.into_iter().filter(|v| !v.is_null());
-            let pick = if name == "apoc.coll.min" { it.min_by(order_cmp) } else { it.max_by(order_cmp) };
-            pick.unwrap_or(Value::Null)
+            let it = l.iter().filter(|v| !v.is_null());
+            let pick = if name == "apoc.coll.min" { it.min_by(|a, b| order_cmp(a, b)) } else { it.max_by(|a, b| order_cmp(a, b)) };
+            pick.cloned().unwrap_or(Value::Null)
         }
         "apoc.coll.toset" => {
             arity(name, args, 1, 1)?;
@@ -46,19 +46,20 @@ pub(super) fn apoc_function(name: &str, args: &[Value]) -> Result<Option<Value>>
             };
             let mut out: Vec<Value> = Vec::new();
             for v in l {
-                if !out.iter().any(|o| o == &v) {
-                    out.push(v);
+                if !out.iter().any(|o| o == v) {
+                    out.push(v.clone());
                 }
             }
-            Value::List(out)
+            Value::list(out)
         }
         "apoc.coll.sort" => {
             arity(name, args, 1, 1)?;
-            let Some(mut l) = list_arg(name, a0)? else {
+            let Some(l) = list_arg(name, a0)? else {
                 return Ok(Some(Value::Null));
             };
+            let mut l = l.to_vec();
             l.sort_by(order_cmp);
-            Value::List(l)
+            Value::list(l)
         }
         "apoc.coll.flatten" => {
             arity(name, args, 1, 2)?;
@@ -66,8 +67,8 @@ pub(super) fn apoc_function(name: &str, args: &[Value]) -> Result<Option<Value>>
             fn flatten(l: Vec<Value>, deep: bool, out: &mut Vec<Value>) {
                 for v in l {
                     match v {
-                        Value::List(inner) if deep => flatten(inner, deep, out),
-                        Value::List(inner) => out.extend(inner),
+                        Value::List(inner) if deep => flatten(graphbuff_core::take_items(inner), deep, out),
+                        Value::List(inner) => out.extend(graphbuff_core::take_items(inner)),
                         v => out.push(v),
                     }
                 }
@@ -76,8 +77,8 @@ pub(super) fn apoc_function(name: &str, args: &[Value]) -> Result<Option<Value>>
                 return Ok(Some(Value::Null));
             };
             let mut out = Vec::new();
-            flatten(l, deep, &mut out);
-            Value::List(out)
+            flatten(l.to_vec(), deep, &mut out);
+            Value::list(out)
         }
         "apoc.coll.contains" | "apoc.coll.indexof" => {
             arity(name, args, 2, 2)?;
@@ -100,11 +101,11 @@ pub(super) fn apoc_function(name: &str, args: &[Value]) -> Result<Option<Value>>
                 .iter()
                 .filter(|v| !v.is_null())
                 .map(|v| match v {
-                    Value::String(s) => Ok(s.clone()),
+                    Value::String(s) => Ok(s.as_ref().to_owned()),
                     o => Err(wrong_type(name, o)),
                 })
                 .collect::<Result<_>>()?;
-            Value::String(parts.join(sep))
+            Value::string(parts.join(sep))
         }
         "apoc.map.merge" => {
             arity(name, args, 2, 2)?;
@@ -112,11 +113,11 @@ pub(super) fn apoc_function(name: &str, args: &[Value]) -> Result<Option<Value>>
             for a in args {
                 match a {
                     Value::Null => {}
-                    Value::Map(m) => out.extend(m.clone()),
+                    Value::Map(m) => out.extend(m.iter().map(|(k, v)| (k.clone(), v.clone()))),
                     o => return Err(wrong_type(name, o)),
                 }
             }
-            Value::Map(out)
+            Value::map(out)
         }
         "apoc.map.frompairs" => {
             arity(name, args, 1, 1)?;
@@ -128,7 +129,7 @@ pub(super) fn apoc_function(name: &str, args: &[Value]) -> Result<Option<Value>>
                 match pair {
                     Value::List(kv) if kv.len() == 2 => match &kv[0] {
                         Value::String(k) => {
-                            out.insert(k.clone(), kv[1].clone());
+                            out.insert(k.to_string(), kv[1].clone());
                         }
                         o => return Err(wrong_type(name, o)),
                     },
@@ -140,7 +141,7 @@ pub(super) fn apoc_function(name: &str, args: &[Value]) -> Result<Option<Value>>
                     }
                 }
             }
-            Value::Map(out)
+            Value::map(out)
         }
         n if n.starts_with("apoc.") => {
             return Err(Error::Unsupported(format!(

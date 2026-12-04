@@ -87,8 +87,8 @@ fn check_chunks(dir: &Path, name: &str) {
         assert!(fit + specials <= max, "{name}: fit {fit}");
         for (size, overlap) in [(fit, 0), (fit / 2, fit / 8)] {
             let params = [
-                ("t".to_string(), graphbuff::Value::String(text.clone())),
-                ("o".to_string(), graphbuff::Value::Map([
+                ("t".to_string(), graphbuff::Value::string(text.clone())),
+                ("o".to_string(), graphbuff::Value::map([
                     ("task".to_string(), graphbuff::Value::String(task.into())),
                     ("size".to_string(), graphbuff::Value::Int(size as i64)),
                     ("overlap".to_string(), graphbuff::Value::Int(overlap as i64)),
@@ -107,7 +107,7 @@ fn check_chunks(dir: &Path, name: &str) {
                 assert_eq!(ids.len(), specials + (max - specials - own.fit) + own.spans.len(), "{name}: prefix, text and specials add up");
                 pieces.push(piece.clone());
             }
-            let refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
+            let refs: Vec<&str> = pieces.iter().map(|p| &**p).collect();
             let want = e.embed(None, &refs, &opts, &no_interrupt).unwrap();
             for (i, w) in want.iter().enumerate() {
                 let Some(ResultValue::List(v)) = r.get(i, "vector") else { panic!() };

@@ -1355,7 +1355,7 @@ impl DatabaseManager {
                 })
                 .collect::<Result<_>>()?,
             Expr::Param(p) => match lookup(p)? {
-                Value::Map(m) => m,
+                Value::Map(m) => Arc::unwrap_or_clone(m),
                 other => {
                     return Err(Error::Type(format!(
                         "OPTIONS must be a map, got {}",
@@ -1620,7 +1620,7 @@ impl<'m> Session<'m> {
                     .aliases()
                     .into_iter()
                     .filter(|(a, _)| wanted.as_ref().is_none_or(|w| w == a))
-                    .map(|(a, t)| vec![ResultValue::String(a), ResultValue::String(t)])
+                    .map(|(a, t)| vec![ResultValue::String(a.into()), ResultValue::String(t.into())])
                     .collect();
                 Ok(QueryResult {
                     columns: vec!["name".into(), "database".into()],
@@ -1645,14 +1645,14 @@ impl<'m> Session<'m> {
                     })
                     .map(|d| {
                         vec![
-                            ResultValue::String(d.name.clone()),
+                            ResultValue::String(d.name.as_str().into()),
                             ResultValue::String(d.storage.name().into()),
                             ResultValue::Bool(d.default),
                             ResultValue::Bool(d.name == self.current),
                             ResultValue::Int(d.nodes as i64),
                             ResultValue::Int(d.relationships as i64),
                             ResultValue::String(if d.read_only { "read-only" } else { "read-write" }.into()),
-                            ResultValue::List(d.aliases.iter().cloned().map(ResultValue::String).collect()),
+                            ResultValue::List(d.aliases.iter().map(|a| ResultValue::String(a.as_str().into())).collect()),
                         ]
                     })
                     .collect();
@@ -1699,7 +1699,7 @@ fn resolve(name: &DbName, params: &BTreeMap<String, Value>) -> Result<String> {
     match name {
         DbName::Name(n) => Ok(n.clone()),
         DbName::Param(p) => match params.get(p) {
-            Some(Value::String(s)) => Ok(s.clone()),
+            Some(Value::String(s)) => Ok(s.as_ref().to_owned()),
             Some(v) => Err(Error::Type(format!(
                 "database name parameter ${p} must be a string, got {}",
                 v.type_name()

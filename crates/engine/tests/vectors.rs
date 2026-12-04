@@ -236,12 +236,12 @@ fn bad_vector_index_options() {
     // Parameters and the index provider are accepted.
     let params = [(
         "o".to_string(),
-        graphbuff::Value::Map(
+        graphbuff::Value::map(
             [
                 ("indexProvider".to_string(), graphbuff::Value::String("vector-2.0".into())),
                 (
                     "indexConfig".to_string(),
-                    graphbuff::Value::Map([("vector.dimensions".to_string(), graphbuff::Value::Int(8))].into()),
+                    graphbuff::Value::map([("vector.dimensions".to_string(), graphbuff::Value::Int(8))].into()),
                 ),
             ]
             .into(),

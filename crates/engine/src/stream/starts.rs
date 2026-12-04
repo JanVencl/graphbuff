@@ -160,7 +160,7 @@ pub(super) fn seek_ids(
         };
         let values = match (src.kind, v) {
             (SeekKind::Eq, v) => vec![v],
-            (SeekKind::In, Value::List(items)) => items,
+            (SeekKind::In, Value::List(items)) => graphbuff_core::take_items(items),
             (SeekKind::In, Value::Null) => Vec::new(),
             (SeekKind::In, _) => continue,
             (SeekKind::StartsWith | SeekKind::EndsWith | SeekKind::Contains, Value::Null) => {
@@ -168,7 +168,7 @@ pub(super) fn seek_ids(
                 continue;
             }
             (SeekKind::StartsWith, Value::String(p)) => {
-                let range = ValueRange::Prefix(p.clone());
+                let range = ValueRange::Prefix(p.to_string());
                 if let Some(ids) = store.schema_index_range(entity, &src.label, &src.key, &range)? {
                     consider(ids);
                 } else if let Some(ids) = text_seek(ex, entity, &src.label, &src.key, TextMatch::StartsWith, &p)? {
@@ -290,7 +290,7 @@ pub(super) fn point_seek(
         return Ok(None);
     };
     let Value::List(items) = value else { return Ok(None) };
-    let [a, b] = items.as_slice() else { return Ok(None) };
+    let [a, b] = &items[..] else { return Ok(None) };
     let key = [key.to_string()];
     let Some(def) = accel
         .snapshot

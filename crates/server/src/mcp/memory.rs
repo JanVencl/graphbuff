@@ -169,13 +169,13 @@ fn relations(v: Option<&Json>) -> Result<Vec<Value>, String> {
                 return Err(format!("unknown field `{k}` in a relation (from, type, to)"));
             }
             let get = |k: &str| name(r.get(k).unwrap_or(&Json::Null), &format!("a relation's `{k}`"));
-            Ok(map([("from", Value::String(get("from")?)), ("type", Value::String(get("type")?)), ("to", Value::String(get("to")?))]))
+            Ok(map([("from", Value::string(get("from")?)), ("type", Value::string(get("type")?)), ("to", Value::string(get("to")?))]))
         })
         .collect()
 }
 
 fn map<const N: usize>(pairs: [(&str, Value); N]) -> Value {
-    Value::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    Value::map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }
 
 /// Runs `statements` (query, parameters) in one transaction on the memory database, as
@@ -226,14 +226,14 @@ pub(crate) fn remember(i: &Input) -> Output {
             let n = name(ent.get("name").unwrap_or(&Json::Null), "an entity's `name`").map_err(e)?;
             let ty = match ent.get("type") {
                 None | Some(Json::Null) => Value::Null,
-                Some(t) => Value::String(name(t, "an entity's `type`").map_err(e)?),
+                Some(t) => Value::string(name(t, "an entity's `type`").map_err(e)?),
             };
             let obs = texts(ent.get("observations"), "an entity's `observations`").map_err(e)?;
             count += 1 + obs.len();
             entities.push(map([
-                ("name", Value::String(n)),
+                ("name", Value::string(n)),
                 ("type", ty),
-                ("observations", Value::List(obs.into_iter().map(Value::String).collect())),
+                ("observations", Value::list(obs.into_iter().map(Value::from).collect())),
             ]));
         }
         let rels = relations(c.args.get("relations")).map_err(e)?;
@@ -246,13 +246,13 @@ pub(crate) fn remember(i: &Input) -> Output {
         }
         let db = m.database(i).map_err(e)?;
         let model = vector_model(&db);
-        let by = Value::String(author(i));
+        let by = Value::string(author(i));
         let embed = match &model {
             Some(_) => "SET o.embedding = vector.embed(text, $model, {task: 'document'}) ",
             None => "",
         };
-        let mut ps = params([("entities", Value::List(entities)), ("by", by.clone())]);
-        ps.insert("model".into(), model.clone().flatten().map_or(Value::Null, Value::String));
+        let mut ps = params([("entities", Value::list(entities)), ("by", by.clone())]);
+        ps.insert("model".into(), model.clone().flatten().map_or(Value::Null, Value::from));
         let mut statements = vec![(
             format!(
                 "UNWIND $entities AS ent \
@@ -278,7 +278,7 @@ pub(crate) fn remember(i: &Input) -> Output {
                 "UNWIND $names AS n OPTIONAL MATCH (e:Memory:Entity {name: n}) WITH n, e WHERE e IS NULL \
                  RETURN collect(DISTINCT n) AS missing"
                     .into(),
-                params([("names", Value::List(names))]),
+                params([("names", Value::list(names))]),
             ));
             statements.push((
                 "UNWIND $relations AS rel \
@@ -286,7 +286,7 @@ pub(crate) fn remember(i: &Input) -> Output {
                  MERGE (a)-[r:RELATES {type: rel.type}]->(b) ON CREATE SET r.by = $by, r.at = datetime() \
                  RETURN count(r) AS n"
                     .into(),
-                params([("relations", Value::List(rels)), ("by", by)]),
+                params([("relations", Value::list(rels)), ("by", by)]),
             ));
         }
         // Relations to unknown entities: refused before anything is written.
@@ -300,7 +300,7 @@ pub(crate) fn remember(i: &Input) -> Output {
                     Value::List(l) => l
                         .iter()
                         .filter_map(|x| match x {
-                            Value::Map(m) => m.get("name").and_then(|n| if let Value::String(s) = n { Some(s.clone()) } else { None }),
+                            Value::Map(m) => m.get("name").and_then(|n| if let Value::String(s) = n { Some(s.as_ref().to_owned()) } else { None }),
                             _ => None,
                         })
                         .collect(),
@@ -363,14 +363,14 @@ pub(crate) fn recall(i: &Input) -> Output {
                          WITH CASE WHEN node:Entity THEN node.name ELSE e.name END AS name, score \
                          WHERE name IS NOT NULL RETURN name, max(score) AS score ORDER BY score DESC LIMIT $k"
                     ),
-                    params([("q", Value::String(w)), ("k", Value::Int(k))]),
+                    params([("q", Value::string(w)), ("k", Value::Int(k))]),
                     k as usize,
                 )?;
                 lists.push(column(&r.rows, "name"));
             }
             if let Some(model) = vector_model(&db) {
-                let mut ps = params([("text", Value::String(q.clone())), ("k", Value::Int(k * 3))]);
-                ps.insert("model".into(), model.map_or(Value::Null, Value::String));
+                let mut ps = params([("text", Value::string(q.clone())), ("k", Value::Int(k * 3))]);
+                ps.insert("model".into(), model.map_or(Value::Null, Value::from));
                 let r = read(
                     i,
                     &db_arg,
@@ -426,7 +426,7 @@ pub(crate) fn recall(i: &Input) -> Output {
              OPTIONAL MATCH (e)-[r:RELATES]-(:Entity) \
              WITH i, e, observations, collect(CASE WHEN r IS NULL THEN null ELSE {from: startNode(r).name, type: r.type, to: endNode(r).name, by: r.by} END) AS relations \
              RETURN e.name AS name, e.type AS type, e.by AS by, toString(e.at) AS at, observations, relations ORDER BY i",
-            params([("names", Value::List(names.iter().cloned().map(Value::String).collect()))]),
+            params([("names", Value::list(names.iter().cloned().map(Value::from).collect()))]),
             k as usize,
         )?;
         let found = column(&r.rows, "name");
@@ -471,7 +471,7 @@ pub(crate) fn forget(i: &Input) -> Output {
         let entities: Vec<Value> = match c.args.get("entities") {
             None | Some(Json::Null) => Vec::new(),
             Some(Json::Array(l)) => {
-                l.iter().map(|n| name(n, "each of `entities`").map(Value::String)).collect::<Result<_, _>>().map_err(e)?
+                l.iter().map(|n| name(n, "each of `entities`").map(Value::from)).collect::<Result<_, _>>().map_err(e)?
             }
             Some(_) => return Err(e("`entities` must be a list of entity names".into())),
         };
@@ -485,7 +485,7 @@ pub(crate) fn forget(i: &Input) -> Output {
                         let Some(Json::String(t)) = x.get("text") else {
                             return Err(e("an observation to forget is its `id`, or `{entity, text}`".into()));
                         };
-                        pairs.push(map([("entity", Value::String(ent)), ("text", Value::String(t.trim().to_string()))]));
+                        pairs.push(map([("entity", Value::string(ent)), ("text", Value::string(t.trim().to_string()))]));
                     }
                     _ => return Err(e("an observation to forget is its `id` (from recall), or `{entity, text}`".into())),
                 }
@@ -505,27 +505,27 @@ pub(crate) fn forget(i: &Input) -> Output {
         let statements = vec![
             (
                 "UNWIND $ids AS id MATCH (o:Memory:Observation) WHERE id(o) = id DETACH DELETE o".to_string(),
-                params([("ids", Value::List(ids))]),
+                params([("ids", Value::list(ids))]),
             ),
             (
                 "UNWIND $pairs AS x MATCH (o:Memory:Observation {text: x.text})-[:ABOUT]->(:Memory:Entity {name: x.entity}) \
                  DETACH DELETE o"
                     .to_string(),
-                params([("pairs", Value::List(pairs))]),
+                params([("pairs", Value::list(pairs))]),
             ),
             (
                 "UNWIND $relations AS x MATCH (:Memory:Entity {name: x.from})-[r:RELATES {type: x.type}]->(:Memory:Entity {name: x.to}) \
                  DELETE r"
                     .to_string(),
-                params([("relations", Value::List(rels))]),
+                params([("relations", Value::list(rels))]),
             ),
             (
                 "UNWIND $names AS n MATCH (o:Memory:Observation)-[:ABOUT]->(:Memory:Entity {name: n}) DETACH DELETE o".to_string(),
-                params([("names", Value::List(entities.clone()))]),
+                params([("names", Value::list(entities.clone()))]),
             ),
             (
                 "UNWIND $names AS n MATCH (e:Memory:Entity {name: n}) DETACH DELETE e".to_string(),
-                params([("names", Value::List(entities))]),
+                params([("names", Value::list(entities))]),
             ),
         ];
         let results = write(i, &db, &m.name, &statements).map_err(e)?;

@@ -246,7 +246,7 @@ const TERMINATE_COLUMNS: &[(&str, &str, bool)] =
     &[("transactionId", "r[0]", true), ("username", "r[1]", true), ("message", "r[2]", true)];
 
 fn s(v: &str) -> Value {
-    Value::String(v.to_string())
+    Value::string(v.to_string())
 }
 
 /// The transaction ids `ids` name: strings, or parameters holding a string or a list of
@@ -255,12 +255,12 @@ pub(crate) fn ids(ids: &[Expr], params: &BTreeMap<String, Value>) -> Result<Vec<
     let mut out = Vec::new();
     let mut add = |v: &Value| match v {
         Value::String(s) => {
-            out.push(s.clone());
+            out.push(s.to_string());
             Ok(())
         }
         Value::List(items) => items.iter().try_for_each(|i| match i {
             Value::String(s) => {
-                out.push(s.clone());
+                out.push(s.to_string());
                 Ok(())
             }
             o => Err(Error::Type(format!("a transaction id is a STRING, not {}", o.type_name()))),
@@ -320,7 +320,7 @@ fn project(
     }
     let query = Query { parts: vec![SingleQuery { clauses: query.parts.remove(0).clauses }], union_all: false, mode: QueryMode::Run };
     let mut params = params.clone();
-    params.insert(ROWS.into(), Value::List(rows));
+    params.insert(ROWS.into(), Value::list(rows));
     Database::in_memory().execute_query(&query, &params)
 }
 
@@ -348,7 +348,7 @@ impl Ctx {
             .settings
             .iter()
             .filter(|x| wanted.is_empty() || wanted.contains(&x.name))
-            .map(|x| Value::List(vec![s(&x.name), opt(&x.value), opt(&x.default), s(&x.description)]))
+            .map(|x| Value::list(vec![s(&x.name), opt(&x.value), opt(&x.default), s(&x.description)]))
             .collect();
         project(SETTINGS_COLUMNS, rows, &cmd.tail, params)
     }
@@ -389,7 +389,7 @@ impl Ctx {
                     }
                     None => (Value::Null, "Transaction not found."),
                 };
-                rows.push(Value::List(vec![s(id), user, s(message)]));
+                rows.push(Value::list(vec![s(id), user, s(message)]));
             }
             return project(TERMINATE_COLUMNS, rows, &cmd.tail, params);
         }
@@ -400,7 +400,7 @@ impl Ctx {
             .filter(|r| Self::sees(who, access, &r.who))
             .filter(|r| wanted.is_empty() || wanted.contains(&r.transaction_id))
             .map(|r| {
-                Value::List(vec![
+                Value::list(vec![
                     s(&r.database),
                     s(&r.transaction_id),
                     s(&r.current_query_id),
@@ -433,7 +433,7 @@ mod show_tests {
     }
 
     fn row(id: &str, user: &str, elapsed: i64) -> Value {
-        Value::List(vec![
+        Value::list(vec![
             s("graphbuff"),
             s(id),
             s(""),

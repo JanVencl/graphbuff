@@ -17,7 +17,7 @@ pub fn set_vector_property(ctx: &ProcedureContext<'_>, entity: IndexEntity, args
     };
     let value = match &args[2] {
         Value::Null => Value::Null,
-        Value::List(items) if !items.is_empty() && items.len() <= MAX_VECTOR_DIMENSIONS as usize => Value::List(
+        Value::List(items) if !items.is_empty() && items.len() <= MAX_VECTOR_DIMENSIONS as usize => Value::list(
             items
                 .iter()
                 .map(|x| match x {
@@ -67,7 +67,7 @@ pub fn query_index(ctx: &ProcedureContext<'_>, entity: IndexEntity, args: &[Valu
             )));
         }
     };
-    let Some(def) = ctx.store().indexes().into_iter().find(|d| d.name == name && d.is_vector()) else {
+    let Some(def) = ctx.store().indexes().into_iter().find(|d| *d.name == *name && d.is_vector()) else {
         return Err(Error::Semantic(format!("{procedure}: there is no vector index named `{name}`")));
     };
     if def.entity != entity {

@@ -43,7 +43,7 @@ fn snapshots_keep_reading_their_commit() {
     for i in 0..3000 {
         let mut p = none();
         p.insert("i".into(), Value::Int(i));
-        p.insert("pad".into(), Value::String("x".repeat(50)));
+        p.insert("pad".into(), Value::string("x".repeat(50)));
         ids.push(g.create_node(&["N".into()], p).unwrap());
     }
     for w in ids.windows(2) {
@@ -105,7 +105,7 @@ fn snapshots_read_concurrently_while_the_store_commits() {
     for i in 0..2000 {
         let mut p = none();
         p.insert("i".into(), Value::Int(i));
-        p.insert("pad".into(), Value::String("x".repeat(40)));
+        p.insert("pad".into(), Value::string("x".repeat(40)));
         ids.push(g.create_node(&["N".into()], p).unwrap());
     }
     for (i, &n) in ids.iter().enumerate() {
@@ -372,7 +372,7 @@ fn relationship_and_composite_indexes_survive_reopening() {
     {
         let mut g = PersistentGraph::open(PersistentOptions::new(&dir.0)).unwrap();
         a = g.create_node(&["P".into()], props("x", Value::Int(1))).unwrap();
-        g.set_node_property(a, "y", Value::String(long.clone())).unwrap();
+        g.set_node_property(a, "y", Value::string(long.clone())).unwrap();
         let b = g.create_node(&["P".into()], props("x", Value::Int(1))).unwrap();
         r = g.create_relationship(a, b, "R", props("w", Value::Int(5))).unwrap();
         g.create_index(IndexDef::relationship("r_w", "R", "w")).unwrap();
@@ -406,8 +406,8 @@ fn relationship_and_composite_indexes_survive_reopening() {
     let pair = |y: Value| {
         g.schema_index_seek(IndexEntity::Node, "P", &xy, &[Value::Int(1), y]).unwrap().unwrap()
     };
-    assert_eq!(pair(Value::String(long.clone())), vec![a.0]);
-    assert!(pair(Value::String(format!("{long}!"))).is_empty());
+    assert_eq!(pair(Value::string(long.clone())), vec![a.0]);
+    assert!(pair(Value::string(format!("{long}!"))).is_empty());
     assert_eq!(
         g.schema_index_stats(IndexEntity::Node, "P", &xy),
         Some(IndexStats { entries: 1, distinct: 1 })
@@ -465,7 +465,7 @@ fn create_padded(g: &mut PersistentGraph, n: i64) -> Result<()> {
     let created = (0..n).try_for_each(|i| {
         let mut p = none();
         p.insert("i".into(), Value::Int(i));
-        p.insert("pad".into(), Value::String("x".repeat(200)));
+        p.insert("pad".into(), Value::string("x".repeat(200)));
         g.create_node(&["N".into()], p).map(|_| ())
     });
     match created {
@@ -498,7 +498,7 @@ fn transaction_size_cap() {
         assert!(p.cached_pages() <= p.capacity(), "{} > {}", p.cached_pages(), p.capacity());
     }
     // A write outside an explicit transaction is a transaction of its own, capped too.
-    let big = Value::List((0..100_000).map(Value::Int).collect());
+    let big = Value::list((0..100_000).map(Value::Int).collect());
     let ids: Vec<NodeId> = g.nodes_with_label("N").map(|n| n.unwrap()).collect();
     let err = g.set_node_property(ids[0], "big", big).unwrap_err();
     assert!(matches!(err, Error::TransactionTooLarge(_)), "{err}");

@@ -81,7 +81,7 @@ impl Encoder {
             Value::List(items) => {
                 self.u8(5);
                 self.len(items.len());
-                for i in items {
+                for i in items.iter() {
                     self.value(i);
                 }
             }
@@ -238,6 +238,18 @@ impl<'a> Decoder<'a> {
         String::from_utf8(bytes.to_vec()).map_err(|_| self.corrupt("invalid UTF-8"))
     }
 
+    /// A string as a shared value: validated in place and allocated once.
+    pub fn shared_str(&mut self) -> Result<std::sync::Arc<str>> {
+        self.str_ref().map(Into::into)
+    }
+
+    /// A string, borrowed from the input.
+    fn str_ref(&mut self) -> Result<&'a str> {
+        let n = self.len(1)?;
+        let bytes = self.take(n)?;
+        std::str::from_utf8(bytes).map_err(|_| self.corrupt("invalid UTF-8"))
+    }
+
     pub fn strings(&mut self) -> Result<Vec<String>> {
         let n = self.len(8)?;
         (0..n).map(|_| self.str()).collect()
@@ -346,12 +358,12 @@ impl<'a> Decoder<'a> {
             1 => Value::Bool(self.bool()?),
             2 => Value::Int(self.u64()? as i64),
             3 => Value::Float(f64::from_bits(self.u64()?)),
-            4 => Value::String(self.str()?),
+            4 => Value::String(self.shared_str()?),
             5 => {
                 let n = self.len(1)?;
-                Value::List((0..n).map(|_| self.value()).collect::<Result<_>>()?)
+                Value::list((0..n).map(|_| self.value()).collect::<Result<_>>()?)
             }
-            6 => Value::Map(self.props()?),
+            6 => Value::map(self.props()?),
             7 => Value::Node(NodeId(self.u64()?)),
             8 => Value::Rel(RelId(self.u64()?)),
             9 => {
@@ -366,20 +378,64 @@ impl<'a> Decoder<'a> {
                 Value::Path(Path { nodes, rels })
             }
             10 => Value::Temporal(self.temporal()?),
-            11 => {
-                let code = self.u8()?;
-                let crs = Crs::from_code(code)
-                    .ok_or_else(|| self.corrupt(format!("unknown coordinate reference system {code}")))?;
-                let mut coords = [0.0; 3];
-                for c in &mut coords[..crs.dims()] {
-                    *c = f64::from_bits(self.u64()?);
-                }
-                let p = Point::new(crs, &coords[..crs.dims()])
-                    .map_err(|e| self.corrupt(format!("invalid point: {e}")))?;
-                Value::Point(p)
-            }
+            11 => Value::Point(self.point()?),
             t => return Err(self.corrupt(format!("unknown value tag {t}"))),
         })
+    }
+
+    /// Reads past one value, checking it exactly as [`Decoder::value`] does, but without
+    /// building it.
+    pub fn skip_value(&mut self) -> Result<()> {
+        match self.u8()? {
+            0 => {}
+            1 => {
+                self.bool()?;
+            }
+            2 | 3 | 7 | 8 => {
+                self.u64()?;
+            }
+            4 => {
+                self.str_ref()?;
+            }
+            5 => {
+                let n = self.len(1)?;
+                for _ in 0..n {
+                    self.skip_value()?;
+                }
+            }
+            6 => {
+                let n = self.len(9)?;
+                for _ in 0..n {
+                    self.str_ref()?;
+                    self.skip_value()?;
+                }
+            }
+            9 => {
+                for _ in 0..2 {
+                    let n = self.len(8)?;
+                    self.take(n * 8)?;
+                }
+            }
+            10 => {
+                self.temporal()?;
+            }
+            11 => {
+                self.point()?;
+            }
+            t => return Err(self.corrupt(format!("unknown value tag {t}"))),
+        }
+        Ok(())
+    }
+
+    fn point(&mut self) -> Result<Point> {
+        let code = self.u8()?;
+        let crs =
+            Crs::from_code(code).ok_or_else(|| self.corrupt(format!("unknown coordinate reference system {code}")))?;
+        let mut coords = [0.0; 3];
+        for c in &mut coords[..crs.dims()] {
+            *c = f64::from_bits(self.u64()?);
+        }
+        Point::new(crs, &coords[..crs.dims()]).map_err(|e| self.corrupt(format!("invalid point: {e}")))
     }
 }
 
@@ -501,14 +557,14 @@ mod tests {
     #[test]
     fn values_round_trip() {
         let mut m = BTreeMap::new();
-        m.insert("k".to_string(), Value::List(vec![1.into(), "x".into()]));
+        m.insert("k".to_string(), Value::list(vec![1.into(), "x".into()]));
         let values = vec![
             Value::Null,
             true.into(),
             (-7i64).into(),
             Value::Float(-0.5),
             "héllo".into(),
-            Value::Map(m),
+            Value::map(m),
             Value::Node(NodeId(3)),
             Value::Rel(RelId(4)),
             Value::Path(Path {
@@ -525,6 +581,40 @@ mod tests {
             assert_eq!(&d.value().unwrap(), v);
         }
         assert!(d.is_empty());
+    }
+
+    #[test]
+    fn skipping_reads_what_decoding_reads() {
+        let mut m = BTreeMap::new();
+        m.insert("k".to_string(), Value::list(vec![1.into(), "x".into(), Value::Float(2.5)]));
+        let values = vec![
+            Value::Null,
+            false.into(),
+            "héllo".into(),
+            Value::map(m),
+            Value::Path(Path {
+                nodes: vec![NodeId(1), NodeId(2)],
+                rels: vec![RelId(9)],
+            }),
+            Value::Temporal(Temporal::Date(19_000)),
+            Value::Point(Point::new(Crs::Cartesian3D, &[1.0, 2.0, 3.0]).unwrap()),
+            Value::Rel(RelId(4)),
+        ];
+        for v in &values {
+            let mut e = Encoder::new();
+            e.value(v);
+            let mut d = Decoder::new(&e.buf, "test");
+            d.skip_value().unwrap();
+            assert!(d.is_empty(), "{v}");
+        }
+
+        // A value that does not decode does not skip either.
+        let mut e = Encoder::new();
+        e.value(&Value::list(vec!["ok".into(), "xy".into()]));
+        let bad = e.buf.len() - 1;
+        e.buf[bad] = 0xff;
+        assert!(Decoder::new(&e.buf, "test").value().is_err());
+        assert!(Decoder::new(&e.buf, "test").skip_value().is_err());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use crate::spatial::Point;
 use crate::temporal::Temporal;
@@ -38,6 +39,11 @@ pub struct Path {
 /// Graph entities are carried by id; their labels and properties live in the store.
 /// Equality and hashing here are *structural* (used for grouping and `DISTINCT`);
 /// Cypher's three-valued `=` operator is implemented by the engine.
+///
+/// Strings, lists and maps are shared: cloning a value costs at most one reference
+/// count, however large it is. Build them with [`Value::string`], [`Value::list`] and
+/// [`Value::map`] (or `From`); change one in place with [`Value::list_mut`] or
+/// [`Value::map_mut`], which copy it first if it is shared.
 #[derive(Clone, Debug, Default)]
 pub enum Value {
     #[default]
@@ -45,9 +51,9 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     Float(f64),
-    String(String),
-    List(Vec<Value>),
-    Map(BTreeMap<String, Value>),
+    String(Arc<str>),
+    List(Arc<[Value]>),
+    Map(Arc<BTreeMap<String, Value>>),
     Node(NodeId),
     Rel(RelId),
     Path(Path),
@@ -57,7 +63,80 @@ pub enum Value {
     Point(Point),
 }
 
+/// The items of a shared list as a `Vec`: moved out if nothing else holds the list,
+/// cloned otherwise.
+pub fn take_items(mut items: Arc<[Value]>) -> Vec<Value> {
+    match Arc::get_mut(&mut items) {
+        Some(unique) => unique.iter_mut().map(std::mem::take).collect(),
+        None => items.to_vec(),
+    }
+}
+
 impl Value {
+    /// A string value.
+    pub fn string(s: impl Into<Arc<str>>) -> Value {
+        Value::String(s.into())
+    }
+
+    /// A list value. Its items are moved into one allocation with the reference count.
+    pub fn list(items: Vec<Value>) -> Value {
+        Value::List(items.into())
+    }
+
+    /// A map value.
+    pub fn map(entries: BTreeMap<String, Value>) -> Value {
+        Value::Map(Arc::new(entries))
+    }
+
+    /// The items of a list value.
+    pub fn as_list(&self) -> Option<&[Value]> {
+        match self {
+            Value::List(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    /// The entries of a map value.
+    pub fn as_map(&self) -> Option<&BTreeMap<String, Value>> {
+        match self {
+            Value::Map(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// The items of a list value, to change in place (copied first if shared). To add or
+    /// remove items, take the list out with [`Value::into_list`] and build a new one.
+    pub fn list_mut(&mut self) -> Option<&mut [Value]> {
+        match self {
+            Value::List(items) => Some(Arc::make_mut(items)),
+            _ => None,
+        }
+    }
+
+    /// The entries of a map value, to change in place (copied first if shared).
+    pub fn map_mut(&mut self) -> Option<&mut BTreeMap<String, Value>> {
+        match self {
+            Value::Map(m) => Some(Arc::make_mut(m)),
+            _ => None,
+        }
+    }
+
+    /// The items of a list value, taken out (copied only if shared).
+    pub fn into_list(self) -> Result<Vec<Value>, Value> {
+        match self {
+            Value::List(items) => Ok(take_items(items)),
+            other => Err(other),
+        }
+    }
+
+    /// The entries of a map value, taken out (copied only if shared).
+    pub fn into_map(self) -> Result<BTreeMap<String, Value>, Value> {
+        match self {
+            Value::Map(m) => Ok(Arc::unwrap_or_clone(m)),
+            other => Err(other),
+        }
+    }
+
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
     }
@@ -287,17 +366,38 @@ impl From<f64> for Value {
 }
 impl From<&str> for Value {
     fn from(v: &str) -> Self {
-        Value::String(v.to_string())
+        Value::String(v.into())
     }
 }
 impl From<String> for Value {
     fn from(v: String) -> Self {
+        Value::String(v.into())
+    }
+}
+impl From<&String> for Value {
+    fn from(v: &String) -> Self {
+        Value::String(v.as_str().into())
+    }
+}
+impl From<Arc<str>> for Value {
+    fn from(v: Arc<str>) -> Self {
         Value::String(v)
     }
 }
 impl<T: Into<Value>> From<Vec<T>> for Value {
     fn from(v: Vec<T>) -> Self {
-        Value::List(v.into_iter().map(Into::into).collect())
+        Value::list(v.into_iter().map(Into::into).collect())
+    }
+}
+impl From<BTreeMap<String, Value>> for Value {
+    fn from(v: BTreeMap<String, Value>) -> Self {
+        Value::map(v)
+    }
+}
+impl FromIterator<Value> for Value {
+    /// A list of the values.
+    fn from_iter<I: IntoIterator<Item = Value>>(iter: I) -> Self {
+        Value::list(iter.into_iter().collect())
     }
 }
 impl From<NodeId> for Value {
@@ -336,8 +436,25 @@ mod tests {
     #[test]
     fn storable_properties() {
         assert!(Value::from(vec![1i64, 2]).is_storable_property());
-        assert!(!Value::Map(BTreeMap::new()).is_storable_property());
-        assert!(!Value::List(vec![Value::List(vec![])]).is_storable_property());
+        assert!(!Value::map(BTreeMap::new()).is_storable_property());
+        assert!(!Value::list(vec![Value::list(vec![])]).is_storable_property());
         assert!(!Value::Node(NodeId(0)).is_storable_property());
+    }
+
+    #[test]
+    fn clones_share_and_writes_copy() {
+        let a = Value::list(vec![Value::from("x")]);
+        let mut b = a.clone();
+        let (Value::List(x), Value::List(y)) = (&a, &b) else { unreachable!() };
+        assert!(Arc::ptr_eq(x, y));
+        b.list_mut().unwrap()[0] = Value::Int(1);
+        assert_eq!(a.as_list().unwrap(), &[Value::from("x")]);
+        assert_eq!(b.as_list().unwrap(), &[Value::Int(1)]);
+
+        // Taking the items of an unshared list moves them; of a shared one, clones them.
+        let c = Value::list(vec![Value::from("y")]);
+        let d = c.clone();
+        assert_eq!(c.into_list().unwrap(), vec![Value::from("y")]);
+        assert_eq!(d.into_list().unwrap(), vec![Value::from("y")]);
     }
 }

@@ -188,8 +188,8 @@ fn rows_parameters_and_subqueries() {
         );
         // Parameters everywhere.
         let params: BTreeMap<String, Value> = [
-            ("q".to_string(), Value::List(vec![Value::Int(0), Value::Int(1)])),
-            ("ts".to_string(), Value::List(vec![Value::String("t0".into()), Value::String("t1".into())])),
+            ("q".to_string(), Value::list(vec![Value::Int(0), Value::Int(1)])),
+            ("ts".to_string(), Value::list(vec![Value::String("t0".into()), Value::String("t1".into())])),
             ("k".to_string(), Value::Int(3)),
         ]
         .into();
@@ -297,8 +297,8 @@ fn plans() {
     docs(&db, false);
     let q = "MATCH (d:Doc:Fifth) SEARCH d IN (VECTOR INDEX docs FOR $q WHERE d.year >= 2001 AND d.tenant IN $ts LIMIT 7) SCORE AS s RETURN d.k";
     let params: BTreeMap<String, Value> = [
-        ("q".to_string(), Value::List(vec![Value::Int(1), Value::Int(0)])),
-        ("ts".to_string(), Value::List(vec![Value::String("t1".into())])),
+        ("q".to_string(), Value::list(vec![Value::Int(1), Value::Int(0)])),
+        ("ts".to_string(), Value::list(vec![Value::String("t1".into())])),
     ]
     .into();
     for mode in ["EXPLAIN", "PROFILE"] {

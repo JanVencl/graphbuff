@@ -529,7 +529,7 @@ fn interrupted_queries() {
     cancel.cancel();
     let options = crate::QueryOptions::default().with_cancel(cancel);
     let q = "CALL db.index.vector.queryNodes('v', 5, $q) YIELD score RETURN score";
-    let params: BTreeMap<String, Value> = [("q".to_string(), Value::List(vec![Value::Float(0.5); DIMS]))].into();
+    let params: BTreeMap<String, Value> = [("q".to_string(), Value::list(vec![Value::Float(0.5); DIMS]))].into();
     assert!(db.execute_with_options(q, &params, &options).is_err());
     assert!(files(&dir.0).is_empty());
     check(&db, "built", 0.95);
@@ -566,7 +566,7 @@ fn restart_time() {
             store.begin().unwrap();
             for i in 0..5000 {
                 let c = &centers[(batch * 5000 + i) % 1000];
-                let e = Value::List(c.iter().map(|x| Value::Float(x + 0.3 * next())).collect());
+                let e = Value::list(c.iter().map(|x| Value::Float(x + 0.3 * next())).collect());
                 store.create_node(&["V".into()], BTreeMap::from([("e".to_string(), e)])).unwrap();
             }
             store.commit().unwrap();

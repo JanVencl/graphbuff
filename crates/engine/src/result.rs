@@ -37,7 +37,8 @@ pub enum ResultValue {
     Bool(bool),
     Int(i64),
     Float(f64),
-    String(String),
+    /// Shared with the query's value, not copied.
+    String(std::sync::Arc<str>),
     List(Vec<ResultValue>),
     Map(BTreeMap<String, ResultValue>),
     Node(NodeData),
@@ -57,17 +58,22 @@ impl ResultValue {
             Value::Int(i) => ResultValue::Int(i),
             Value::Float(f) => ResultValue::Float(f),
             Value::String(s) => ResultValue::String(s),
-            Value::List(items) => ResultValue::List(
-                items
-                    .into_iter()
-                    .map(|v| Self::materialize(v, store))
+            // A list or map only this value holds gives up its items; a shared one is
+            // copied item by item.
+            Value::List(mut items) => ResultValue::List(match std::sync::Arc::get_mut(&mut items) {
+                Some(unique) => unique
+                    .iter_mut()
+                    .map(|v| Self::materialize(std::mem::take(v), store))
                     .collect::<Result<_>>()?,
-            ),
-            Value::Map(m) => ResultValue::Map(
-                m.into_iter()
-                    .map(|(k, v)| Ok((k, Self::materialize(v, store)?)))
+                None => items.iter().map(|v| Self::materialize(v.clone(), store)).collect::<Result<_>>()?,
+            }),
+            Value::Map(m) => ResultValue::Map(match std::sync::Arc::try_unwrap(m) {
+                Ok(m) => m.into_iter().map(|(k, v)| Ok((k, Self::materialize(v, store)?))).collect::<Result<_>>()?,
+                Err(m) => m
+                    .iter()
+                    .map(|(k, v)| Ok((k.clone(), Self::materialize(v.clone(), store)?)))
                     .collect::<Result<_>>()?,
-            ),
+            }),
             Value::Node(id) => ResultValue::Node(node_data(id, store)?),
             Value::Rel(id) => ResultValue::Relationship(rel_data(id, store)?),
             Value::Temporal(t) => ResultValue::Temporal(t),

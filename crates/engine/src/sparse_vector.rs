@@ -43,10 +43,10 @@ fn stored_weights(tokens: &Value, weights: &Value) -> Option<BTreeMap<String, f6
         return None;
     }
     t.iter()
-        .zip(w)
+        .zip(w.iter())
         .map(|(t, w)| match (t, w) {
-            (Value::String(t), Value::Int(i)) => Some((t.clone(), *i as f64)),
-            (Value::String(t), Value::Float(f)) if f.is_finite() => Some((t.clone(), *f)),
+            (Value::String(t), Value::Int(i)) => Some((t.as_ref().to_owned(), *i as f64)),
+            (Value::String(t), Value::Float(f)) if f.is_finite() => Some((t.as_ref().to_owned(), *f)),
             _ => None,
         })
         .collect()

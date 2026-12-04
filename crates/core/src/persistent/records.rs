@@ -247,6 +247,21 @@ pub(super) fn decode_props(d: &mut Decoder, keys: &Interner) -> Result<Props> {
     Ok(props)
 }
 
+/// Property `key` of encoded properties (the last, should it repeat), decoding only that
+/// value. The others are read past, checked as [`decode_props`] checks them.
+pub(super) fn decode_prop(d: &mut Decoder, keys: &Interner, key: Token) -> Result<Option<Value>> {
+    let n = d.len(5)?;
+    let mut found = None;
+    for _ in 0..n {
+        if decode_token(d, keys)? == key {
+            found = Some(d.value()?);
+        } else {
+            d.skip_value()?;
+        }
+    }
+    Ok(found)
+}
+
 /// Label index key: `label u32 BE | node u64 BE`, so a label's nodes are contiguous and
 /// in id order.
 pub(super) fn label_key(label: Token, node: u64) -> [u8; 12] {
