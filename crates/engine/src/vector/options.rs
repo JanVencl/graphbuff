@@ -185,7 +185,7 @@ pub fn embedding_model(options: &BTreeMap<String, Value>) -> Result<Option<Strin
     let Some(Value::Map(config)) = options.get("indexConfig") else { return Ok(None) };
     match config.get("vector.embedding_model") {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(m)) if !m.trim().is_empty() => Ok(Some(m.to_string())),
+        Some(Value::String(m)) if !m.trim().is_empty() => Ok(Some(m.as_ref().to_owned())),
         Some(o) => Err(Error::Type(format!("`vector.embedding_model` needs a model name (a STRING), not {o}"))),
     }
 }

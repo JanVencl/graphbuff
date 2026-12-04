@@ -129,7 +129,7 @@ pub fn order_cmp(a: &Value, b: &Value) -> Ordering {
 /// String form used by `toString()` and string concatenation.
 pub fn to_plain_string(v: &Value) -> String {
     match v {
-        Value::String(s) => s.to_string(),
+        Value::String(s) => s.as_ref().to_owned(),
         Value::Float(f) => format_float(*f),
         other => other.to_string(),
     }
@@ -147,6 +147,14 @@ fn overflow() -> Error {
     Error::Runtime("integer overflow".into())
 }
 
+/// `a` followed by `b`, as a string value.
+fn concat(a: &str, b: &str) -> Value {
+    let mut s = String::with_capacity(a.len() + b.len());
+    s.push_str(a);
+    s.push_str(b);
+    Value::string(s)
+}
+
 pub fn add(a: Value, b: Value) -> Result<Value> {
     use Value::*;
     Ok(match (a, b) {
@@ -158,10 +166,9 @@ pub fn add(a: Value, b: Value) -> Result<Value> {
         (a @ (Int(_) | Float(_)), b @ (Int(_) | Float(_))) => {
             Float(a.as_float().unwrap() + b.as_float().unwrap())
         }
-        (String(x), b @ (String(_) | Int(_) | Float(_) | Bool(_))) => {
-            Value::string(format!("{x}{}", to_plain_string(&b)))
-        }
-        (a @ (Int(_) | Float(_) | Bool(_)), String(y)) => Value::string(to_plain_string(&a) + &y),
+        (String(x), String(y)) => concat(&x, &y),
+        (String(x), b @ (Int(_) | Float(_) | Bool(_))) => concat(&x, &to_plain_string(&b)),
+        (a @ (Int(_) | Float(_) | Bool(_)), String(y)) => concat(&to_plain_string(&a), &y),
         (List(mut x), List(y)) => {
             Arc::make_mut(&mut x).extend(y.iter().cloned());
             List(x)

@@ -85,6 +85,7 @@ fn convert(kind: &str, v: &Value) -> Value {
         ("boolean", Value::Int(i)) => Value::Bool(*i != 0),
         ("boolean", Value::String(s)) if s.trim().eq_ignore_ascii_case("true") => Value::Bool(true),
         ("boolean", Value::String(s)) if s.trim().eq_ignore_ascii_case("false") => Value::Bool(false),
+        ("string", Value::String(_)) => v.clone(),
         ("string", v) if accepts("string", v) => Value::string(to_plain_string(v)),
         _ => Value::Null,
     }

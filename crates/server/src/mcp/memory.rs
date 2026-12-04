@@ -300,7 +300,7 @@ pub(crate) fn remember(i: &Input) -> Output {
                     Value::List(l) => l
                         .iter()
                         .filter_map(|x| match x {
-                            Value::Map(m) => m.get("name").and_then(|n| if let Value::String(s) = n { Some(s.to_string()) } else { None }),
+                            Value::Map(m) => m.get("name").and_then(|n| if let Value::String(s) = n { Some(s.as_ref().to_owned()) } else { None }),
                             _ => None,
                         })
                         .collect(),

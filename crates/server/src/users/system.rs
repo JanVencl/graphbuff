@@ -35,7 +35,7 @@ impl Users {
             };
             let id = match id {
                 ResultValue::Null => None,
-                ResultValue::String(id) => Some(id.to_string()),
+                ResultValue::String(id) => Some(id.as_ref().to_owned()),
                 other => return Err(bad(format!("invalid account id {other:?} of `{name}`"))),
             };
             check_name(name).map_err(|_| bad(format!("invalid user name `{name}`")))?;

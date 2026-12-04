@@ -361,7 +361,7 @@ fn with_text(db: &Database<MemoryGraph>, q: &str, text: &str) -> Result<QueryRes
 fn strings(r: &QueryResult, col: &str) -> Vec<String> {
     (0..r.len())
         .map(|i| match r.get(i, col) {
-            Some(ResultValue::String(s)) => s.to_string(),
+            Some(ResultValue::String(s)) => s.as_ref().to_owned(),
             o => panic!("{col}: {o:?}"),
         })
         .collect()

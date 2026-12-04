@@ -113,7 +113,7 @@ impl TextIndex {
             }
         };
         Ok(match value {
-            Some(Value::String(s)) => Some(s.to_string()),
+            Some(Value::String(s)) => Some(s.as_ref().to_owned()),
             _ => None,
         })
     }

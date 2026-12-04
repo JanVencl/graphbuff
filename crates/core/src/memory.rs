@@ -397,7 +397,7 @@ fn ord_key(v: &Value) -> Option<OrdKey> {
     match v {
         Value::Int(i) => Some(OrdKey::Num(OrdF64(*i as f64), 0, *i as u64)),
         Value::Float(f) => Some(OrdKey::Num(OrdF64(*f), 1, f.to_bits())),
-        Value::String(s) => Some(OrdKey::Str(s.to_string())),
+        Value::String(s) => Some(OrdKey::Str(s.as_ref().to_owned())),
         _ => None,
     }
 }
@@ -565,7 +565,7 @@ impl IndexEntries {
                     ),
                     Some(false) => {
                         let s = |v: Value| match v {
-                            Value::String(s) => s.to_string(),
+                            Value::String(s) => s.as_ref().to_owned(),
                             _ => String::new(),
                         };
                         (

@@ -42,7 +42,7 @@ macro_rules! persistent_reads {
             return Ok(None);
         };
         self.reader(|r| match r.node(id)? {
-            Some(rec) => Ok(r.node_data(&rec)?.props.remove(&k)),
+            Some(rec) => r.node_property(&rec, k),
             None => Ok(None),
         })
     }
@@ -76,7 +76,7 @@ macro_rules! persistent_reads {
             return Ok(None);
         };
         self.reader(|r| match r.rel(id)? {
-            Some(rec) => Ok(r.rel_props(&rec)?.remove(&k)),
+            Some(rec) => r.rel_property(&rec, k),
             None => Ok(None),
         })
     }

@@ -102,7 +102,7 @@ pub(super) fn apoc_function(name: &str, args: &[Value]) -> Result<Option<Value>>
                 .iter()
                 .filter(|v| !v.is_null())
                 .map(|v| match v {
-                    Value::String(s) => Ok(s.to_string()),
+                    Value::String(s) => Ok(s.as_ref().to_owned()),
                     o => Err(wrong_type(name, o)),
                 })
                 .collect::<Result<_>>()?;

@@ -561,7 +561,7 @@ impl AlgoConfig {
                                 cfg.types.clear();
                                 break;
                             }
-                            Value::String(t) => cfg.types.push(t.to_string()),
+                            Value::String(t) => cfg.types.push(t.as_ref().to_owned()),
                             o => return Err(bad(format!("relationshipTypes holds {}, not a string", o.type_name()))),
                         }
                     }

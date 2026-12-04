@@ -3,19 +3,22 @@
 //!
 //! ```text
 //! cargo run --release -p graphbuff --example valuebench [-- --people N --reps N]
+//!     [--store memory|persistent] [--query TEXT]
 //! ```
+//!
+//! `--store` runs one store only; `--query` runs only the queries whose label contains TEXT.
 
 use std::time::Instant;
 
 use graphbuff::{BoxedStore, Database, PersistentOptions, StorageMode};
 
-fn arg(name: &str, default: usize) -> usize {
+fn text_arg(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+}
+
+fn arg(name: &str, default: usize) -> usize {
+    text_arg(name).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 /// Median wall time of `reps` runs of `q`, in milliseconds.
@@ -52,7 +55,8 @@ fn bench(name: &str, db: Database<BoxedStore>, people: usize, reps: usize) {
         ("ORDER BY string", "MATCH (p:P) RETURN p.name, p.tags ORDER BY p.name DESC".to_string()),
         ("DISTINCT lists", "MATCH (p:P) RETURN DISTINCT p.tags".to_string()),
     ];
-    for (label, q) in &queries {
+    let only = text_arg("--query");
+    for (label, q) in queries.iter().filter(|(label, _)| only.as_deref().is_none_or(|o| label.contains(o))) {
         println!("{label:<26} {:9.1} ms", time(&db, q, reps));
     }
     println!();
@@ -61,7 +65,14 @@ fn bench(name: &str, db: Database<BoxedStore>, people: usize, reps: usize) {
 fn main() {
     let people = arg("--people", 50_000);
     let reps = arg("--reps", 5);
-    bench("memory", Database::open(StorageMode::InMemory).unwrap(), people, reps);
+    let store = text_arg("--store");
+    let run = |name: &str| store.as_deref().is_none_or(|s| s == name);
+    if run("memory") {
+        bench("memory", Database::open(StorageMode::InMemory).unwrap(), people, reps);
+    }
+    if !run("persistent") {
+        return;
+    }
     let dir = std::env::temp_dir().join(format!("graphbuff-valuebench-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let db = Database::open(StorageMode::Persistent(PersistentOptions::new(&dir))).unwrap();

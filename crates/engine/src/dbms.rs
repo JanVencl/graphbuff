@@ -1699,7 +1699,7 @@ fn resolve(name: &DbName, params: &BTreeMap<String, Value>) -> Result<String> {
     match name {
         DbName::Name(n) => Ok(n.clone()),
         DbName::Param(p) => match params.get(p) {
-            Some(Value::String(s)) => Ok(s.to_string()),
+            Some(Value::String(s)) => Ok(s.as_ref().to_owned()),
             Some(v) => Err(Error::Type(format!(
                 "database name parameter ${p} must be a string, got {}",
                 v.type_name()
