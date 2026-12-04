@@ -79,10 +79,10 @@ use std::io::{Read, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LockResult, Mutex, MutexGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
 use btree::{MAX_KEY, PageAlloc};
-use pager::{DataFile, MAX_LOGGED_PAGES, PAGE_SIZE, PageKey, Pager, WAL_MAGIC};
+use pager::{DataFile, MAX_LOGGED_PAGES, PAGE_SIZE, PageKey, PageRead, Pager, WAL_MAGIC};
 
 use crate::codec::{Decoder, Encoder, Records, crc32};
 use crate::hybrid::SyncPolicy;
@@ -336,10 +336,7 @@ impl PersistentGraph {
             opts,
             meta,
             saved: None,
-            pager: Arc::new(Shared {
-                pager: Mutex::new(pager),
-                waiting: AtomicUsize::new(0),
-            }),
+            pager: Arc::new(Shared::new(pager)),
             abandoned: false,
             changes: Default::default(),
             _lock: lock,
@@ -392,11 +389,11 @@ impl PersistentGraph {
         self.abandoned = true;
     }
 
-    fn lock_pager(&self) -> MutexGuard<'_, Pager> {
-        self.pager.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock_pager(&self) -> ExclusiveGuard<'_> {
+        self.pager.exclusive()
     }
 
-    fn pager_mut(&mut self) -> MutexGuard<'_, Pager> {
+    fn pager_mut(&mut self) -> ExclusiveGuard<'_> {
         self.lock_pager()
     }
 
@@ -424,9 +421,9 @@ impl PersistentGraph {
         (!t.is_empty()).then_some(Some(t))
     }
 
-    /// Runs a read with the page cache locked.
-    fn reader<T>(&self, f: impl FnOnce(&mut Rd) -> Result<T>) -> Result<T> {
-        let mut p = lock_at(&self.pager, self.at());
+    /// Runs a read with the page cache held shared.
+    fn reader<T>(&self, f: impl FnOnce(&mut Rd<PageReader>) -> Result<T>) -> Result<T> {
+        let mut p = PageReader::new(&self.pager, self.at());
         f(&mut Rd {
             p: &mut p,
             m: &self.meta,
@@ -486,17 +483,14 @@ impl Drop for PersistentGraph {
 pub struct PersistentSnapshot {
     pager: Arc<Shared>,
     meta: Meta,
-    /// The version this snapshot reads (see [`Pager::read_at`]).
+    /// The version this snapshot reads (see [`PageReader`]).
     at: u64,
     description: String,
 }
 
 impl Drop for PersistentSnapshot {
     fn drop(&mut self) {
-        self.pager
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .unregister(self.at);
+        self.pager.exclusive().unregister(self.at);
     }
 }
 

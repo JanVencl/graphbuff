@@ -8,10 +8,10 @@ use std::io::Write;
 use std::path::Path;
 
 use super::btree;
-use super::pager::{PAGE_SIZE, PageKey};
+use super::pager::{PAGE_SIZE, PageKey, PageRead};
 use super::{
     FILE_NAMES, GROUP_REC, GROUPS, IndexMeta, NodeRec, PersistentSnapshot, Rd, WAL_FILE, WAL_MAGIC,
-    get64, index_value_key, io, ix_entry, label_key, locate, lock_at, write_meta,
+    PageReader, get64, index_value_key, io, ix_entry, label_key, locate, write_meta,
 };
 use crate::maintenance::{CheckReport, finish_backup, start_backup, write_synced};
 use crate::memory::{Token, index_key};
@@ -31,7 +31,7 @@ impl PersistentSnapshot {
             let file = file as u8;
             let path = dest.join(name);
             let mut out = File::create(&path).map_err(io(&path, "creating"))?;
-            let pages = lock_at(&self.pager, None).file_pages(file)?;
+            let pages = self.pager.shared().file_pages(file)?;
             // Pages past the last non-zero one are left out: they read as zeros anyway.
             let (mut written, mut kept) = (0u64, 0u64);
             let mut page = 0u64;
@@ -39,7 +39,7 @@ impl PersistentSnapshot {
                 let n = BACKUP_BATCH.min(pages - page);
                 let mut last_used = None;
                 {
-                    let mut p = lock_at(&self.pager, None);
+                    let mut p = self.pager.exclusive();
                     for i in 0..n {
                         let chunk = &mut buf[i as usize * PAGE_SIZE..(i as usize + 1) * PAGE_SIZE];
                         p.copy_page_at(PageKey { file, page: page + i }, self.at, chunk)?;
@@ -145,7 +145,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn read<T>(&self, f: impl FnOnce(&mut Rd) -> Result<T>) -> Result<T> {
+    fn read<T>(&self, f: impl FnOnce(&mut Rd<PageReader>) -> Result<T>) -> Result<T> {
         self.s.reader(f)
     }
 

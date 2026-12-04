@@ -377,7 +377,7 @@ impl GraphStore for PersistentGraph {
             ));
         }
         self.writable()?;
-        let mut p = self.pager.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = self.pager.exclusive();
         p.flush_all()?;
         write_meta(&self.opts.dir, &self.meta)?;
         p.reset_wal()
@@ -401,8 +401,8 @@ impl PersistentSnapshot {
         Some(self.at)
     }
 
-    pub(super) fn reader<T>(&self, f: impl FnOnce(&mut Rd) -> Result<T>) -> Result<T> {
-        let mut p = lock_at(&self.pager, self.at());
+    pub(super) fn reader<T>(&self, f: impl FnOnce(&mut Rd<PageReader>) -> Result<T>) -> Result<T> {
+        let mut p = PageReader::new(&self.pager, self.at());
         f(&mut Rd {
             p: &mut p,
             m: &self.meta,

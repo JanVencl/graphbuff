@@ -94,6 +94,67 @@ fn snapshots_keep_reading_their_commit() {
     assert_eq!(g.lock_pager().history_pages(), 0);
 }
 
+#[test]
+fn snapshots_read_concurrently_while_the_store_commits() {
+    let dir = Dir::new("concurrent");
+    // A small cache, so readers miss, load and evict pages while others hit.
+    let mut g = PersistentGraph::open(PersistentOptions::new(&dir.0).cache_bytes(32 * 8192)).unwrap();
+    g.create_index(IndexDef::node("ix", "N", "i")).unwrap();
+    g.begin().unwrap();
+    let mut ids = Vec::new();
+    for i in 0..2000 {
+        let mut p = none();
+        p.insert("i".into(), Value::Int(i));
+        p.insert("pad".into(), Value::String("x".repeat(40)));
+        ids.push(g.create_node(&["N".into()], p).unwrap());
+    }
+    for (i, &n) in ids.iter().enumerate() {
+        g.create_relationship(n, ids[(i * 7 + 1) % ids.len()], "R", none()).unwrap();
+    }
+    g.commit().unwrap();
+    let snap = g.snapshot().unwrap();
+    let expected = props_of(&*snap, "N");
+    let degrees: Vec<usize> = ids.iter().map(|&n| snap.degree(n, Direction::Both, &[]).unwrap()).collect();
+
+    std::thread::scope(|sc| {
+        let readers: Vec<_> = (0..4)
+            .map(|t| {
+                let s = snap.clone();
+                let (expected, degrees, ids) = (&expected, &degrees, &ids);
+                sc.spawn(move || {
+                    for round in 0..3 {
+                        assert_eq!(&props_of(&*s, "N"), expected, "reader {t}, round {round}");
+                        for (k, &n) in ids.iter().enumerate().skip(t).step_by(4) {
+                            assert_eq!(s.degree(n, Direction::Both, &[]).unwrap(), degrees[k]);
+                            let i = Value::Int(k as i64);
+                            assert_eq!(s.index_seek("N", "i", &i).unwrap(), Some(vec![n]));
+                        }
+                    }
+                })
+            })
+            .collect();
+        // The store keeps committing changes the snapshot must not see.
+        for (k, &n) in ids.iter().enumerate().step_by(5) {
+            g.begin().unwrap();
+            g.set_node_property(n, "i", Value::Int(-(k as i64))).unwrap();
+            g.create_relationship(n, ids[0], "R", none()).unwrap();
+            g.commit().unwrap();
+        }
+        for r in readers {
+            r.join().unwrap();
+        }
+    });
+
+    assert_eq!(props_of(&*snap, "N"), expected);
+    assert_eq!(g.node_property(ids[5], "i").unwrap(), Some(Value::Int(-5)));
+    {
+        let p = g.lock_pager();
+        assert!(p.cached_pages() <= p.capacity(), "{} > {}", p.cached_pages(), p.capacity());
+    }
+    drop(snap);
+    assert_eq!(g.lock_pager().history_pages(), 0);
+}
+
 fn is_dense(g: &PersistentGraph, n: NodeId) -> bool {
     g.reader(|r| Ok(r.node(n)?.unwrap().dense)).unwrap()
 }

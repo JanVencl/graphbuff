@@ -4,6 +4,14 @@
 //! set of them in memory and evicts the least recently used clean-or-committed page
 //! when it needs room.
 //!
+//! ## Concurrent reads
+//! The pager lives behind a striped reader-writer lock (see `scan::Shared`). A cache hit
+//! needs only a shared lock ([`Pager::cached`]): it records the use in the frame's atomic
+//! `used` stamp instead of moving the frame in the LRU list, and eviction moves frames
+//! whose stamp is newer than their place in the list before choosing a victim, so the
+//! victim is still the least recently used page. Misses ([`Pager::load`]), eviction,
+//! writes, commits and checkpoints take the lock exclusively.
+//!
 //! ## Transactions
 //! While a transaction is open, the first write to a page saves its before-image and
 //! pins the page, so uncommitted changes never reach a data file ("no steal"). Rollback
@@ -20,9 +28,9 @@
 //!
 //! ## Versions
 //! Every commit makes a new version. A snapshot reader registers the version it reads
-//! ([`Pager::register`]) and sets [`Pager::read_at`] while it holds the pager. It then
-//! reads a page as of its version: the before-image of a page the open transaction
-//! changed, or the image saved in `history` when a later commit changed the page. Commit
+//! ([`Pager::register`]) and passes it to [`Pager::cached`]. It then reads a page as of
+//! its version: the before-image of a page the open transaction changed, or the image
+//! saved in `history` when a later commit changed the page. Commit
 //! moves its before-images into `history` while any snapshot is registered; they are
 //! dropped once no registered snapshot is old enough to need them.
 
@@ -30,6 +38,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::codec::frame;
 use crate::{Error, Result};
@@ -55,7 +64,24 @@ struct Frame {
     dirty: bool,
     /// Changed by the open transaction; pinned frames are not in the LRU list.
     pinned: bool,
-    tick: u64,
+    /// The frame's key in the LRU list (`0` = not in it). At most `used`: a frame used
+    /// under the shared lock is moved in the list later, by [`Pager::evict_to`].
+    lru_key: u64,
+    /// The tick of the frame's last use (unique to it: ticks are never handed out twice).
+    used: AtomicU64,
+}
+
+/// Something pages can be read from: the pager itself (for the writer, which holds it
+/// exclusively and reads the current state), or a reader sharing it (`scan::PageReader`).
+pub(crate) trait PageRead {
+    /// Runs `f` on the contents of a page.
+    fn read<R>(&mut self, key: PageKey, f: impl FnOnce(&[u8]) -> R) -> Result<R>;
+}
+
+impl PageRead for Pager {
+    fn read<R>(&mut self, key: PageKey, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        Pager::read(self, key, f)
+    }
 }
 
 pub(crate) struct DataFile {
@@ -68,17 +94,16 @@ pub(crate) struct DataFile {
 pub(crate) struct Pager {
     files: Vec<DataFile>,
     frames: HashMap<PageKey, Frame>,
-    /// Unpinned frames by last use; the first entry is the next eviction victim.
+    /// Unpinned frames by their `lru_key`. The first entry whose frame was not used
+    /// since it was put in the list is the next eviction victim.
     lru: BTreeMap<u64, PageKey>,
-    tick: u64,
+    /// The last tick handed out; advanced under the shared lock too.
+    clock: AtomicU64,
     capacity: usize,
     /// The most pages one transaction may change (at most [`MAX_LOGGED_PAGES`]).
     pub max_tx_pages: usize,
     /// Before-images (and dirty flags) of the pages the open transaction changed.
     undo: Option<HashMap<PageKey, (Page, bool)>>,
-    /// The version reads are made at, while a snapshot reader holds the pager; `None`
-    /// reads the current state (including the open transaction's changes).
-    pub read_at: Option<u64>,
     /// Commits so far (in this process).
     version: u64,
     /// Older images of pages: `(until, image)` is the page as of every version below
@@ -123,11 +148,10 @@ impl Pager {
             files,
             frames: HashMap::new(),
             lru: BTreeMap::new(),
-            tick: 0,
+            clock: AtomicU64::new(0),
             capacity: ((cache_bytes / PAGE_SIZE as u64) as usize).max(16),
             max_tx_pages: max_tx_pages.clamp(1, MAX_LOGGED_PAGES),
             undo: None,
-            read_at: None,
             version: 0,
             history: HashMap::new(),
             snapshots: BTreeMap::new(),
@@ -200,6 +224,21 @@ impl Pager {
 
     // ---- cache ----------------------------------------------------------------------
 
+    /// A new tick, later than every tick handed out before.
+    fn next_tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Records a use of `f`. A page used among the last eighth of the cache's accesses is
+    /// recent enough: taking a new tick again would cost more than the order is worth.
+    fn touch(&self, f: &Frame) {
+        let now = self.clock.load(Ordering::Relaxed);
+        let used = f.used.load(Ordering::Relaxed);
+        if used == 0 || now.saturating_sub(used) >= (self.capacity / 8) as u64 {
+            f.used.fetch_max(self.next_tick(), Ordering::Relaxed);
+        }
+    }
+
     /// Evicts least recently used unpinned frames until at most `limit` remain.
     fn evict_to(&mut self, limit: usize) -> Result<()> {
         while self.frames.len() > limit {
@@ -207,7 +246,17 @@ impl Pager {
             let Some((&tick, &victim)) = self.lru.iter().next() else {
                 break;
             };
-            let frame = &self.frames[&victim];
+            let frame = self.frames.get_mut(&victim).expect("frames in the LRU list are cached");
+            let used = *frame.used.get_mut();
+            if used != tick {
+                // Used under the shared lock since it was put in the list: move it to
+                // its place. Every other entry's tick is later than `tick`, so an entry
+                // that has not moved is the least recently used frame.
+                self.lru.remove(&tick);
+                frame.lru_key = used;
+                self.lru.insert(used, victim);
+                continue;
+            }
             if frame.dirty {
                 let data = frame.data.clone();
                 self.write_disk(victim, &data)?;
@@ -218,7 +267,8 @@ impl Pager {
         Ok(())
     }
 
-    fn load(&mut self, key: PageKey) -> Result<()> {
+    /// Brings page `key` into the cache (if it is not there) and records the use.
+    pub fn load(&mut self, key: PageKey) -> Result<()> {
         if !self.frames.contains_key(&key) {
             // The cache is shared by every query: not the memory of the one that fills it.
             crate::accounting::exempt(|| -> Result<()> {
@@ -230,43 +280,52 @@ impl Pager {
                         data,
                         dirty: false,
                         pinned: false,
-                        tick: 0,
+                        lru_key: 0,
+                        used: AtomicU64::new(0),
                     },
                 );
                 Ok(())
             })?;
         }
+        self.touch(&self.frames[&key]);
         let f = self.frames.get_mut(&key).expect("loaded above");
-        // A page used among the last eighth of the cache's accesses is recent enough:
-        // moving it in the LRU list again would cost more than the order is worth.
-        let recent = f.tick != 0 && self.tick - f.tick < (self.capacity / 8) as u64;
-        if !f.pinned && !recent {
-            self.tick += 1;
-            if f.tick != 0 {
-                self.lru.remove(&f.tick);
+        let used = *f.used.get_mut();
+        if !f.pinned && used != f.lru_key {
+            if f.lru_key != 0 {
+                self.lru.remove(&f.lru_key);
             }
-            f.tick = self.tick;
-            self.lru.insert(f.tick, key);
+            f.lru_key = used;
+            self.lru.insert(used, key);
         }
         Ok(())
     }
 
-    /// Runs `f` on the contents of a page: as of [`read_at`](Self::read_at) if set,
-    /// else the current contents.
+    /// Runs `f` on the current contents of a page (including the open transaction's
+    /// changes).
     pub fn read<R>(&mut self, key: PageKey, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
-        if let Some(at) = self.read_at {
-            let old = self
-                .history
-                .get(&key)
-                .and_then(|h| h.iter().find(|(until, _)| *until > at))
-                .map(|(_, img)| img)
-                .or_else(|| self.undo.as_ref()?.get(&key).map(|(img, _)| img));
-            if let Some(img) = old {
-                return Ok(f(img));
-            }
-        }
         self.load(key)?;
         Ok(f(&self.frames[&key].data))
+    }
+
+    /// The image of page `key` as of version `at` that differs from the cached page: the
+    /// one in `history`, or the open transaction's before-image.
+    fn image_at(&self, key: PageKey, at: u64) -> Option<&[u8]> {
+        self.history
+            .get(&key)
+            .and_then(|h| h.iter().find(|(until, _)| *until > at))
+            .map(|(_, img)| &img[..])
+            .or_else(|| self.undo.as_ref()?.get(&key).map(|(img, _)| &img[..]))
+    }
+
+    /// The contents of page `key` as of version `at` (`None` = the current contents), if
+    /// they can be read without loading the page: for a cache hit, under the shared lock.
+    pub fn cached(&self, key: PageKey, at: Option<u64>) -> Option<&[u8]> {
+        if let Some(img) = at.and_then(|at| self.image_at(key, at)) {
+            return Some(img);
+        }
+        let f = self.frames.get(&key)?;
+        self.touch(f);
+        Some(&f.data)
     }
 
     /// Pages in data file `file`, counting pages so far only in the cache or history.
@@ -288,12 +347,8 @@ impl Pager {
     /// bringing it into the cache, so a backup does not push out the working set.
     pub fn copy_page_at(&mut self, key: PageKey, at: u64, out: &mut [u8]) -> Result<()> {
         let img = self
-            .history
-            .get(&key)
-            .and_then(|h| h.iter().find(|(until, _)| *until > at))
-            .map(|(_, img)| img)
-            .or_else(|| self.undo.as_ref()?.get(&key).map(|(img, _)| img))
-            .or_else(|| self.frames.get(&key).map(|f| &f.data));
+            .image_at(key, at)
+            .or_else(|| self.frames.get(&key).map(|f| &f.data[..]));
         match img {
             Some(img) => out.copy_from_slice(img),
             None => out.copy_from_slice(&self.read_disk(key)?),
@@ -338,7 +393,6 @@ impl Pager {
     /// before-image saved on first write; a page beyond the transaction's size cap fails
     /// with [`Error::TransactionTooLarge`] and changes nothing.
     pub fn write(&mut self, key: PageKey) -> Result<&mut [u8]> {
-        debug_assert!(self.read_at.is_none(), "a write while reading a snapshot");
         if let Some(undo) = &self.undo
             && undo.len() >= self.max_tx_pages
             && !undo.contains_key(&key)
@@ -352,18 +406,20 @@ impl Pager {
         {
             undo.insert(key, (f.data.clone(), f.dirty));
             f.pinned = true;
-            self.lru.remove(&f.tick);
+            self.lru.remove(&f.lru_key);
+            f.lru_key = 0;
         }
         f.dirty = true;
         Ok(&mut f.data)
     }
 
     fn unpin(&mut self, key: PageKey) {
+        let tick = self.next_tick();
         if let Some(f) = self.frames.get_mut(&key) {
             f.pinned = false;
-            self.tick += 1;
-            f.tick = self.tick;
-            self.lru.insert(f.tick, key);
+            *f.used.get_mut() = tick;
+            f.lru_key = tick;
+            self.lru.insert(tick, key);
         }
     }
 
