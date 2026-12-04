@@ -5,9 +5,12 @@ use std::collections::BTreeMap;
 use graphbuff_core::{Error, Result, Value};
 use std::rc::Rc;
 
-use graphbuff_cypher::ast::{BinaryOp, Expr, LabelExpr, MapProjectionItem, Quantifier, Query, SubqueryKind, UnaryOp};
+use graphbuff_cypher::ast::{
+    BinaryOp, Clause, Expr, LabelExpr, MapProjectionItem, PatternPart, Quantifier, Query, QueryMode, SingleQuery, SubqueryKind,
+    UnaryOp,
+};
 
-use crate::context::{Env, Executor, Row, Scope};
+use crate::context::{Env, Executor, Row, Scope, SubSource};
 use crate::plan::QueryPlan;
 use crate::ops::{add, arith, cypher_cmp, cypher_eq};
 
@@ -64,6 +67,40 @@ impl Executor<'_> {
     /// `EXISTS { … }`, `COUNT { … }`, `COLLECT { … }`: runs the subquery from a row with
     /// every variable visible here.
     fn eval_subquery(&self, kind: SubqueryKind, query: &Query, env: &Env) -> Result<Value> {
+        let source = SubSource::Query(query as *const Query as usize);
+        self.run_expression_subquery(kind, source, || Ok(query.clone()), env)
+    }
+
+    /// A pattern predicate (`WHERE (a)-->(:B)`): whether `EXISTS { MATCH part }` finds a
+    /// row, planned like any `MATCH`.
+    fn eval_pattern_predicate(&self, part: &PatternPart, env: &Env) -> Result<bool> {
+        let source = SubSource::Pattern(part as *const PatternPart as usize);
+        let query = || {
+            Ok(Query {
+                parts: vec![SingleQuery {
+                    clauses: vec![Clause::Match {
+                        optional: false,
+                        patterns: vec![part.clone()],
+                        search: None,
+                        where_: None,
+                    }],
+                }],
+                union_all: false,
+                mode: QueryMode::Run,
+            })
+        };
+        Ok(self.run_expression_subquery(SubqueryKind::Exists, source, query, env)? == Value::Bool(true))
+    }
+
+    /// Plans (once per `source` and set of visible variables) and runs an expression
+    /// subquery; `query` gives its text only when it must be planned.
+    fn run_expression_subquery(
+        &self,
+        kind: SubqueryKind,
+        source: SubSource,
+        query: impl FnOnce() -> Result<Query>,
+        env: &Env,
+    ) -> Result<Value> {
         let mut names: Vec<String> = Vec::new();
         let visible = env.scope.names().iter().chain(env.locals.iter().map(|(n, _)| n));
         for n in visible {
@@ -71,12 +108,12 @@ impl Executor<'_> {
                 names.push(n.clone());
             }
         }
-        let key = (query as *const Query as usize, names.clone());
+        let key = (source, names.clone());
         let cached = self.subplans.borrow().get(&key).cloned();
         let plan = match cached {
             Some(p) => p,
             None => {
-                let p = Rc::new(QueryPlan::build_expression_subquery(kind, query, self, &names)?);
+                let p = Rc::new(QueryPlan::build_expression_subquery(kind, &query()?, self, &names)?);
                 self.subplans.borrow_mut().insert(key, p.clone());
                 p
             }
@@ -163,7 +200,7 @@ impl Executor<'_> {
                 Ok(value)
             }
             Expr::Quantified { kind, var, list, pred } => self.eval_quantified(*kind, var, list, pred, env),
-            Expr::PatternPredicate(part) => Ok(Value::Bool(self.pattern_exists(part, env)?)),
+            Expr::PatternPredicate(part) => Ok(Value::Bool(self.eval_pattern_predicate(part, env)?)),
         }
     }
 

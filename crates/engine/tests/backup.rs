@@ -200,3 +200,57 @@ fn bad_backups_are_refused() {
     let e = mgr.backup_database("graphbuff", &t.join("b")).unwrap_err();
     assert!(e.to_string().contains("not empty"), "{e}");
 }
+
+#[test]
+fn a_failed_replace_keeps_the_old_database() {
+    let t = TempDir::new("rollback");
+    let mgr = persistent_manager(&t);
+    mgr.database("graphbuff").unwrap().execute("CREATE (:Old), (:Old)").unwrap();
+    mgr.session().execute("ALTER DATABASE graphbuff SET ACCESS READ ONLY").unwrap();
+    let other = Database::open(StorageMode::persistent(t.join("other"))).unwrap();
+    other.execute("CREATE (:New)").unwrap();
+    other.backup(&t.join("b")).unwrap();
+    drop(other);
+
+    // The catalog cannot be written: the new database is moved in, then out again.
+    let blocker = t.join("data").join("catalog.tmp");
+    fs::create_dir_all(&blocker).unwrap();
+    mgr.restore_database("graphbuff", &t.join("b"), true).unwrap_err();
+    let db = mgr.database("graphbuff").unwrap();
+    assert_eq!(int(&db, "MATCH (n:Old) RETURN count(n)"), 2);
+    assert_eq!(int(&db, "MATCH (n:New) RETURN count(n)"), 0);
+    assert!(db.is_read_only());
+    drop(db);
+    let leftovers: Vec<_> = fs::read_dir(t.join("data").join("databases"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(leftovers, ["graphbuff"]);
+
+    fs::remove_dir(&blocker).unwrap();
+    drop(mgr);
+    let mgr = DatabaseManager::open(t.join("data")).unwrap();
+    assert_eq!(int(&mgr.database("graphbuff").unwrap(), "MATCH (n:Old) RETURN count(n)"), 2);
+}
+
+#[test]
+fn an_interrupted_replace_is_recovered_on_open() {
+    let t = TempDir::new("recover");
+    let mgr = persistent_manager(&t);
+    mgr.database("graphbuff").unwrap().execute("CREATE (:Old)").unwrap();
+    drop(mgr);
+    let databases = t.join("data").join("databases");
+
+    // Stopped after the old directory was moved aside, before the new one was moved in.
+    fs::rename(databases.join("graphbuff"), databases.join(".replaced-graphbuff")).unwrap();
+    let mgr = DatabaseManager::open(t.join("data")).unwrap();
+    assert_eq!(int(&mgr.database("graphbuff").unwrap(), "MATCH (n:Old) RETURN count(n)"), 1);
+    assert!(!databases.join(".replaced-graphbuff").exists());
+    drop(mgr);
+
+    // Stopped after the new one was moved in: the one set aside goes.
+    fs::create_dir_all(databases.join(".replaced-graphbuff")).unwrap();
+    let mgr = DatabaseManager::open(t.join("data")).unwrap();
+    assert_eq!(int(&mgr.database("graphbuff").unwrap(), "MATCH (n:Old) RETURN count(n)"), 1);
+    assert!(!databases.join(".replaced-graphbuff").exists());
+}

@@ -27,7 +27,7 @@ use graphbuff_cypher::ast::{Expr, NodePattern, RelPattern, SortItem, VarLength};
 use crate::context::{Env, Executor, Frame, Row, Scope};
 use crate::exec::Grouping;
 use crate::exec::compare_sort_keys;
-use crate::matcher::SeekKind;
+use crate::seek::SeekKind;
 use crate::text_index::TextMatch;
 use crate::ops::cypher_eq;
 use crate::plan::{CompositeSeek, Item, MatchPlan, Operator, SeekSource, Start, Step, profile_key};

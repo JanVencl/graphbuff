@@ -280,6 +280,7 @@ fn users_without_accounts_and_in_the_system_database() {
 const HELLO: u8 = 0x01;
 const RUN: u8 = 0x10;
 const BEGIN: u8 = 0x11;
+const COMMIT: u8 = 0x12;
 const RESET: u8 = 0x0F;
 const PULL: u8 = 0x3F;
 const LOGON: u8 = 0x6A;
@@ -413,6 +414,20 @@ fn bolt_logins_and_roles() {
     // A role taken away applies to open connections at once.
     b.run("REVOKE ROLE editor FROM bo", None).unwrap();
     assert_eq!(bo.run("CREATE (:Made)", None).unwrap_err(), FORBIDDEN);
+    // A role on a database holds through an alias for it, in a transaction as well.
+    b.run("CREATE DATABASE movies", None).unwrap();
+    b.run("CREATE ALIAS films FOR DATABASE movies", None).unwrap();
+    b.run("GRANT ROLE editor ON DATABASE movies TO bo", None).unwrap();
+    bo.run("CREATE (:Film)", Some("films")).unwrap();
+    bo.send(BEGIN, vec![PackValue::map([("db", s("films"))])]);
+    assert_eq!(bo.recv().0, SUCCESS);
+    bo.send(RUN, vec![s("CREATE (:Film)"), PackValue::Map(BTreeMap::new()), PackValue::Map(BTreeMap::new())]);
+    assert_eq!(bo.recv().0, SUCCESS);
+    bo.send(PULL, vec![PackValue::map([("n", PackValue::Int(-1))])]);
+    assert_eq!(bo.recv().0, SUCCESS);
+    bo.send(COMMIT, vec![]);
+    assert_eq!(bo.recv().0, SUCCESS);
+    assert_eq!(bo.run("MATCH (f:Film) RETURN count(f)", Some("movies")).unwrap(), vec![vec![PackValue::Int(2)]]);
     // So does a dropped account.
     b.run("DROP USER bo", None).unwrap();
     assert_eq!(bo.run("RETURN 1", None).unwrap_err(), "Neo.ClientError.Security.Unauthorized");
@@ -917,6 +932,13 @@ fn api_tokens_over_http() {
     for other in [&root, &admin_write, &ed_write] {
         assert_eq!(http(addr, "POST", &path, Some(other), body).status, 404);
     }
+    assert_eq!(http(addr, "POST", &format!("{path}/commit"), Some(&movies), Some("")).status, 200);
+    // Through an alias as well: roles are on the database it names, as for USE.
+    let begin = http(addr, "POST", "/db/films/tx", Some(&movies), Some(""));
+    assert_eq!(begin.status, 201, "{}", begin.body);
+    let path = begin.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("location")).unwrap().1.clone();
+    let r = http(addr, "POST", &path, Some(&movies), body);
+    assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(http(addr, "POST", &format!("{path}/commit"), Some(&movies), Some("")).status, 200);
     let begin = http(addr, "POST", "/db/movies/tx", Some(&admin_read), Some(""));
     let path = begin.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("location")).unwrap().1.clone();

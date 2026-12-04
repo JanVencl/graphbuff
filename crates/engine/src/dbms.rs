@@ -44,6 +44,8 @@ use graphbuff_cypher::ast::{
     DatabaseCommand, DbName, ExistingDatabase, Expr, ShowDatabases, Statement,
 };
 
+use graphbuff_core::sync_dir;
+
 use crate::{
     BoxedStore, DEFAULT_MAX_TRANSACTION_BYTES, Database, Error, HybridOptions, PersistentOptions, QueryResult, QueryStats, Result, ResultValue,
     StorageMode, SyncPolicy, Value,
@@ -269,6 +271,29 @@ pub(crate) fn normalize_name(raw: &str) -> Result<String> {
         return invalid("it is a reserved device name on Windows");
     }
     Ok(name)
+}
+
+/// Where [`DatabaseManager::install`] keeps the directory of the database `name` it
+/// replaces until the catalog names the new one (`.` cannot start a database name).
+fn replaced_dir(name: &str) -> String {
+    format!(".replaced-{name}")
+}
+
+/// Undoes a replacement of database `name` that a crash interrupted before the new
+/// directory was moved in: moves the old one back. Returns the directory set aside, if
+/// any is left: the new one was moved in, and the old one can go once it opens.
+fn recover_replaced(databases: &Path, name: &str) -> Result<Option<PathBuf>> {
+    let aside = databases.join(replaced_dir(name));
+    if !aside.exists() {
+        return Ok(None);
+    }
+    let dir = databases.join(name);
+    if dir.exists() {
+        return Ok(Some(aside));
+    }
+    fs::rename(&aside, &dir).map_err(io(&aside, "moving back"))?;
+    sync_dir(databases)?;
+    Ok(None)
 }
 
 fn not_found(name: &str) -> Error {
@@ -502,8 +527,18 @@ impl DatabaseManager {
                 }
                 let mut dbs = BTreeMap::new();
                 for (name, storage) in file.dbs {
-                    let db = open_db(Some(&root), &name, &storage, false)
+                    let aside = recover_replaced(&root.join(DATABASES_DIR), &name)
                         .map_err(|e| Error::Storage(format!("opening database `{name}`: {e}")))?;
+                    let db = open_db(Some(&root), &name, &storage, false).map_err(|e| {
+                        let kept = aside
+                            .as_ref()
+                            .map(|a| format!(" (the database it replaced is kept in {})", a.display()))
+                            .unwrap_or_default();
+                        Error::Storage(format!("opening database `{name}`: {e}{kept}"))
+                    })?;
+                    if let Some(aside) = aside {
+                        let _ = fs::remove_dir_all(aside);
+                    }
                     db.set_read_only(file.read_only.contains(&name));
                     dbs.insert(name, Entry { storage, db });
                 }
@@ -906,6 +941,10 @@ impl DatabaseManager {
 
     /// Makes the store built in `tmp` database `name`, replacing an existing one (see
     /// [`check_replaceable`](Self::check_replaceable)). Removes `tmp` on failure.
+    ///
+    /// The old database's directory is moved aside, not deleted, until the catalog file
+    /// names the new one: if anything fails before, the old database comes back as it
+    /// was. After a crash in between, [`open_with`](Self::open_with) moves it back.
     fn install(&self, root: &Path, name: &str, tmp: &Path, storage: StorageKind, overwrite: bool) -> Result<()> {
         let mut cat = self.write();
         let fail = |e: Error| {
@@ -913,12 +952,21 @@ impl DatabaseManager {
             e
         };
         self.check_replaceable(&cat, name, overwrite).map_err(fail)?;
-        let dir = root.join(DATABASES_DIR).join(name);
-        let mut read_only = false;
+        let databases = root.join(DATABASES_DIR);
+        let dir = databases.join(name);
+        let aside = databases.join(replaced_dir(name));
+        if aside.exists() {
+            fs::remove_dir_all(&aside).map_err(io(&aside, "removing stale")).map_err(fail)?;
+        }
+        // The old database, closed so that its directory can move.
+        let mut old: Option<(StorageKind, bool)> = None;
         if let Some(entry) = cat.dbs.remove(name) {
-            read_only = entry.db.is_read_only();
             match Arc::try_unwrap(entry.db) {
-                Ok(db) => drop(db), // closes its files and releases its lock
+                Ok(db) => {
+                    let read_only = db.is_read_only();
+                    drop(db); // closes its files and releases its lock
+                    old = Some((entry.storage, read_only));
+                }
                 Err(db) => {
                     cat.dbs.insert(name.to_string(), Entry { storage: entry.storage, db });
                     return Err(fail(Error::Runtime(format!(
@@ -927,18 +975,72 @@ impl DatabaseManager {
                 }
             }
         }
-        if dir.exists() {
-            fs::remove_dir_all(&dir).map_err(io(&dir, "removing"))?;
+        let read_only = old.as_ref().is_some_and(|(_, r)| *r);
+
+        let swap = || -> Result<Db> {
+            if dir.exists() {
+                fs::rename(&dir, &aside).map_err(io(&dir, "moving aside"))?;
+            }
+            fs::rename(tmp, &dir).map_err(io(&dir, "moving the new database to"))?;
+            sync_dir(&databases)?;
+            self.open_configured(root, name, &storage, read_only)
+        };
+        let result = swap().and_then(|db| {
+            cat.dbs.insert(name.to_string(), Entry { storage: storage.clone(), db });
+            self.save(&cat)
+        });
+        match result {
+            Ok(()) => {
+                // Best effort: a directory left aside is removed when the manager next opens.
+                let _ = fs::remove_dir_all(&aside);
+                Ok(())
+            }
+            Err(e) => {
+                cat.dbs.remove(name); // closes the new database, if it opened
+                if dir.exists() && !tmp.exists() {
+                    let _ = fs::remove_dir_all(&dir);
+                }
+                let _ = fs::remove_dir_all(tmp);
+                if aside.exists() {
+                    if let Err(back) = fs::rename(&aside, &dir) {
+                        return Err(Error::Storage(format!(
+                            "{e}; and the old database `{name}` could not be moved back from {}: {back}",
+                            aside.display()
+                        )));
+                    }
+                    let _ = sync_dir(&databases);
+                }
+                if let Some((old_storage, read_only)) = old {
+                    match self.open_configured(root, name, &old_storage, read_only) {
+                        Ok(db) => {
+                            cat.dbs.insert(name.to_string(), Entry { storage: old_storage, db });
+                        }
+                        Err(back) => {
+                            return Err(Error::Storage(format!(
+                                "{e}; and the old database `{name}` could not be reopened: {back}"
+                            )));
+                        }
+                    }
+                }
+                Err(e)
+            }
         }
-        fs::rename(tmp, &dir).map_err(io(&dir, "moving the new database to"))?;
-        let db = open_db(Some(root), name, &storage, false)?;
+    }
+
+    /// Opens database `name` from its directory, with the manager's settings applied.
+    fn open_configured(&self, root: &Path, name: &str, storage: &StorageKind, read_only: bool) -> Result<Db> {
+        let db = open_db(Some(root), name, storage, false)?;
         db.set_read_only(read_only);
+        self.configure(&db);
+        Ok(db)
+    }
+
+    /// Applies the manager's settings shared by all its databases to `db`.
+    fn configure(&self, db: &Db) {
         db.set_import_dir(self.import_dir());
         db.set_csv_urls(self.csv_urls());
         db.set_procedures(self.procedures());
-        self.apply_backends(&db);
-        cat.dbs.insert(name.to_string(), Entry { storage, db });
-        self.save(&cat)
+        self.apply_backends(db);
     }
 
     /// Creates a database. `storage: None` uses the manager's default storage.
@@ -971,10 +1073,7 @@ impl DatabaseManager {
             }
         }
         let db = open_db(self.root(), &name, &storage, true)?;
-        db.set_import_dir(self.import_dir());
-        db.set_csv_urls(self.csv_urls());
-        db.set_procedures(self.procedures());
-        self.apply_backends(&db);
+        self.configure(&db);
         cat.dbs.insert(name.clone(), Entry { storage, db });
         if let Err(e) = self.save(&cat) {
             cat.dbs.remove(&name);
@@ -1135,14 +1234,13 @@ impl DatabaseManager {
                 )));
             }
         };
+        let read_only = db.is_read_only();
         drop(db); // closes its files and releases its lock
         if let Err(e) = self.save(cat) {
             // Still listed on disk: bring it back so memory matches the catalog file.
             if let Ok(db) = open_db(self.root(), name, &entry.storage, false) {
-                db.set_import_dir(self.import_dir());
-        db.set_csv_urls(self.csv_urls());
-                db.set_procedures(self.procedures());
-        self.apply_backends(&db);
+                db.set_read_only(read_only);
+                self.configure(&db);
                 cat.dbs.insert(
                     name.to_string(),
                     Entry {
@@ -1216,7 +1314,8 @@ impl DatabaseManager {
             .map_err(io(&tmp, "writing"))?;
         drop(f);
         let dst = root.join(CATALOG_FILE);
-        fs::rename(&tmp, &dst).map_err(io(&dst, "replacing"))
+        fs::rename(&tmp, &dst).map_err(io(&dst, "replacing"))?;
+        sync_dir(root)
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Catalog> {

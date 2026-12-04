@@ -13,7 +13,8 @@ use graphbuff_cypher::ast::{Clause, Expr, PatternPart, Projection, Query};
 use crate::aggregate::{Accumulator, AggSpec, extract_aggregates};
 use crate::context::{Env, Executor, Frame, Row, Scope};
 use crate::exec::{RawResult, extend_scope, initial_bound};
-use crate::matcher::{MatchState, extract_hints};
+use crate::seek::extract_hints;
+use super::legacy_matcher::MatchState;
 use crate::ops::order_cmp;
 
 /// A projected row: (output values, source row, aggregate values).
@@ -128,7 +129,7 @@ impl Executor<'_> {
                         pattern,
                         on_create,
                         on_match,
-                    } => self.exec_merge(pattern, on_create, on_match, frame)?,
+                    } => self.exec_merge_legacy(pattern, on_create, on_match, frame)?,
                     Clause::Set(items) => {
                         for row in &frame.rows {
                             for item in items {

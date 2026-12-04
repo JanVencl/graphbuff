@@ -1061,7 +1061,7 @@ fn call_in_transactions_over_http() {
     // In an explicit transaction it is refused, and the transaction stays usable.
     let tx = begin(&mut c, "/tx");
     let r = c.query(&tx, "CALL { CREATE (:B) } IN TRANSACTIONS", "{}");
-    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body.contains("can only run as a query of its own, not inside an explicit transaction"), "{}", r.body);
     assert!(r.body.contains("explicit transaction"), "{}", r.body);
     assert!(!rolled_back(&r), "{}", r.body);
     c.rows(&tx, "CREATE (:B)", "{}");

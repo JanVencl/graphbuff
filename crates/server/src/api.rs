@@ -16,16 +16,19 @@ use crate::log::Log;
 use crate::throttle::{self, Throttle};
 use crate::json::{self, Json, encode_result, to_value, write_str};
 use crate::tx::{Transactions, TxError};
+use crate::running::Stop;
 use crate::users::{self, Access, Principal, Users};
 
 mod admin;
 mod ctx;
 mod query;
+mod statement;
 mod transactions;
 
 use admin::*;
 pub(crate) use ctx::*;
 use query::*;
+pub(crate) use statement::*;
 pub(crate) use transactions::*;
 
 pub(crate) fn handle(ctx: &Ctx, req: &Request, peer: &str, out: &mut Out<'_>) -> Response {

@@ -210,7 +210,7 @@ pub(super) fn plan_match(
 pub(super) fn plan_shortest_part(
     ex: &Executor,
     part: &PatternPart,
-    hints: &[crate::matcher::SeekHint],
+    hints: &[crate::seek::SeekHint],
     placed: &mut HashSet<String>,
     hidden: &mut Vec<String>,
     rels_so_far: &[String],
@@ -268,7 +268,7 @@ pub(super) fn plan_pattern_part(
     ex: &Executor,
     part: &PatternPart,
     how: PartStart,
-    hints: &[crate::matcher::SeekHint],
+    hints: &[crate::seek::SeekHint],
     placed: &mut HashSet<String>,
     hidden: &mut Vec<String>,
     rels_so_far: &[String],
@@ -378,7 +378,7 @@ pub(super) fn choose_start(
     ex: &Executor,
     var: &str,
     start_np: &NodePattern,
-    hints: &[crate::matcher::SeekHint],
+    hints: &[crate::seek::SeekHint],
     placed: &HashSet<String>,
 ) -> Start {
     if placed.contains(var) {
@@ -487,7 +487,7 @@ pub(super) fn index_seeks(
 pub(super) fn rel_seeks(
     ex: &Executor,
     rp: &RelPattern,
-    hints: &[crate::matcher::SeekHint],
+    hints: &[crate::seek::SeekHint],
     placed: &HashSet<String>,
 ) -> (Vec<SeekSource>, Vec<CompositeSeek>) {
     if rp.length.is_some() || rp.types.len() != 1 {
@@ -509,7 +509,7 @@ pub(super) fn rel_seekable(
     ex: &Executor,
     part: &PatternPart,
     ri: usize,
-    hints: &[crate::matcher::SeekHint],
+    hints: &[crate::seek::SeekHint],
     placed: &HashSet<String>,
 ) -> bool {
     let (rp, right) = &part.chain[ri];

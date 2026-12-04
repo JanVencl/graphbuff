@@ -44,7 +44,7 @@ pub use kernels::{
 pub use hybrid::{HybridGraph, HybridOptions, SyncPolicy};
 pub use maintenance::{BackupInfo, CheckReport};
 pub use memory::MemoryGraph;
-pub use persistent::{BulkLoader, DEFAULT_MAX_TRANSACTION_BYTES, PersistentGraph, PersistentOptions};
+pub use persistent::{BulkLoader, DEFAULT_MAX_TRANSACTION_BYTES, PersistentGraph, PersistentOptions, sync_dir};
 pub use storage::{StorageMode, open_store};
 pub use store::{
     Adjacency, BoxedStore, Changes, ConstraintDef, ConstraintKind, Direction, Expansion, GraphStore, PropertyType,

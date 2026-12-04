@@ -25,7 +25,7 @@ fn tx_path(db: &str, id: &str) -> String {
 
 /// `POST /db/{name}/tx`: begins a transaction. The body may be empty or `{}`.
 pub(super) fn begin(&(ctx, me): &Req, db: Option<&str>, req: &Request) -> Response {
-    if let Err(e) = check_as(me.who, ctx.access_on(me.who, &tx_database(ctx, db)), Access::Read, "a transaction") {
+    if let Err(e) = check_as(me.who, ctx.access_to(me.who, &tx_database(ctx, db)), Access::Read, "a transaction") {
         return query_error(&e);
     }
     let text = match json_body(req) {
@@ -86,21 +86,19 @@ pub(super) fn in_transaction(&(ctx, me): &Req, db: Option<&str>, id: &str, req: 
         Err(m) => return error(400, "BadRequest", &m),
     };
     // Statements rejected here leave the transaction open.
-    let parsed = match transaction_query(&name, &query, &params) {
+    let parsed = match ctx.transaction_statement(me.who, &name, &query, &params) {
         Ok(q) => q,
         Err(e) => return query_error(&e),
     };
-    let (needed, what) = authorize_query(&ctx.mgr, &name, &parsed);
-    if let Err(e) = check_as(me.who, ctx.access_on(me.who, &name), needed, what) {
-        return query_error(&e);
-    }
-    let started = Instant::now();
+    // The transaction shows the statement it runs (see `tx`).
+    let caller = Caller { protocol: "http", who: me.who, peer: me.peer, connection: "http" };
+    let tracked = ctx.track(&caller, &name, &query, None, Listing::Unlisted);
     let result = ctx.txs.run(me.who, &name, id, (parsed, &query), params, ctx.query_options(timeout).timeout);
     let failure = match &result {
         Err(TxError::Failed(e)) => Some(e),
         _ => None,
     };
-    ctx.finished("http", &name, me.who, &query, started.elapsed(), failure);
+    tracked.end(failure, failure);
     match result {
         Ok(r) => Response::json(200, encode_result(&r)),
         Err(e) => tx_error(e, true),
@@ -128,7 +126,7 @@ pub(crate) fn transaction_query(name: &str, text: &str, params: &BTreeMap<String
             }
             if query.mode != QueryMode::Explain && query.calls_in_transactions() {
                 return Err(Error::Semantic(
-                    "CALL { … } IN TRANSACTIONS commits transactions of its own, so it can only run as a query                      of its own, not inside an explicit transaction"
+                    "CALL { … } IN TRANSACTIONS commits transactions of its own, so it can only run as a query of its own, not inside an explicit transaction"
                         .into(),
                 ));
             }

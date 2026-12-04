@@ -42,7 +42,7 @@ mod fulltext;
 mod functions;
 mod import;
 mod index_cache;
-mod matcher;
+mod seek;
 mod ops;
 mod typecheck;
 mod plan;

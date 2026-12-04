@@ -28,7 +28,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::codec::{Decoder, Encoder, Records, crc32, frame};
-use crate::persistent::older_format;
+use crate::persistent::{older_format, sync_dir};
 use crate::store::{Adjacency, ConstraintDef, Direction, GraphStore, IndexDef, Scan, Snapshot};
 use crate::{Error, MemoryGraph, NodeId, RelId, Result, Value};
 
@@ -327,17 +327,6 @@ pub struct HybridGraph {
 fn io(path: &Path, what: &str) -> impl FnOnce(std::io::Error) -> Error {
     let ctx = format!("{what} {}", path.display());
     move |e| Error::io(ctx, e)
-}
-
-fn sync_dir(dir: &Path) -> Result<()> {
-    // Makes a rename durable. Windows has no directory handles to sync; NTFS journals
-    // the metadata change itself.
-    #[cfg(unix)]
-    File::open(dir)
-        .and_then(|d| d.sync_all())
-        .map_err(io(dir, "syncing directory"))?;
-    let _ = dir;
-    Ok(())
 }
 
 impl HybridGraph {

@@ -499,6 +499,70 @@ fn merge() {
     );
 }
 
+/// MERGE matches through a planned `MATCH`: index seeks, bound variables, paths, every
+/// match, and what earlier rows of the same clause created.
+#[test]
+fn merge_matches_like_match() {
+    let db = Database::in_memory();
+    run(&db, "CREATE INDEX tag_name FOR (t:Tag) ON (t.name)");
+    // Through the index too, a later row sees what an earlier one created.
+    run(&db, "UNWIND ['x', 'y', 'x', 'y', 'z'] AS n MERGE (:Tag {name: n})");
+    assert_eq!(scalar(&db, "MATCH (t:Tag) RETURN count(t)"), ResultValue::Int(3));
+
+    // Every match is a row, with the pattern's new variables bound.
+    run(&db, "CREATE (a:A {k: 1}), (a)-[:R]->(:B {v: 1}), (a)-[:R]->(:B {v: 2})");
+    let r = run(&db, "MATCH (a:A) MERGE (a)-[r:R]->(b:B) RETURN b.v, type(r) ORDER BY b.v");
+    assert_eq!(rows(&r), vec!["1, \"R\"", "2, \"R\""]);
+    assert_eq!(db.relationship_count(), 2);
+
+    // A path variable, matched and then created.
+    let r = run(&db, "MATCH (a:A) MERGE p = (a)-[:R]->(:B {v: 2}) RETURN length(p)");
+    assert_eq!(rows(&r), vec!["1"]);
+    let r = run(&db, "MATCH (a:A) MERGE p = (a)-[:S]->(:C) RETURN length(p), nodes(p)[1]:C");
+    assert_eq!(rows(&r), vec!["1, true"]);
+    run(&db, "MATCH (a:A) MERGE (a)-[:S]->(:C)");
+    assert_eq!(scalar(&db, "MATCH (:C) RETURN count(*)"), ResultValue::Int(1));
+
+    // An undirected pattern matches either way; one not found is created left to right.
+    let r = run(&db, "MATCH (b:B {v: 1}), (a:A) MERGE (b)-[:R]-(a) RETURN count(*)");
+    assert_eq!(rows(&r), vec!["1"]);
+    run(&db, "MATCH (b:B {v: 1}), (c:C) MERGE (b)-[:T]-(c)");
+    assert_eq!(scalar(&db, "MATCH (:B {v: 1})-[:T]->(:C) RETURN count(*)"), ResultValue::Int(1));
+
+    // A variable from OPTIONAL MATCH that is null cannot be merged on.
+    assert!(db.execute("OPTIONAL MATCH (x:Missing) MERGE (x)-[:R]->(:B)").is_err());
+    // Nor can a null property value.
+    assert!(db.execute("MERGE (:Tag {name: null})").is_err());
+}
+
+/// Pattern predicates are planned as `EXISTS { MATCH … }`: they see the variables of
+/// list comprehensions and quantifiers, and a null variable matches nothing.
+#[test]
+fn pattern_predicates_in_any_scope() {
+    let db = db_with(SOCIAL);
+    let r = run(
+        &db,
+        "MATCH (p:Person) RETURN p.name, [q IN [(p)-->(x) | x] WHERE (q)-[:WORKS_AT]->() | q.name] AS w ORDER BY p.name",
+    );
+    assert_eq!(rows(&r), vec!["\"Ann\", []", "\"Bob\", []", "\"Cat\", [\"Dan\"]", "\"Dan\", []"]);
+    let r = run(
+        &db,
+        "MATCH (p:Person) WHERE any(n IN ['Bob', 'Dan'] WHERE (p)-[:KNOWS]->({name: n})) RETURN p.name ORDER BY p.name",
+    );
+    assert_eq!(rows(&r), vec!["\"Ann\"", "\"Cat\""]);
+    let r = run(
+        &db,
+        "OPTIONAL MATCH (x:Missing) WITH x WHERE NOT (x)-->() RETURN exists((x)-->()) AS b",
+    );
+    assert_eq!(rows(&r), vec!["false"]);
+    // Variable length, and the same relationship the outer MATCH bound.
+    let r = run(
+        &db,
+        "MATCH (a:Person {name: 'Ann'})-[k:KNOWS]->(b) RETURN exists((a)-[:KNOWS*2..3]->(:Admin)), exists((a)-[k]->(b)), exists((b)-[k]->(a))",
+    );
+    assert_eq!(rows(&r), vec!["true, true, false"]);
+}
+
 #[test]
 fn pattern_predicates() {
     let db = db_with(SOCIAL);
