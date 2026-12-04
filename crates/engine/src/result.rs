@@ -60,12 +60,13 @@ impl ResultValue {
             Value::String(s) => ResultValue::String(s),
             // A list or map only this value holds gives up its items; a shared one is
             // copied item by item.
-            Value::List(items) => ResultValue::List(
-                graphbuff_core::take_items(items)
-                    .into_iter()
-                    .map(|v| Self::materialize(v, store))
+            Value::List(mut items) => ResultValue::List(match std::sync::Arc::get_mut(&mut items) {
+                Some(unique) => unique
+                    .iter_mut()
+                    .map(|v| Self::materialize(std::mem::take(v), store))
                     .collect::<Result<_>>()?,
-            ),
+                None => items.iter().map(|v| Self::materialize(v.clone(), store)).collect::<Result<_>>()?,
+            }),
             Value::Map(m) => ResultValue::Map(match std::sync::Arc::try_unwrap(m) {
                 Ok(m) => m.into_iter().map(|(k, v)| Ok((k, Self::materialize(v, store)?))).collect::<Result<_>>()?,
                 Err(m) => m
