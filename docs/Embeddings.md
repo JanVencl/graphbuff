@@ -331,7 +331,8 @@ precision    = "f32"    # optional: f32, f16 or int8; default: embedding.precisi
   dimensions match. A bad folder is skipped with a warning and the others still load.
   The weights are read on a model's first use.
 - Vectors match Hugging Face `transformers` (sentence-transformers' pooling; Nomic's own
-  model code for nomic-bert) to about 1e-6. The GPU gives slightly different floats than the CPU.
+  model code for nomic-bert) to about 1e-6 in f32 (see [Precision](#precision) for f16
+  and int8). The GPU gives slightly different floats than the CPU.
 
 ## Configuration
 
@@ -346,6 +347,77 @@ The `[embedding]` section of `graphbuff.toml`:
 | `max_loaded_models` | 2 | Models kept in memory; the least recently used one is unloaded |
 | `device` | `cpu` | `gpu` runs the models through wgpu (a build with `embed` and `gpu`, such as the macOS, Windows and `-gpu` Linux release archives) |
 | `precision` | `f32` | `f32`, `f16` or `int8`: how the models compute (see [Precision](#precision)). A model's own `precision` in `model.toml` wins |
+
+## Precision
+
+By default a model computes in f32, exactly as the weights were trained. Two reduced
+precisions trade a little accuracy for speed and memory:
+
+```toml
+# model.toml: this model only
+precision = "int8"
+
+# graphbuff.toml: every model that sets none
+[embedding]
+precision = "f16"
+```
+
+| `precision` | CPU | GPU (`device = "gpu"`) |
+|---|---|---|
+| `f32` (default) | every CPU | every GPU |
+| `f16` | x86-64 with AVX2, FMA and F16C | GPUs with f16 shaders (`shader-f16`) |
+| `int8` | x86-64 with AVX2 (faster with AVX-512 VNNI) | not available |
+
+- **int8:** as the model loads, each projection of the encoder (attention and
+  feed-forward) is quantized per output channel, symmetrically, to int8. The
+  activations are quantized per token as they reach the projection, and the products
+  are computed with integer instructions. The word embeddings are kept as int8 rows.
+  Layer norms, attention, pooling and the bge-m3 heads stay f32.
+- **f16:** the same weights are kept as f16 and widened as they are multiplied (CPU),
+  or the products run in f16 shaders (GPU).
+- Nothing is converted ahead of time: the model folder is the same for every
+  precision, and the weights may be F32, F16 or BF16 as published.
+- A precision the machine cannot run (int8 on a GPU, f16 on a CPU without F16C, either
+  on ARM) falls back to f32, with a warning in the log:
+
+  ```
+  WARN  embedding model `e5`: precision int8 is not available (int8 runs on the CPU only), so it runs in f32
+  ```
+- Vectors in f16 or int8 are close to the f32 ones but not equal. Embed a collection
+  and its queries with the same precision, or check that the small difference is fine
+  for your search (below).
+
+Measured on a 4-core Xeon (AVX-512 VNNI), 2 threads, texts of 8 to 40 words (29 tokens
+on average), `precisionbench` (below); texts/s at batch sizes 1, 32 and 128:
+
+| Model | Precision | Batch 1 | Batch 32 | Batch 128 | Memory after load | Peak memory |
+|---|---|---:|---:|---:|---:|---:|
+| bge-small-en | f32 | 27 | 21 | 21 | 145 MiB | 240 MiB |
+| | f16 | 59 | 48 | 45 | 90 MiB | 257 MiB |
+| | int8 | 128 | 117 | 101 | 55 MiB | 178 MiB |
+| multilingual-e5-small | f32 | 24 | 24 | 18.5 | 740 MiB | 874 MiB |
+| | f16 | 59 | 42 | 45 | 546 MiB | 721 MiB |
+| | int8 | 109 | 98 | 79 | 418 MiB | 570 MiB |
+| nomic-embed-text | f32 | 8.4 | 7.5 | 6.3 | 565 MiB | 983 MiB |
+| | f16 | 14.7 | 12.6 | 12.3 | 317 MiB | 766 MiB |
+| | int8 | 29 | 26 | 25 | 163 MiB | 518 MiB |
+
+Accuracy against f32 (cosine between the vectors of the same text; the retrieval set is
+40 short documents and 8 queries, and the overlap compares each query's 10 nearest
+documents):
+
+| Model | f16: smallest cosine | int8: smallest cosine | int8: top-10 overlap |
+|---|---:|---:|---:|
+| bge-small-en | 1.00000 | 0.9965 | 10/10 |
+| multilingual-e5-small | 1.00000 | 0.9979 | 9/10 or more |
+| nomic-embed-text | 1.00000 | 0.9917 (0.983 on 706 tokens of one phrase repeated) | 10/10 |
+
+In search, int8 moves an occasional neighbour near the cut-off; f16 is as good as f32.
+On a GPU, f16 halves the weights' memory; its speed was not measured here (no GPU).
+
+```
+cargo run --release -p graphbuff-embed --example precisionbench -- --model path/to/model --precision int8 [--threads N] [--device gpu]
+```
 
 ## Performance
 

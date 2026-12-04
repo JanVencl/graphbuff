@@ -17,8 +17,11 @@
 //!
 //! - on the CPU, the projections (attention and feed-forward) are [`Packed`] as int8 or
 //!   f16 and run on the host by [`crate::kernels`], with the bias and the GELU or SwiGLU
-//!   applied as each tile is computed; layer norms, attention and pooling stay f32 tensors.
-//!   The word embeddings are kept as int8 rows (with a scale each) or f16;
+//!   applied as each tile is computed. The whole encoder stack then runs on the host
+//!   (layer norms, rotary positions and attention in f32, each text only as long as its own
+//!   tokens); pooling and the optional heads stay f32 tensors. For int8, the inputs of the
+//!   projections behind a layer norm are smoothed with that norm's weights (no calibration
+//!   data). The word embeddings are kept as int8 rows (with a scale each) or f16;
 //! - on a GPU with f16 shaders (`f16` only), the projection weights are f16 tensors and
 //!   their products run in f16; the rest stays f32.
 //!
@@ -46,6 +49,8 @@ use crate::registry::{FeedForward, ModelConfig, Positions};
 use crate::tokenize::Padded;
 
 /// A projection: a Burn tensor (f32, or f16 on a GPU), or packed for the host kernels.
+// A model has a few dozen: boxing either variant would save nothing worth the indirection.
+#[allow(clippy::large_enum_variant)]
 enum Linear {
     Dense {
         /// `[in, out]` (Hugging Face stores `[out, in]`).
@@ -117,8 +122,8 @@ impl LayerNorm {
             }
             let mean = sum(row) / h as f32;
             let mut sq = [0f32; 8];
-            let chunks = row.chunks_exact(8);
-            let tail: f32 = chunks.remainder().iter().map(|x| (x - mean) * (x - mean)).sum();
+            let (chunks, rest) = row.as_chunks::<8>();
+            let tail: f32 = rest.iter().map(|x| (x - mean) * (x - mean)).sum();
             for c in chunks {
                 for (s, x) in sq.iter_mut().zip(c) {
                     *s += (x - mean) * (x - mean);
@@ -135,8 +140,8 @@ impl LayerNorm {
 /// The sum of `v`, in eight lanes (so that it vectorizes).
 fn sum(v: &[f32]) -> f32 {
     let mut lanes = [0f32; 8];
-    let chunks = v.chunks_exact(8);
-    let tail: f32 = chunks.remainder().iter().sum();
+    let (chunks, rest) = v.as_chunks::<8>();
+    let tail: f32 = rest.iter().sum();
     for c in chunks {
         for (s, x) in lanes.iter_mut().zip(c) {
             *s += x;
@@ -147,9 +152,9 @@ fn sum(v: &[f32]) -> f32 {
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut lanes = [0f32; 8];
-    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
-    let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
-    for (x, y) in ca.zip(cb) {
+    let ((ca, ra), (cb, rb)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    let tail: f32 = ra.iter().zip(rb).map(|(x, y)| x * y).sum();
+    for (x, y) in ca.iter().zip(cb) {
         for i in 0..8 {
             lanes[i] += x[i] * y[i];
         }

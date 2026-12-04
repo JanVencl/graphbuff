@@ -345,6 +345,8 @@ impl Packed {
 struct Int8Job<'a> {
     w: &'a [i8],
     ws: &'a [f32],
+    // Only the VNNI kernel (x86-64) offsets its inputs.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     sum128: &'a [i32],
     kp: usize,
     x: &'a [u8],
@@ -422,8 +424,7 @@ fn quantize_row(isa: Isa, x: &[f32], q: &mut [u8], offset: u8) -> f32 {
 #[inline(always)]
 fn quantize(x: &[f32], q: &mut [u8], offset: u8) -> f32 {
     let mut lanes = [0f32; 16];
-    let chunks = x.chunks_exact(16);
-    let rest = chunks.remainder();
+    let (chunks, rest) = x.as_chunks::<16>();
     for c in chunks {
         for (m, v) in lanes.iter_mut().zip(c) {
             let a = v.abs();
