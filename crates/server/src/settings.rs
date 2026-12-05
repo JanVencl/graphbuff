@@ -389,8 +389,11 @@ impl Toml {
     }
 }
 
+/// A setting: its key, what it holds, and what it does.
+type Setting = (&'static str, Kind, &'static str);
+
 /// Every setting, by section: what it holds, and what it does (for `SHOW SETTINGS`).
-const SETTINGS: &[(&str, &[(&str, Kind, &str)])] = &[
+const SETTINGS: &[(&str, &[Setting])] = &[
     (
         "server",
         &[
