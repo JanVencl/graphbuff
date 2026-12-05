@@ -40,7 +40,7 @@ const TOKEN_MASK: u64 = (1 << TOKEN_BITS) - 1;
 /// The number a graph node of vector `token` of entity `entity` is saved as; `None` if
 /// they do not fit (the graph is not saved then).
 fn node_key(entity: u64, token: usize) -> Option<u64> {
-    (entity < (1 << (64 - TOKEN_BITS)) - 1 && (token as u64) <= TOKEN_MASK).then(|| entity << TOKEN_BITS | token as u64)
+    (entity < (1 << (64 - TOKEN_BITS)) - 1 && (token as u64) <= TOKEN_MASK).then_some(entity << TOKEN_BITS | token as u64)
 }
 
 /// The query vectors of `value` (`None` for null): a list of vectors of the index's
@@ -497,7 +497,7 @@ impl MultiIndex {
         let d = dimensions(&self.def);
         let wanted: usize = updates.iter().filter_map(|(_, doc)| doc.as_ref()).map(|doc| doc.vectors.len() / d).sum();
         if let Tokens::Compressed(c) = &self.tokens
-            && c.book.len() == 0
+            && c.book.is_empty()
             && wanted > 0
         {
             // No centroids yet (there were no vectors to train them on).
@@ -652,12 +652,12 @@ impl MultiIndex {
         let docs = read_docs(store, def, interrupt)?;
         // The directions and norms of each entity's vectors that are not zero, and whether
         // one is.
-        let directions: Vec<(Vec<(Vec<f32>, f64)>, bool)> = docs
+        let directions: Vec<_> = docs
             .iter()
             .map(|(_, doc)| {
                 let all: Vec<_> = doc.vectors.chunks_exact(d).map(direction).collect();
                 let zero = all.iter().any(Option::is_none);
-                (all.into_iter().flatten().collect(), zero)
+                (all.into_iter().flatten().collect::<Vec<(Vec<f32>, f64)>>(), zero)
             })
             .collect();
         interrupt()?;
@@ -779,7 +779,7 @@ impl MultiIndex {
         let live = assigned.len();
         let dropped = again.len() / d;
         let outgrown = live > 64 && live as u64 > 2 * saved.trained;
-        if book.len() == 0 || outgrown || (dropped > 64 && dropped > live / LOAD_DROPPED_SHARE) {
+        if book.is_empty() || outgrown || (dropped > 64 && dropped > live / LOAD_DROPPED_SHARE) {
             return Ok(None);
         }
         let mut nearest = assign(book.centroids(), d, &again).into_iter();
@@ -812,7 +812,7 @@ impl MultiIndex {
         let total: f64 = q
             .iter()
             .map(|a| {
-                let best = match &self.tokens {
+                match &self.tokens {
                     Tokens::Flat { rows, .. } => {
                         let d = rows.dims();
                         mine.iter()
@@ -826,8 +826,7 @@ impl MultiIndex {
                             .fold(start, f64::max)
                     }
                     Tokens::Compressed(_) => unreachable!("scored by `compressed_scores`"),
-                };
-                best
+                }
             })
             .sum();
         total / q.len() as f64

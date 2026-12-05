@@ -425,13 +425,13 @@ fn rejects_an_older_format() {
     let mut bytes = fs::read(&meta_path).unwrap();
     bytes[..8].copy_from_slice(b"GBMETA11");
     fs::write(&meta_path, &bytes).unwrap();
-    let e = PersistentGraph::open(PersistentOptions::new(&dir.0)).err().expect("rejected");
+    let e = PersistentGraph::open(PersistentOptions::new(&dir.0)).expect_err("rejected");
     assert!(e.to_string().contains("no longer supported"), "{e}");
 
     bytes[..8].copy_from_slice(META_MAGIC);
     fs::write(&meta_path, &bytes).unwrap();
     fs::write(dir.0.join(WAL_FILE), b"GBPWALv9").unwrap();
-    let e = PersistentGraph::open(PersistentOptions::new(&dir.0)).err().expect("rejected");
+    let e = PersistentGraph::open(PersistentOptions::new(&dir.0)).expect_err("rejected");
     assert!(e.to_string().contains("no longer supported"), "{e}");
 }
 

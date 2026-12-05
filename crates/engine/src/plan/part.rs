@@ -300,6 +300,7 @@ pub(super) fn plan_part(q: &SingleQuery, ex: &Executor, imported: &[String]) -> 
 /// Plans `CALL name(args) [YIELD …]`. `standalone`: the call is the whole query part, so
 /// it may leave out the parentheses (arguments come from the parameters of the same
 /// names) and `YIELD` (every output is returned), and may use `YIELD *`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn plan_procedure_call(
     ex: &Executor,
     input: Box<Operator>,

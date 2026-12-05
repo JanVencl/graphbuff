@@ -251,6 +251,10 @@ impl Codebook {
         self.centroids.len() / self.d
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn centroids(&self) -> &[f32] {
         &self.centroids
     }

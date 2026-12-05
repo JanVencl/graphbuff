@@ -997,7 +997,7 @@ mod tests {
         }
         let wal = dir.0.join(WAL_FILE);
         fs::write(&wal, b"GBWAL_v8").unwrap();
-        let e = HybridGraph::open(HybridOptions::new(&dir.0)).err().expect("rejected");
+        let e = HybridGraph::open(HybridOptions::new(&dir.0)).expect_err("rejected");
         assert!(e.to_string().contains("no longer supported"), "{e}");
 
         fs::write(&wal, WAL_MAGIC).unwrap();
@@ -1005,7 +1005,7 @@ mod tests {
         let mut bytes = fs::read(&path).unwrap();
         bytes[..8].copy_from_slice(b"GBSNAPv8");
         fs::write(&path, bytes).unwrap();
-        let e = HybridGraph::open(HybridOptions::new(&dir.0)).err().expect("rejected");
+        let e = HybridGraph::open(HybridOptions::new(&dir.0)).expect_err("rejected");
         assert!(e.to_string().contains("no longer supported"), "{e}");
     }
 }

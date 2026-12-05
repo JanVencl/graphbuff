@@ -67,6 +67,12 @@ impl Hash {
     }
 }
 
+impl Default for Hash {
+    fn default() -> Hash {
+        Hash::new()
+    }
+}
+
 /// A hash of a vector.
 fn vector_hash(v: &[f32]) -> u64 {
     let mut h = Hash::new();
