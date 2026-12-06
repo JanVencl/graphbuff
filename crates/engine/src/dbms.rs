@@ -1562,6 +1562,8 @@ impl<'m> Session<'m> {
             ))),
             Statement::Transaction(cmd) => Err(Error::Unsupported(format!("{} needs graphbuff-server", cmd.name()))),
             Statement::Settings(_) => Err(Error::Unsupported("SHOW SETTINGS needs graphbuff-server".into())),
+            Statement::Connection(cmd) => Err(Error::Unsupported(format!("{} needs graphbuff-server", cmd.name()))),
+            Statement::Locks(_) => Err(Error::Unsupported("SHOW LOCKS needs graphbuff-server".into())),
         }
     }
 

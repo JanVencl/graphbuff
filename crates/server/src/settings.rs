@@ -28,6 +28,8 @@ pub struct Config {
     pub max_connections: Option<usize>,
     pub keep_alive: Option<Duration>,
     pub shutdown_timeout: Option<Duration>,
+    /// `server.connection_history`: closed connections kept for `SHOW CONNECTION HISTORY`.
+    pub connection_history: Option<usize>,
     /// `server.cors_origins`, checked.
     pub cors_origins: graphbuff_server::Cors,
     // [storage]
@@ -154,6 +156,7 @@ impl Default for Config {
             max_connections: None,
             keep_alive: None,
             shutdown_timeout: None,
+            connection_history: None,
             cors_origins: graphbuff_server::Cors::default(),
             storage: Storage::Hybrid,
             data: None,
@@ -237,6 +240,9 @@ max_connections = 256
 keep_alive_seconds = 30
 # On stop (SIGTERM, Ctrl-C): how long running queries may take before they are cancelled.
 shutdown_timeout_seconds = 5
+# How many closed connections SHOW CONNECTION HISTORY keeps (the newest, in the system
+# database); 0 keeps none.
+connection_history = 10000
 # Web pages from these origins may call the HTTP API from the browser (CORS): a
 # comma-separated list such as "https://app.example.com, http://localhost:5173", or "*".
 # cors_origins = "https://app.example.com"
@@ -402,6 +408,7 @@ const SETTINGS: &[(&str, &[Setting])] = &[
             ("max_connections", Kind::Positive, "Connections served at once."),
             ("keep_alive_seconds", Kind::Count, "Idle keep-alive timeout of a connection."),
             ("shutdown_timeout_seconds", Kind::Count, "On stop, how long running queries may take before they are cancelled."),
+            ("connection_history", Kind::Count, "Closed connections kept for SHOW CONNECTION HISTORY (0: none)."),
             ("cors_origins", Kind::Str, "Web page origins whose browser apps may call the HTTP API (CORS)."),
         ],
     ),
@@ -517,6 +524,7 @@ impl Config {
                 ("server", "max_connections") => c.max_connections = Some(int_of(value) as usize),
                 ("server", "keep_alive_seconds") => c.keep_alive = Some(Duration::from_secs(int_of(value))),
                 ("server", "shutdown_timeout_seconds") => c.shutdown_timeout = Some(Duration::from_secs(int_of(value))),
+                ("server", "connection_history") => c.connection_history = Some(int_of(value) as usize),
                 ("server", "cors_origins") => {
                     c.cors_origins = graphbuff_server::Cors::parse(&str_of(value))
                         .map_err(|e| format!("{}: server.cors_origins: {e}", at()))?;
@@ -678,6 +686,7 @@ impl Config {
             ("server", "max_connections") => self.max_connections.map(|n| n.to_string()),
             ("server", "keep_alive_seconds") => secs(&self.keep_alive),
             ("server", "shutdown_timeout_seconds") => secs(&self.shutdown_timeout),
+            ("server", "connection_history") => self.connection_history.map(|n| n.to_string()),
             ("server", "cors_origins") => self.cors_origins.is_on().then(|| self.cors_origins.origins().join(", ")),
             ("storage", "mode") => Some(
                 match self.storage {

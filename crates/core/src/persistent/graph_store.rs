@@ -366,6 +366,10 @@ impl GraphStore for PersistentGraph {
         self.changes.take()
     }
 
+    fn pending_changes(&self) -> crate::Changes {
+        self.changes.pending()
+    }
+
     fn data_dir(&self) -> Option<&Path> {
         Some(&self.opts.dir)
     }

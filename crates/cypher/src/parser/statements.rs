@@ -37,6 +37,18 @@ impl Parser<'_> {
             self.pos += 2;
             return self.parse_transaction_command(terminate);
         }
+        if (self.is_kw("SHOW") || self.is_kw("TERMINATE"))
+            && (self.kw_at(1, "CONNECTIONS") || self.kw_at(1, "CONNECTION"))
+        {
+            let terminate = self.is_kw("TERMINATE");
+            self.pos += 2;
+            return self.parse_connection_command(terminate);
+        }
+        if self.is_kw("SHOW") && (self.kw_at(1, "LOCKS") || self.kw_at(1, "LOCK")) {
+            self.pos += 2;
+            let (databases, tail) = self.parse_show_names_and_tail("SHOW LOCKS")?;
+            return Ok(Statement::Locks(Box::new(LocksCommand { databases, tail })));
+        }
         if self.is_kw("SHOW") && (self.kw_at(1, "SETTINGS") || self.kw_at(1, "SETTING")) {
             self.pos += 2;
             let (names, tail) = self.parse_show_names_and_tail("SHOW SETTINGS")?;
@@ -343,6 +355,23 @@ impl Parser<'_> {
             return self.err("TERMINATE TRANSACTIONS needs the ids of the transactions to terminate");
         }
         Ok(Statement::Transaction(Box::new(TransactionCommand { terminate, ids, tail })))
+    }
+
+    /// After `SHOW CONNECTIONS` / `TERMINATE CONNECTIONS`: `[HISTORY]` (`SHOW` only), then
+    /// `[id, … | $ids]` (required to terminate), then `YIELD … [RETURN …]` or `WHERE …`.
+    pub(super) fn parse_connection_command(&mut self, terminate: bool) -> Result<Statement> {
+        let action = if terminate {
+            ConnectionAction::Terminate
+        } else if self.eat_kw("HISTORY") {
+            ConnectionAction::History
+        } else {
+            ConnectionAction::Show
+        };
+        let (ids, tail) = self.parse_show_names_and_tail("SHOW or TERMINATE CONNECTIONS")?;
+        if terminate && ids.is_empty() {
+            return self.err("TERMINATE CONNECTIONS needs the ids of the connections to terminate");
+        }
+        Ok(Statement::Connection(Box::new(ConnectionCommand { action, ids, tail })))
     }
 
     /// After a `SHOW` command such as `SHOW TRANSACTIONS`: `[name, … | $names]`, then

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use graphbuff::{CancelHandle, DatabaseManager, Error, QueryOptions, QueryResult, ResultValue, RowSink, Value};
 
-use graphbuff::cypher::ast::{DatabaseCommand, DbName, Query, QueryMode, Statement, UserCommand};
+use graphbuff::cypher::ast::{ConnectionAction, DatabaseCommand, DbName, Query, QueryMode, Statement, UserCommand};
 
 use crate::crypto;
 use crate::http::{self, Out, Request, Response};

@@ -54,6 +54,7 @@ mod result;
 mod stream;
 mod transaction;
 mod interrupt;
+mod locks;
 mod multi_vector;
 mod sparse_vector;
 mod vector;
@@ -64,7 +65,7 @@ pub mod json;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard, TryLockError};
+use std::sync::{Arc, Mutex, RwLock, TryLockError};
 use std::thread::ThreadId;
 
 pub use csv::{CsvUrls, UrlOpener};
@@ -88,6 +89,8 @@ pub use procedures::{
     Procedures,
 };
 pub use transaction::Transaction;
+pub use locks::{LockHolder, LockStatus, LockWaiter};
+pub use graphbuff_core::Changes;
 pub use schema::{EntitySchema, GraphSchema, NodeTypeSchema, Pattern, PropertySchema, property_type};
 pub use embed::{Chunk, ChunkOptions, EmbedOptions, EmbedStats, EmbedTask, Embedder, HashEmbedder, ModelInfo, TokenSpans, chunk_spans};
 pub use accel::{KernelMode, KernelStats, kernel_stats};
@@ -140,6 +143,8 @@ pub struct Database<S: GraphStore = MemoryGraph> {
     procedures: RwLock<Arc<Procedures>>,
     /// The thread with an open [`Transaction`], which holds the store.
     tx_thread: Mutex<Option<ThreadId>>,
+    /// Who holds the store's write lock and who waits for it ([`Database::lock_status`]).
+    locks: locks::LockTable,
     /// The store's [`describe`](GraphStore::describe), taken when it was wrapped.
     description: String,
     /// The CSR export ([`Database::csr`]), columns and label sets of a committed state.
@@ -225,6 +230,7 @@ impl<S: GraphStore> Database<S> {
             csv_urls: RwLock::new(None),
             procedures: RwLock::new(Procedures::builtin()),
             tx_thread: Mutex::new(None),
+            locks: locks::LockTable::default(),
             kernel_cache: Arc::default(),
             vector_cache,
             text_cache,
@@ -525,18 +531,27 @@ impl<S: GraphStore> Database<S> {
     }
 
     /// Locks the store for writing. With an interrupt, the wait stops (and fails) when
-    /// its time runs out or it is cancelled.
-    fn lock_store(&self, interrupt: Option<&Interrupt>) -> Result<RwLockWriteGuard<'_, S>> {
+    /// its time runs out or it is cancelled. The writer, and while it waits the waiter,
+    /// are listed for [`Database::lock_status`].
+    fn lock_store(&self, interrupt: Option<&Interrupt>) -> Result<locks::WriteLock<'_, S>> {
+        let guard = match self.store.try_write() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                let _waiting = self.locks.wait();
+                self.wait_for_store(interrupt)?
+            }
+        };
+        Ok(self.locks.held(guard))
+    }
+
+    /// Waits for the store's write lock, which another writer holds.
+    fn wait_for_store(&self, interrupt: Option<&Interrupt>) -> Result<std::sync::RwLockWriteGuard<'_, S>> {
         let Some(interrupt) = interrupt else {
             return Ok(self.store.write().unwrap_or_else(|e| e.into_inner()));
         };
         let mut pause = std::time::Duration::from_micros(50);
         loop {
-            match self.store.try_write() {
-                Ok(guard) => return Ok(guard),
-                Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
-                Err(TryLockError::WouldBlock) => {}
-            }
             interrupt.check_now()?;
             let mut nap = pause;
             if let Some(d) = interrupt.deadline() {
@@ -544,7 +559,37 @@ impl<S: GraphStore> Database<S> {
             }
             std::thread::sleep(nap);
             pause = (pause * 2).min(std::time::Duration::from_millis(5));
+            match self.store.try_write() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+                Err(TryLockError::WouldBlock) => {}
+            }
         }
+    }
+
+    /// Who holds the write lock now (a writing query or an open [`Transaction`]), what
+    /// that transaction has changed so far (the nodes and relationships it locks until it
+    /// ends), and who waits for the lock.
+    ///
+    /// ```
+    /// let db = graphbuff::Database::in_memory();
+    /// assert!(db.lock_status().holder.is_none());
+    /// let mut tx = db.begin()?;
+    /// tx.execute("CREATE (:Account {id: 1})")?;
+    /// let holder = db.lock_status().holder.unwrap();
+    /// assert!(holder.transaction);
+    /// assert_eq!(holder.changes.nodes.len(), 1);
+    /// tx.rollback();
+    /// assert!(db.lock_status().holder.is_none());
+    /// # Ok::<(), graphbuff::Error>(())
+    /// ```
+    pub fn lock_status(&self) -> LockStatus {
+        self.locks.status()
+    }
+
+    /// A statement of the open transaction (which holds the store) ended.
+    pub(crate) fn transaction_statement_done(&self, store: &S) {
+        self.locks.statement_done(store.pending_changes());
     }
 
     /// Opens a transaction: the statements run through it see the changes of the ones
@@ -565,6 +610,7 @@ impl<S: GraphStore> Database<S> {
         self.check_no_transaction()?;
         let mut guard = self.lock_store(interrupt.as_ref())?;
         guard.begin()?;
+        self.locks.mark_transaction();
         *self.tx_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
         Ok(Transaction::new(self, guard))
     }

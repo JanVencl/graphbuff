@@ -185,7 +185,7 @@ An agent may do what the token's user may, up to the token's own cap (`ACCESS RE
 | `USE db` before a query | as the token may on `db` |
 | `LOAD CSV` | refused: an instruction planted in the data could make an agent send data out in a URL |
 | `SHOW DATABASES` | refused: `list_databases` gives the databases the token may use |
-| User, role, token, database and alias commands, `SHOW` / `TERMINATE TRANSACTIONS`, `SHOW SETTINGS`, `USE` on its own | refused, whatever the user's role |
+| User, role, token, database and alias commands, `SHOW` / `TERMINATE TRANSACTIONS`, `SHOW` / `TERMINATE CONNECTIONS`, `SHOW CONNECTION HISTORY`, `SHOW LOCKS`, `SHOW SETTINGS`, `USE` on its own | refused, whatever the user's role |
 
 A dropped token, or a role taken from its user, applies to the next request.
 

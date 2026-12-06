@@ -209,6 +209,8 @@ impl Transactions {
         listed: &Guard,
     ) {
         let id = started.id;
+        // This thread holds the database's write lock for the transaction (SHOW LOCKS).
+        listed.run_here();
         let tx = match db.begin_with_options(begin_options) {
             Ok(tx) => tx,
             Err(e) => {

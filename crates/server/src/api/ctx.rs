@@ -24,6 +24,8 @@ pub(crate) struct Ctx {
     pub throttle: Throttle,
     /// The open transactions, for `SHOW TRANSACTIONS`.
     pub running: Arc<crate::running::Running>,
+    /// The client connections, for `SHOW CONNECTIONS`, and the closed ones.
+    pub connections: Arc<crate::connections::Connections>,
     /// Counters for `GET /metrics`.
     pub metrics: crate::metrics::Metrics,
     /// What `SHOW SETTINGS` lists.
@@ -58,6 +60,7 @@ impl Ctx {
         error: Option<&Error>,
     ) {
         self.metrics.query(protocol, elapsed, error);
+        crate::connections::statement();
         let Some(log) = &self.log else { return };
         log.query(elapsed, protocol, database, audit_user(&who.label()), text);
         if let Some(e @ Error::Storage(_)) = error {
@@ -105,6 +108,7 @@ impl Ctx {
         attempt: impl FnOnce() -> Option<Principal>,
     ) -> Result<Principal, LoginError> {
         if !self.auth_required() {
+            crate::connections::logged_in(Some(&Principal::Open));
             return Ok(Principal::Open);
         }
         let addr = throttle::peer_addr(peer);
@@ -113,6 +117,7 @@ impl Ctx {
         }
         if let Some(who) = attempt() {
             self.throttle.succeeded(addr, user);
+            crate::connections::logged_in(Some(&who));
             return Ok(who);
         }
         self.login_failed(protocol, peer, user);
@@ -250,7 +255,11 @@ impl Ctx {
             Statement::Database(cmd) => {
                 return check(self.access(who).unwrap_or(Access::None), Access::Admin, cmd.name());
             }
-            Statement::User(_) | Statement::Transaction(_) | Statement::Settings(_) => return Ok(()),
+            Statement::User(_)
+            | Statement::Transaction(_)
+            | Statement::Settings(_)
+            | Statement::Connection(_)
+            | Statement::Locks(_) => return Ok(()),
         };
         // Roles are granted on databases, not on the aliases that name them.
         check_as(who, self.access_to(who, &db), needed, what)
@@ -356,6 +365,12 @@ pub(crate) fn audit_action(stmt: &Statement, params: &BTreeMap<String, Value>) -
             Ok(ids) => format!("TERMINATE TRANSACTIONS {}", ids.join(", ")),
             Err(_) => cmd.name().to_string(),
         },
+        Statement::Connection(cmd) if cmd.action == ConnectionAction::Terminate => {
+            match crate::running::ids(&cmd.ids, params) {
+                Ok(ids) => format!("TERMINATE CONNECTIONS {}", ids.join(", ")),
+                Err(_) => cmd.name().to_string(),
+            }
+        }
         _ => return None,
     })
 }

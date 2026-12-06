@@ -7,6 +7,18 @@ the same notes.
 
 ### Added
 
+- Session monitoring: `SHOW CONNECTIONS` lists the client connections (HTTP, Bolt, MCP)
+  with who uses them, their user agent, idle time and transactions;
+  `TERMINATE CONNECTIONS` closes them and rolls back their transactions (administrators
+  any, users their own); `SHOW CONNECTION HISTORY` lists the closed ones, kept in the
+  system database (the newest `server.connection_history`, 10000 by default). A Bolt
+  `connection_id` is now the id these commands use. See
+  [Connections](docs/Features.md#connections-and-their-history).
+- `SHOW LOCKS` (administrators): the transaction holding each database's write lock, the
+  nodes and relationships it has created, deleted or changed so far, and the writers
+  waiting for it. The engine reports the same with `Database::lock_status`, and stores
+  their uncommitted changes with `GraphStore::pending_changes`. See
+  [Locks](docs/Features.md#locks).
 - Reduced precision for embedding models: `precision = "f16"` or `"int8"` in a model's
   `model.toml` (or `embedding.precision` in `graphbuff.toml` for models that set none)
   keeps its weights smaller in memory and, where the hardware allows, runs it faster.

@@ -1,11 +1,11 @@
 //! Explicit transactions: several statements that commit or roll back together.
 
 use std::collections::BTreeMap;
-use std::sync::RwLockWriteGuard;
 
 use graphbuff_core::{Error, GraphStore, Result, Value};
 
 use crate::interrupt::Interrupt;
+use crate::locks::WriteLock;
 use crate::{Database, QueryOptions, QueryResult, cypher};
 
 /// An open transaction on a [`Database`], from [`Database::begin`].
@@ -32,13 +32,13 @@ use crate::{Database, QueryOptions, QueryResult, cypher};
 pub struct Transaction<'db, S: GraphStore> {
     db: &'db Database<S>,
     /// The locked store while the transaction is open.
-    store: Option<RwLockWriteGuard<'db, S>>,
+    store: Option<WriteLock<'db, S>>,
     /// Why the transaction ended early, if a statement failed.
     failed: Option<String>,
 }
 
 impl<'db, S: GraphStore> Transaction<'db, S> {
-    pub(crate) fn new(db: &'db Database<S>, store: RwLockWriteGuard<'db, S>) -> Self {
+    pub(crate) fn new(db: &'db Database<S>, store: WriteLock<'db, S>) -> Self {
         Transaction {
             db,
             store: Some(store),
@@ -51,7 +51,7 @@ impl<'db, S: GraphStore> Transaction<'db, S> {
         self.store.is_some()
     }
 
-    fn open_store(&mut self) -> Result<&mut RwLockWriteGuard<'db, S>> {
+    fn open_store(&mut self) -> Result<&mut WriteLock<'db, S>> {
         match (&mut self.store, &self.failed) {
             (Some(store), _) => Ok(store),
             (None, Some(why)) => Err(Error::Runtime(format!(
@@ -118,7 +118,10 @@ impl<'db, S: GraphStore> Transaction<'db, S> {
         let db = self.db;
         let store = self.open_store()?;
         match db.run_on_store(&mut **store, ast, params, interrupt) {
-            Ok(r) => Ok(r),
+            Ok(r) => {
+                db.transaction_statement_done(store);
+                Ok(r)
+            }
             Err(e) => {
                 self.failed = Some(e.to_string());
                 self.end();

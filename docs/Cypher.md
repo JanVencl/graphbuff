@@ -280,4 +280,4 @@ recognise. Where there is another way to write it, it is given.
 | `ALTER DATABASE` other than `SET ACCESS`, remote aliases (`AT 'url'`), composite databases, `TOPOLOGY` | `Unsupported` |
 | `CREATE ROLE`, `DENY`, privileges (`GRANT TRAVERSE …`): roles are the fixed `reader`, `editor` and `admin` | syntax error |
 | Account options: `SET HOME DATABASE`, `SET STATUS SUSPENDED`, `SET ENCRYPTED PASSWORD`, `SET AUTH`, `CHANGE REQUIRED`, `SHOW ROLES WITH USERS` | `Unsupported` |
-| User and role commands, `SHOW` / `TERMINATE TRANSACTIONS`, `SHOW SETTINGS` in the embedded engine | `Unsupported`: they need `graphbuff-server` |
+| User and role commands, `SHOW` / `TERMINATE TRANSACTIONS`, `SHOW` / `TERMINATE CONNECTIONS`, `SHOW CONNECTION HISTORY`, `SHOW LOCKS`, `SHOW SETTINGS` in the embedded engine | `Unsupported`: they need `graphbuff-server` |

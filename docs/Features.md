@@ -53,7 +53,7 @@ TERMINATE TRANSACTIONS 'graphbuff-transaction-12'
 | `database` | the database it runs on |
 | `transactionId` | `DATABASE-transaction-N` |
 | `currentQueryId`, `currentQuery` | the statement it runs (`query-N` and its text), or `""` |
-| `connectionId` | `bolt-N` for a Bolt connection, `http` for HTTP |
+| `connectionId` | `bolt-N` for a Bolt connection (as `SHOW CONNECTIONS` lists it), `http` for HTTP |
 | `clientAddress`, `username` | who runs it (`token` for the server token) |
 | `startTime`, `elapsedTime` | when it began (a string), and for how long (a duration) |
 | `status` | `Running` while it runs a statement, `Idle` between statements |
@@ -75,6 +75,76 @@ Administrators see and terminate every transaction; other users only their own. 
 command runs inside an explicit transaction. Not listed: the `SHOW` or `TERMINATE` command
 itself, and `system`-database transactions over Bolt. Unlike Neo4j, an idle explicit
 transaction shows `Idle`.
+
+### Connections and their history
+
+`SHOW CONNECTIONS` lists the client connections open on the server (HTTP, Bolt and MCP),
+from when each is accepted until it closes, and `TERMINATE CONNECTIONS` closes them.
+`SHOW CONNECTION HISTORY` lists the connections that have closed.
+
+```cypher
+SHOW CONNECTIONS
+SHOW CONNECTIONS WHERE username = 'ann'
+SHOW CONNECTIONS YIELD connectionId, username, idleTime, transactionIds
+  WHERE idleTime.milliseconds > 600000 RETURN connectionId, username
+TERMINATE CONNECTIONS 'bolt-17', $ids
+SHOW CONNECTION HISTORY YIELD * WHERE terminatedBy IS NOT NULL
+```
+
+| `SHOW CONNECTIONS` column | |
+|--------|---|
+| `connectionId` | `PROTOCOL-N`, such as `bolt-17` (the `connection_id` a Bolt driver gets from `HELLO`) |
+| `connectTime` | when it was accepted (a string) |
+| `connector` | `http`, `bolt` or `mcp` |
+| `username` | who logged in on it last (`token` for the server token; `""` before a login) |
+| `userAgent` | what the client calls itself: Bolt `user_agent`, HTTP `User-Agent` |
+| `clientAddress` | the client's address and port |
+| `serverAddress`, `elapsedTime`, `idleTime`, `statements`, `transactionIds` | with `YIELD` only: the address it connected to, how long it has been open and idle (a duration), the statements it ran, and the transactions it runs (as `SHOW TRANSACTIONS` lists them) |
+
+`TERMINATE CONNECTIONS id, …` closes them at once: the statement a connection runs is
+cancelled, and its transactions (a Bolt transaction, and the HTTP transactions begun on
+it) are rolled back, releasing their databases for other writers. It returns
+`connectionId`, `username` and `message` (`Connection terminated.`, `Connection not
+found.`, or `Cannot terminate the connection this command runs on.`) per id.
+Terminations are logged.
+
+`SHOW CONNECTION HISTORY [ids]` lists the closed connections on which someone logged in,
+oldest first: `connectionId`, `connector`, `username`, `userAgent`, `clientAddress`,
+`connectTime`, `disconnectTime` and `duration`; with `YIELD`, also `serverAddress`,
+`statements`, `terminatedBy` (the user who terminated it, or null) and `seq` (numbers the
+records). The newest `server.connection_history` records are kept (default 10000; 0 keeps
+none), in the system database: they survive restarts, and the oldest are dropped as new
+ones come.
+
+Administrators see and terminate every connection, and see the whole history; other users
+only their own.
+
+### Locks
+
+A database has one write lock: a query that writes, or an explicit transaction, holds it
+until it ends, and other writers wait (readers never do). The nodes and relationships the
+holder has created, deleted or changed so far stay invisible to others until it commits:
+they are the ones it locks. `SHOW LOCKS` (administrators) lists the databases whose lock is
+held or waited for, or the databases named, locked or not.
+
+```cypher
+SHOW LOCKS
+SHOW LOCKS 'movies' YIELD database, transactionId, lockedNodes, waitingTransactionIds
+SHOW LOCKS YIELD * WHERE heldTime.milliseconds > 30000
+```
+
+| Column | |
+|--------|---|
+| `database` | the database (`system` for the system database) |
+| `transactionId`, `username` | the transaction that holds it (as `SHOW TRANSACTIONS` lists it), or null |
+| `lockedSince`, `heldTime` | when it took the lock (a string), and for how long it has held it (a duration) |
+| `lockedNodes`, `lockedRelationships` | the ids (`id(n)`) of what the transaction's finished statements created, deleted or changed, at most 1000 each; empty for a query run on its own (it is atomic); null if the store cannot tell |
+| `waiting` | how many writers wait for the lock |
+| `connectionId`, `holder`, `statements`, `lockedNodeCount`, `lockedRelationshipCount`, `waitingTransactionIds`, `longestWait` | with `YIELD` only: the holder's connection, `transaction` or `query`, its finished statements, the counts of what it locks, the waiting transactions, and the longest wait (a duration) |
+
+To free a database, terminate the transaction (`TERMINATE TRANSACTIONS`) or its
+connection (`TERMINATE CONNECTIONS`). The embedded engine reports the same with
+`Database::lock_status`.
 
 ## Timeouts
 

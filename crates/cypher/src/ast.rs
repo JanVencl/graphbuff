@@ -795,6 +795,52 @@ pub enum Statement {
     Transaction(Box<TransactionCommand>),
     /// `SHOW SETTINGS`: the settings of `graphbuff-server`.
     Settings(Box<SettingsCommand>),
+    /// `SHOW CONNECTIONS`, `TERMINATE CONNECTIONS`, `SHOW CONNECTION HISTORY`: the
+    /// client connections of `graphbuff-server`.
+    Connection(Box<ConnectionCommand>),
+    /// `SHOW LOCKS`: who holds each database's write lock, what it has changed so far,
+    /// and who waits for it.
+    Locks(Box<LocksCommand>),
+}
+
+/// What a [`ConnectionCommand`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionAction {
+    /// `SHOW CONNECTION[S] [ids] [tail]`: the open connections.
+    Show,
+    /// `TERMINATE CONNECTION[S] ids [tail]`: closes them, rolling back their transactions.
+    Terminate,
+    /// `SHOW CONNECTION[S] HISTORY [ids] [tail]`: the connections that have closed.
+    History,
+}
+
+/// `SHOW CONNECTION[S] [HISTORY] [ids] [tail]` or `TERMINATE CONNECTION[S] ids [tail]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConnectionCommand {
+    pub action: ConnectionAction,
+    /// Connection ids: string expressions, or parameters holding a string or a list of
+    /// strings. Empty: every connection (not for `TERMINATE`).
+    pub ids: Vec<Expr>,
+    pub tail: ShowTail,
+}
+
+impl ConnectionCommand {
+    pub fn name(&self) -> &'static str {
+        match self.action {
+            ConnectionAction::Show => "SHOW CONNECTIONS",
+            ConnectionAction::Terminate => "TERMINATE CONNECTIONS",
+            ConnectionAction::History => "SHOW CONNECTION HISTORY",
+        }
+    }
+}
+
+/// `SHOW LOCK[S] [database, …] [tail]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocksCommand {
+    /// Database names: string expressions, or parameters holding a string or a list of
+    /// strings. Empty: every database.
+    pub databases: Vec<Expr>,
+    pub tail: ShowTail,
 }
 
 /// `SHOW SETTING[S] [name, … | $names] [tail]`.

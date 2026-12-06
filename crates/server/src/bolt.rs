@@ -125,8 +125,7 @@ const SYSTEM_DB: &str = "system";
 /// How long a closing connection waits for the client to close its side.
 const LINGER: Duration = Duration::from_secs(1);
 
-/// Numbers the connections (for `connection_id`) and the bookmarks.
-static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
+/// Numbers the bookmarks.
 static BOOKMARKS: AtomicU64 = AtomicU64::new(0);
 
 
@@ -198,6 +197,7 @@ pub(crate) fn serve(mut stream: Stream, shared: &Shared) {
             connection: "bolt".into(),
             tx_stop: None,
             stashed: None,
+            listed: crate::connections::current(),
         };
         let _ = conn.run();
         let _ = conn.out.flush();
