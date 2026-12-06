@@ -661,6 +661,87 @@ fn terminate_bolt_transactions() {
     assert_eq!(runner.join().unwrap().unwrap_err(), "Neo.ClientError.Transaction.Terminated");
 }
 
+// ---- SHOW / TERMINATE CONNECTIONS, SHOW CONNECTION HISTORY, SHOW LOCKS ------------------------
+
+#[test]
+fn connections_locks_and_history() {
+    let server = start(users(), None);
+    let (http_addr, bolt) = (server.local_addr(), server.bolt_addr().unwrap());
+    let (root, rita) = (basic("root", "rootpw"), basic("rita", "ritapw"));
+
+    // ed's Bolt transaction holds the write lock, with a node it created.
+    let mut b = Bolt::connect(bolt);
+    assert_eq!(b.logon("ed", "edpw").0, SUCCESS);
+    b.send(BEGIN, vec![PackValue::Map(BTreeMap::new())]);
+    assert_eq!(b.recv().0, SUCCESS);
+    b.run("CREATE (:Held)", None).unwrap();
+    let tx = first_string(&rows_of(
+        http_addr,
+        &root,
+        "SHOW TRANSACTIONS YIELD transactionId, protocol WHERE protocol = 'bolt' RETURN transactionId",
+    )[0]);
+
+    // Listed with who uses it, what it calls itself and its transaction.
+    let find = "SHOW CONNECTIONS YIELD connectionId, connector, username, userAgent, transactionIds
+                WHERE connector = 'bolt' RETURN connectionId, username, userAgent, transactionIds";
+    let rows = rows_of(http_addr, &root, find);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].ends_with(&format!(r#","ed","test/1.0",["{tx}"]]"#)), "{rows:?}");
+    let conn = first_string(&rows[0]);
+    assert!(conn.starts_with("bolt-"), "{conn}");
+    // The HTTP connection asking is listed too, as root's.
+    let me = rows_of(http_addr, &root, "SHOW CONNECTIONS YIELD connector, username WHERE connector = 'http' RETURN username");
+    assert!(me.contains(&r#"["root"]"#.to_string()), "{me:?}");
+    // Others see only their own.
+    assert!(rows_of(http_addr, &rita, find).is_empty());
+
+    // SHOW LOCKS: the transaction holds the lock, and the node it created.
+    // (Named: the system database may be locked a moment by the connection history.)
+    let locks = "SHOW LOCKS 'graphbuff' YIELD database, transactionId, username, holder, connectionId, lockedNodeCount, waiting
+                 RETURN database, transactionId, username, holder, connectionId, lockedNodeCount, waiting";
+    let rows = rows_of(http_addr, &root, locks);
+    assert_eq!(rows, [format!(r#"["graphbuff","{tx}","ed","transaction","{conn}",1,0]"#)]);
+    assert_eq!(query(http_addr, &rita, "SHOW LOCKS").status, 403);
+    // A writer waits for it.
+    let waiter = {
+        let root = root.clone();
+        std::thread::spawn(move || query(http_addr, &root, "CREATE (:After)"))
+    };
+    let rows = wait_for(http_addr, &root, "SHOW LOCKS 'graphbuff' YIELD waiting, waitingTransactionIds WHERE waiting > 0 RETURN waitingTransactionIds");
+    assert!(rows[0].contains("graphbuff-transaction-"), "{rows:?}");
+    // A database named is listed even when nothing locks it.
+    assert_eq!(rows_of(http_addr, &root, "SHOW LOCKS 'system' YIELD database, transactionId RETURN database, transactionId"), [r#"["system",null]"#]);
+
+    // rita cannot terminate it; root can, which rolls the transaction back.
+    let r = rows_of(http_addr, &rita, &format!("TERMINATE CONNECTION '{conn}'"));
+    assert_eq!(r, [format!(r#"["{conn}",null,"Connection not found."]"#)]);
+    let r = rows_of(http_addr, &root, &format!("TERMINATE CONNECTIONS '{conn}' YIELD connectionId, username, message"));
+    assert_eq!(r, [format!(r#"["{conn}","ed","Connection terminated."]"#)]);
+    assert_eq!(waiter.join().unwrap().status, 200);
+    assert_eq!(rows_of(http_addr, &root, "MATCH (h:Held) RETURN count(h)"), ["[0]"]);
+    // The client sees its connection closed.
+    let mut byte = [0u8; 1];
+    assert!(matches!(b.0.read(&mut byte), Ok(0) | Err(_)));
+    drop(b);
+    // No one holds the lock any more.
+    assert_eq!(rows_of(http_addr, &root, "SHOW LOCKS 'graphbuff' YIELD transactionId RETURN transactionId"), ["[null]"]);
+
+    // The closed connection is in the history, with who terminated it.
+    let history = format!(
+        "SHOW CONNECTION HISTORY '{conn}' YIELD connectionId, username, userAgent, terminatedBy, statements
+         RETURN username, userAgent, terminatedBy, statements"
+    );
+    assert_eq!(wait_for(http_addr, &root, &history), [r#"["ed","test/1.0","root",1]"#]);
+    assert!(rows_of(http_addr, &rita, &history).is_empty());
+    // A connection cannot terminate itself.
+    let mut c = Bolt::connect(bolt);
+    assert_eq!(c.logon("root", "rootpw").0, SUCCESS);
+    let own = c.run("SHOW CONNECTIONS YIELD connectionId, userAgent, username WHERE username = 'root' AND userAgent = 'test/1.0' RETURN connectionId", None).unwrap();
+    let PackValue::String(own) = &own[0][0] else { panic!("{own:?}") };
+    let r = c.run(&format!("TERMINATE CONNECTION '{own}' YIELD message"), None).unwrap();
+    assert_eq!(r[0][0], PackValue::str("Cannot terminate the connection this command runs on."));
+}
+
 /// Compact JSON for a parsed value (strings unescaped: only test data).
 fn enc(j: &Json) -> String {
     match j {

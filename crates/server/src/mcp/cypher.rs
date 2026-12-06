@@ -104,6 +104,8 @@ fn allowed(i: &Input, stmt: Statement, current: &str, params: &BTreeMap<String, 
         Statement::User(cmd) => return Err(format!("{} is administration, which MCP does not allow", cmd.name())),
         Statement::Transaction(cmd) => return Err(format!("{} is not available over MCP", cmd.name())),
         Statement::Settings(_) => return Err("SHOW SETTINGS is not available over MCP".into()),
+        Statement::Connection(cmd) => return Err(format!("{} is not available over MCP", cmd.name())),
+        Statement::Locks(_) => return Err("SHOW LOCKS is not available over MCP".into()),
     };
     if uses_load_csv(&query) {
         return Err("LOAD CSV is not allowed over MCP".into());

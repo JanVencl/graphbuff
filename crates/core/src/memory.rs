@@ -1343,6 +1343,10 @@ impl GraphStore for MemoryGraph {
     fn take_changes(&mut self) -> Changes {
         self.changes.take()
     }
+
+    fn pending_changes(&self) -> Changes {
+        self.changes.pending()
+    }
 }
 
 #[cfg(test)]

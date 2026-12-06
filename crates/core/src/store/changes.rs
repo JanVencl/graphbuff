@@ -102,8 +102,50 @@ impl ChangeLog {
         }
     }
 
+    /// The ids the open transaction (since `begin`) touched, sorted and without repeats;
+    /// empty outside a transaction, [`Changes::unknown`] if the log gave up inside it.
+    pub fn pending(&self) -> Changes {
+        let Some((nodes, rels, _)) = self.mark else {
+            return Changes::default();
+        };
+        if self.changes.unknown {
+            return Changes::unknown();
+        }
+        let mut pending = Changes {
+            nodes: self.changes.nodes.get(nodes..).unwrap_or_default().to_vec(),
+            rels: self.changes.rels.get(rels..).unwrap_or_default().to_vec(),
+            unknown: false,
+        };
+        pending.normalize();
+        pending
+    }
+
     pub fn take(&mut self) -> Changes {
         self.mark = None;
         std::mem::take(&mut self.changes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_is_the_open_transaction() {
+        let mut log = ChangeLog::default();
+        log.node(NodeId(1));
+        assert_eq!(log.pending(), Changes::default());
+        log.begin();
+        log.node(NodeId(7));
+        log.node(NodeId(3));
+        log.node(NodeId(7));
+        log.rel(RelId(2));
+        assert_eq!(log.pending(), Changes { nodes: vec![3, 7], rels: vec![2], unknown: false });
+        log.rollback();
+        assert_eq!(log.pending(), Changes::default());
+        log.begin();
+        log.node(NodeId(4));
+        log.commit();
+        assert_eq!(log.pending(), Changes::default());
     }
 }

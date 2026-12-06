@@ -310,6 +310,14 @@ pub trait GraphStore {
         Changes::unknown()
     }
 
+    /// The entities the open transaction (since [`begin`](GraphStore::begin)) created,
+    /// deleted or changed so far, sorted and without repeats: what it holds until it
+    /// commits or rolls back, for `SHOW LOCKS`. Empty outside a transaction;
+    /// [`Changes::unknown`] if the store cannot tell.
+    fn pending_changes(&self) -> Changes {
+        Changes::unknown()
+    }
+
     // ---- lifecycle --------------------------------------------------------------------
 
     /// Compacts durable state (e.g. writes a snapshot and truncates the write-ahead log).
@@ -524,6 +532,9 @@ impl<T: GraphStore + ?Sized> GraphStore for Box<T> {
     }
     fn take_changes(&mut self) -> Changes {
         (**self).take_changes()
+    }
+    fn pending_changes(&self) -> Changes {
+        (**self).pending_changes()
     }
     fn checkpoint(&mut self) -> Result<()> {
         (**self).checkpoint()

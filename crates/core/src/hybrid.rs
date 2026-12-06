@@ -899,6 +899,10 @@ impl GraphStore for HybridGraph {
         self.mem.take_changes()
     }
 
+    fn pending_changes(&self) -> crate::Changes {
+        self.mem.pending_changes()
+    }
+
     fn checkpoint(&mut self) -> Result<()> {
         if self.pending.is_some() {
             return Err(Error::Runtime(

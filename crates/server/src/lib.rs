@@ -64,6 +64,7 @@
 
 mod api;
 mod bolt;
+mod connections;
 mod crypto;
 pub mod fetch;
 #[cfg(feature = "fuzzing")]
@@ -93,6 +94,7 @@ pub mod fuzzing {
         crate::mcp::fuzz_message(data);
     }
 }
+pub mod history;
 mod http;
 pub mod log;
 mod mcp;
@@ -101,6 +103,7 @@ pub mod packstream;
 #[cfg(any(feature = "tls", feature = "tls-rustcrypto"))]
 mod tls;
 mod metrics;
+mod monitor;
 mod running;
 mod throttle;
 mod tx;
@@ -204,6 +207,10 @@ pub struct ServerConfig {
     /// Serve the Model Context Protocol (AI agents) on [`McpConfig::bind`]. `None` (the
     /// default): no MCP.
     pub mcp: Option<McpConfig>,
+    /// How many closed connections `SHOW CONNECTION HISTORY` keeps (the newest). They are
+    /// stored in the system database, when there is one, so they survive restarts.
+    /// Default: [`history::DEFAULT_CAPACITY`] (10000); 0 keeps none.
+    pub connection_history: usize,
 }
 
 /// A row of `SHOW SETTINGS`.
@@ -239,6 +246,7 @@ impl Default for ServerConfig {
             cors: http::Cors::default(),
             settings: Vec::new(),
             mcp: None,
+            connection_history: history::DEFAULT_CAPACITY,
         }
     }
 }
@@ -258,6 +266,7 @@ pub struct Server {
     txs: Arc<Transactions>,
     abort: CancelHandle,
     grace: Duration,
+    connections: Arc<crate::connections::Connections>,
 }
 
 struct Shared {
@@ -319,6 +328,8 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let conns: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
         let running = Arc::new(crate::running::Running::default());
+        let history = connection_history(&mgr, config.connection_history, config.log.as_ref());
+        let connections = Arc::new(crate::connections::Connections::new(history));
         let txs = Transactions::new(config.transaction_timeout, config.query_max_memory, Arc::clone(&running));
         let abort = CancelHandle::new();
         let shared = Arc::new(Shared {
@@ -335,6 +346,7 @@ impl Server {
                 test_procedures: config.test_procedures,
                 throttle: crate::throttle::Throttle::new(config.login_limits),
                 running,
+                connections: Arc::clone(&connections),
                 metrics: crate::metrics::Metrics::default(),
                 settings: config.settings,
             },
@@ -363,6 +375,7 @@ impl Server {
             txs,
             abort,
             grace: config.shutdown_grace,
+            connections,
         };
         let listeners = std::iter::once((listener, Protocol::Http))
             .chain(bolt.map(|b| (b, Protocol::Bolt)))
@@ -434,6 +447,8 @@ impl Server {
         for h in handles {
             let _ = h.join();
         }
+        // The records of the connections closed last, if a write was under way.
+        self.connections.history.flush();
     }
 }
 
@@ -484,6 +499,8 @@ fn accept_loop(
             .name("graphbuff-conn".into())
             .stack_size(QUERY_STACK)
             .spawn(move || {
+                // Listed (for SHOW CONNECTIONS) while this thread serves it.
+                let _listed = s.ctx.connections.open(name, &stream);
                 if let Some(stream) = open(stream, protocol, &s) {
                     match protocol {
                         Protocol::Http | Protocol::Mcp => serve(stream, protocol, &s),
@@ -501,6 +518,24 @@ fn accept_loop(
                 shared.active.fetch_sub(1, Ordering::SeqCst);
                 shared.ctx.metrics.connection_closed(name);
             }
+        }
+    }
+}
+
+/// The history of closed connections: stored in the system database when there is one
+/// (in memory if it cannot be read), else in memory.
+fn connection_history(mgr: &DatabaseManager, capacity: usize, log: Option<&Arc<crate::log::Log>>) -> crate::history::History {
+    use crate::history::History;
+    let Some(system) = mgr.system_database().filter(|_| capacity > 0) else {
+        return History::in_memory(capacity);
+    };
+    match History::system(system, capacity, log.cloned()) {
+        Ok(h) => h,
+        Err(e) => {
+            if let Some(log) = log {
+                log.error(format_args!("connection history: cannot use the system database ({e}); keeping it in memory"));
+            }
+            History::in_memory(capacity)
         }
     }
 }
@@ -547,6 +582,9 @@ fn serve(stream: Stream, protocol: Protocol, shared: &Shared) {
         match http::read_request(&mut reader, &mut writer, &shared.limits, &stop) {
             Ok(None) => return,
             Ok(Some(req)) => {
+                if let Some(agent) = req.header("user-agent") {
+                    connections::user_agent(agent);
+                }
                 let keep = req.keep_alive && !stop();
                 let preflight = match mcp {
                     Some(m) => m.preflight(&req),

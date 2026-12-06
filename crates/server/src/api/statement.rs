@@ -69,7 +69,7 @@ impl Ctx {
         Ok(query)
     }
 
-    /// Runs a user, transaction or settings command for `who`, which checks the caller's
+    /// Runs a user, transaction, settings, connection or locks command for `who`, which checks the caller's
     /// `access` itself; `None` for any other statement.
     pub(crate) fn command(
         &self,
@@ -82,6 +82,8 @@ impl Ctx {
             Statement::User(cmd) => self.user_command(who, access, cmd, params),
             Statement::Transaction(cmd) => self.transaction_command(who, access, cmd, params),
             Statement::Settings(cmd) => self.settings_command(access, cmd, params),
+            Statement::Connection(cmd) => self.connection_command(who, access, cmd, params),
+            Statement::Locks(cmd) => self.locks_command(access, cmd, params),
             _ => return None,
         })
     }

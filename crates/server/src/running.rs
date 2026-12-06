@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::ThreadId;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use graphbuff::CancelHandle;
@@ -44,6 +45,9 @@ struct Entry {
     /// The statement it runs: query id, text, start.
     query: Option<(String, String, SystemTime, Instant)>,
     stop: Stop,
+    /// The thread that runs its statements (and holds its database's write lock while
+    /// it writes), for `SHOW LOCKS`.
+    thread: ThreadId,
 }
 
 /// One row of `SHOW TRANSACTIONS`.
@@ -63,6 +67,7 @@ pub(crate) struct Row {
     pub query_start_ms: Option<i64>,
     pub query_elapsed_ms: Option<i64>,
     pub who: Principal,
+    pub thread: ThreadId,
 }
 
 /// The open transactions of a server.
@@ -83,6 +88,14 @@ impl Guard {
     /// Shows `text` as the statement the transaction runs (`None`: none).
     pub(crate) fn query(&self, text: Option<&str>) {
         self.running.set_query(self.key, text);
+    }
+
+    /// Records that this thread runs the transaction's statements (by default the thread
+    /// that listed it).
+    pub(crate) fn run_here(&self) {
+        if let Some(e) = self.running.lock().get_mut(&self.key) {
+            e.thread = std::thread::current().id();
+        }
     }
 }
 
@@ -121,6 +134,7 @@ impl Running {
             started_at: Instant::now(),
             query: None,
             stop,
+            thread: std::thread::current().id(),
         };
         self.lock().insert(key, entry);
         let guard = Guard { running: Arc::clone(self), key };
@@ -160,6 +174,7 @@ impl Running {
                 query_start_ms: e.query.as_ref().map(|q| millis(q.2)),
                 query_elapsed_ms: e.query.as_ref().map(|q| now.duration_since(q.3).as_millis() as i64),
                 who: e.info.who.clone(),
+                thread: e.thread,
             })
             .collect()
     }
@@ -245,11 +260,11 @@ const SHOW_COLUMNS: &[(&str, &str, bool)] = &[
 const TERMINATE_COLUMNS: &[(&str, &str, bool)] =
     &[("transactionId", "r[0]", true), ("username", "r[1]", true), ("message", "r[2]", true)];
 
-fn s(v: &str) -> Value {
+pub(crate) fn s(v: &str) -> Value {
     Value::string(v.to_string())
 }
 
-/// The transaction ids `ids` name: strings, or parameters holding a string or a list of
+/// The ids (or names) `ids` name: strings, or parameters holding a string or a list of
 /// them.
 pub(crate) fn ids(ids: &[Expr], params: &BTreeMap<String, Value>) -> Result<Vec<String>, Error> {
     let mut out = Vec::new();
@@ -263,15 +278,15 @@ pub(crate) fn ids(ids: &[Expr], params: &BTreeMap<String, Value>) -> Result<Vec<
                 out.push(s.to_string());
                 Ok(())
             }
-            o => Err(Error::Type(format!("a transaction id is a STRING, not {}", o.type_name()))),
+            o => Err(Error::Type(format!("an id is a STRING, not {}", o.type_name()))),
         }),
-        o => Err(Error::Type(format!("a transaction id is a STRING, not {}", o.type_name()))),
+        o => Err(Error::Type(format!("an id is a STRING, not {}", o.type_name()))),
     };
     for e in ids {
         match e {
             Expr::Literal(v) => add(v)?,
             Expr::Param(p) => add(params.get(p).ok_or_else(|| Error::Semantic(format!("parameter ${p} is missing")))?)?,
-            _ => return Err(Error::Semantic("give transaction ids as strings or parameters".into())),
+            _ => return Err(Error::Semantic("give ids as strings or parameters".into())),
         }
     }
     Ok(out)
@@ -279,7 +294,7 @@ pub(crate) fn ids(ids: &[Expr], params: &BTreeMap<String, Value>) -> Result<Vec<
 
 /// Runs `UNWIND rows WITH <columns> <tail>` on an empty database: the rows as the
 /// command's columns, then the command's `YIELD`, `WHERE` and `RETURN`.
-fn project(
+pub(crate) fn project(
     columns: &[(&str, &str, bool)],
     rows: Vec<Value>,
     tail: &ShowTail,
@@ -356,7 +371,7 @@ impl Ctx {
     /// Whether `who` (who may do `access`) sees the transactions of `owner`: their own
     /// (a user's include those of their API tokens, but not the other way round), or
     /// everyone's for administrators.
-    fn sees(who: &Principal, access: Access, owner: &Principal) -> bool {
+    pub(crate) fn sees(who: &Principal, access: Access, owner: &Principal) -> bool {
         let of_token = matches!((who, owner), (Principal::User(a), Principal::ApiToken { user: b, .. }) if a == b);
         access == Access::Admin || matches!(who, Principal::Open | Principal::Token) || who == owner || of_token
     }

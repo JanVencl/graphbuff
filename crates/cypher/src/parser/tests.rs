@@ -877,3 +877,35 @@ fn transaction_commands() {
     assert!(matches!(parse_statement("SHOW TRANSACTIONS RETURN 1"), Err(Error::Syntax { .. })));
     assert!(matches!(parse("SHOW TRANSACTIONS"), Err(Error::Unsupported(_))));
 }
+
+#[test]
+fn connection_and_lock_commands() {
+    let conn = |src: &str| match parse_statement(src).unwrap() {
+        Statement::Connection(c) => c,
+        other => panic!("{src}: {other:?}"),
+    };
+    let c = conn("SHOW CONNECTIONS");
+    assert!(c.action == ConnectionAction::Show && c.ids.is_empty() && c.tail == ShowTail::default());
+    let c = conn("show connection 'bolt-1', $ids WHERE username = 'ann'");
+    assert_eq!(c.ids.len(), 2);
+    assert!(c.tail.where_.is_some());
+    let c = conn("SHOW CONNECTION HISTORY YIELD connectionId, username ORDER BY connectionId LIMIT 5");
+    assert!(c.action == ConnectionAction::History && c.ids.is_empty());
+    let c = conn("SHOW CONNECTIONS HISTORY 'http-3'");
+    assert!(c.action == ConnectionAction::History && c.ids.len() == 1);
+    let c = conn("TERMINATE CONNECTION 'bolt-2' YIELD message");
+    assert!(c.action == ConnectionAction::Terminate && c.ids.len() == 1);
+    assert_eq!(c.name(), "TERMINATE CONNECTIONS");
+    assert!(matches!(parse_statement("TERMINATE CONNECTIONS"), Err(Error::Syntax { .. })));
+    assert!(matches!(parse("SHOW CONNECTIONS"), Err(Error::Unsupported(_))));
+
+    let locks = |src: &str| match parse_statement(src).unwrap() {
+        Statement::Locks(c) => c,
+        other => panic!("{src}: {other:?}"),
+    };
+    assert!(locks("SHOW LOCKS").databases.is_empty());
+    let c = locks("SHOW LOCKS 'movies' YIELD database, lockedNodes WHERE size(lockedNodes) > 0 RETURN database");
+    assert_eq!(c.databases.len(), 1);
+    assert!(c.tail.returns.is_some());
+    assert!(matches!(parse("SHOW LOCKS"), Err(Error::Unsupported(_))));
+}

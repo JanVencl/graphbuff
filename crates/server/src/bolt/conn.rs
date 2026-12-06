@@ -72,6 +72,8 @@ pub(super) struct Conn<'s> {
     pub(super) tx_stop: Option<CancelHandle>,
     /// A message read while streaming that ended the stream, handled next.
     pub(super) stashed: Option<(u8, Fields)>,
+    /// The connection as `SHOW CONNECTIONS` lists it.
+    pub(super) listed: Option<std::sync::Arc<crate::connections::Entry>>,
 }
 
 pub(super) type Fields = Vec<PackValue>;
@@ -131,6 +133,10 @@ impl Conn<'_> {
             return Ok(Event::Message(tag, fields));
         }
         let terminated = |c: &Self| c.tx_stop.as_ref().is_some_and(CancelHandle::is_cancelled);
+        let closed = |c: &Self| c.listed.as_ref().is_some_and(|e| e.is_terminated());
+        if closed(self) {
+            return Ok(Event::Close);
+        }
         if terminated(self) {
             return Ok(Event::Terminated);
         }
@@ -140,7 +146,7 @@ impl Conn<'_> {
             Err(TryRecvError::Empty) => {
                 self.out.flush()?;
                 loop {
-                    if self.shared.stop() {
+                    if self.shared.stop() || closed(self) {
                         return Ok(Event::Close);
                     }
                     if terminated(self) {
@@ -261,6 +267,7 @@ impl Conn<'_> {
                 LOGOFF if self.at_least(5, 1) => {
                     streaming = None;
                     self.who = None;
+                    crate::connections::logged_in(None);
                     self.success(BTreeMap::new())?;
                 }
                 RUN | BEGIN => self.fail(Failure::invalid("a result is still open: PULL or DISCARD it first"))?,
@@ -332,7 +339,9 @@ impl Conn<'_> {
             }
         }
         self.hello = true;
-        let id = CONNECTIONS.fetch_add(1, Ordering::Relaxed);
+        if let Some(PackValue::String(agent)) = extra.get("user_agent") {
+            crate::connections::user_agent(agent);
+        }
         let mut meta = BTreeMap::new();
         // Drivers expect a server agent of the form `Neo4j/x.y.z`.
         meta.insert(
@@ -344,7 +353,7 @@ impl Conn<'_> {
                 env!("CARGO_PKG_VERSION")
             )),
         );
-        self.connection = format!("bolt-{id}");
+        self.connection = self.listed.as_ref().map_or_else(|| "bolt".into(), |e| e.id.clone());
         meta.insert("connection_id".into(), PackValue::String(self.connection.clone()));
         if self.by_manifest {
             meta.insert(

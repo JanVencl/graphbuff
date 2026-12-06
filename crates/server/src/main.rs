@@ -708,6 +708,9 @@ fn main() {
     if let Some(d) = settings.shutdown_timeout {
         config.shutdown_grace = d;
     }
+    if let Some(n) = settings.connection_history {
+        config.connection_history = n;
+    }
     let slow_query = settings.slow_query;
     let persistent = settings.storage == Storage::Persistent;
     let sync = if settings.fsync { SyncPolicy::EveryCommit } else { SyncPolicy::OsBuffered };
