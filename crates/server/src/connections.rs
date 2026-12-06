@@ -72,7 +72,6 @@ pub(crate) struct Row {
     pub statements: u64,
     /// Since its last statement (or since it connected, before one).
     pub idle_ms: i64,
-    pub thread: ThreadId,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -117,7 +116,6 @@ impl Entry {
             elapsed_ms: since(self.connected_at),
             statements: st.statements,
             idle_ms: since(st.last_active.unwrap_or(self.connected_at)),
-            thread: self.thread,
         }
     }
 
