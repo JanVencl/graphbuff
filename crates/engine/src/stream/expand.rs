@@ -609,7 +609,7 @@ impl<'a> Expander<'a> for PruneExpandStep<'a> {
     }
 
     fn next_row(&mut self, ex: &'a Executor<'_>) -> Result<Option<Row>> {
-        while let Some(node) = self.found.next() {
+        for node in self.found.by_ref() {
             if self.c.target_ok(ex, node, &self.row)? {
                 let mut r = self.row.clone();
                 r[self.c.to] = Value::Node(node);

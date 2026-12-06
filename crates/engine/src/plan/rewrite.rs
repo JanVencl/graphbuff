@@ -30,9 +30,8 @@ thread_local! {
 
 fn enabled() -> bool {
     #[cfg(test)]
-    if DISABLED.with(|d| d.get()) {
-        return false;
-    }
+    return !DISABLED.with(|d| d.get());
+    #[cfg(not(test))]
     true
 }
 
