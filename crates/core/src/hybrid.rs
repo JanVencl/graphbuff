@@ -842,6 +842,15 @@ impl GraphStore for HybridGraph {
     ) -> Result<Option<Vec<u64>>> {
         self.mem.schema_index_range(entity, label, property, range)
     }
+    fn schema_index_ordered(
+        &self,
+        entity: crate::IndexEntity,
+        label: &str,
+        property: &str,
+        descending: bool,
+    ) -> Result<Option<crate::IndexOrder<'_>>> {
+        self.mem.schema_index_ordered(entity, label, property, descending)
+    }
     fn relationship_type_count(&self, rel_type: &str) -> usize {
         self.mem.relationship_type_count(rel_type)
     }

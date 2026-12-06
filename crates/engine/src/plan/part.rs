@@ -50,6 +50,9 @@ pub(super) fn plan_part(q: &SingleQuery, ex: &Executor, imported: &[String]) -> 
             return Err(Error::Semantic("RETURN * needs at least one variable in scope".into()));
         }
         let input = Box::new(op);
+        // Patterns that only test or count a node's relationships become degree lookups.
+        let rewritten = rewrite_clause_degrees(clause, &bound);
+        let clause = rewritten.as_ref().unwrap_or(clause);
         op = match clause {
             Clause::Match {
                 optional,
@@ -293,6 +296,8 @@ pub(super) fn plan_part(q: &SingleQuery, ex: &Executor, imported: &[String]) -> 
         _ => false,
     };
     let columns = if returns { bound } else { Vec::new() };
+    let mut op = op;
+    rewrite_tree(&mut op, ex);
     let op = crate::accel::accelerate(q, ex, imported, op);
     Ok((PartPlan::Pipeline { root: op, returns }, columns))
 }

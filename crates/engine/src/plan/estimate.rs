@@ -87,7 +87,7 @@ impl Estimator<'_, '_> {
         match start {
             Start::Bound => 1.0,
             Start::AllNodes => self.nodes(),
-            Start::LabelScan(l) => {
+            Start::LabelScan(l) | Start::IndexOrdered { label: l, .. } => {
                 let others: Vec<String> = node.labels.iter().filter(|x| *x != l).cloned().collect();
                 self.ex.store().label_count(l) as f64 * self.label_share(&others)
             }

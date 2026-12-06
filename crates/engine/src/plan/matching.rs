@@ -351,6 +351,7 @@ pub(super) fn plan_pattern_part(
             to_bound: placed.contains(to_var),
             used: used.clone(),
             reversed,
+            distinct: false,
         });
         used.push(rel.clone());
         placed.insert(rel.clone());

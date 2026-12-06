@@ -127,9 +127,16 @@ macro_rules! persistent_reads {
     }
 
     fn degree(&self, node: NodeId, dir: Direction, types: &[String]) -> Result<usize> {
-        let Some(wanted) = self.type_filter(types) else {
+        let Some(mut wanted) = self.type_filter(types) else {
             return Ok(0);
         };
+        // Types that cover every type in use count like no types: answered from the
+        // node's own counts, without walking its list.
+        if wanted.as_ref().is_some_and(|t| {
+            self.meta.type_counts.iter().enumerate().all(|(i, &n)| n == 0 || t.contains(&(i as Token)))
+        }) {
+            wanted = None;
+        }
         match self.reader(|r| r.quick_degree(node, dir, &wanted))? {
             Some(d) => Ok(d),
             None => self.expand(node, dir, types).try_fold(0, |n, e| e.map(|_| n + 1)),

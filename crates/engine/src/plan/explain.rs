@@ -37,8 +37,16 @@ impl Operator {
                 exprs.len()
             ),
             O::Unwind { var, .. } => format!("Unwind AS {var}"),
-            O::Project { star, items: it, .. } => format!("Project {}", items(*star, it)),
-            O::Aggregate { star, items: it, .. } => format!("Aggregate {}", items(*star, it)),
+            O::Project { star: false, items: it, input } if matches!(**input, O::Start) && !it.is_empty() && it.iter().all(|(_, e)| stored_count_text(e).is_some()) => {
+                let (kind, of) = stored_count_text(&it[0].1).expect("checked above");
+                format!("{kind}CountFromCountStore {of} AS {}", items(false, it))
+            }
+            O::Project { star, items: it, .. } => {
+                format!("Project {}{}", items(*star, it), degree_note(it.iter().map(|(_, e)| e)))
+            }
+            O::Aggregate { star, items: it, .. } => {
+                format!("Aggregate {}{}", items(*star, it), degree_note(it.iter().map(|(_, e)| e)))
+            }
             O::Distinct { .. } => "Distinct".into(),
             O::Sort { keys, .. } => format!("Sort {}", sort_keys(keys)),
             O::Top { keys, skip, limit, .. } => match skip {
@@ -53,7 +61,7 @@ impl Operator {
             O::Skip { count, .. } => format!("Skip {}", expr_text(count)),
             O::Limit { count, .. } => format!("Limit {}", expr_text(count)),
             O::Select { .. } => "Select".into(),
-            O::Filter { .. } => "Filter".into(),
+            O::Filter { predicate, .. } => format!("Filter{}", degree_note(std::iter::once(predicate))),
             O::Call { imports, .. } if imports.is_empty() => "CallSubquery".into(),
             O::Call { imports, .. } => format!("CallSubquery ({})", imports.join(", ")),
             O::Foreach { var, .. } => format!("Foreach {var}"),
@@ -165,6 +173,10 @@ impl Step {
                     }
                     Start::LabelScan(_) => format!("NodeByLabelScan {n}"),
                     Start::AllNodes => format!("AllNodesScan {n}"),
+                    Start::IndexOrdered { label, key, descending } => format!(
+                        "NodeIndexScan {n} on :{label}({key}) {}",
+                        if *descending { "DESC" } else { "ASC" }
+                    ),
                 }
             }
             Step::RelSeek {
@@ -205,6 +217,7 @@ impl Step {
                 node,
                 dir,
                 to_bound,
+                distinct,
                 ..
             } => {
                 let r = RelPattern {
@@ -223,7 +236,13 @@ impl Step {
                 format!(
                     "{}({}) ({}){}{}",
                     if pattern.length.is_some() { "VarLengthExpand" } else { "Expand" },
-                    if *to_bound { "Into" } else { "All" },
+                    if *distinct {
+                        "Pruning"
+                    } else if *to_bound {
+                        "Into"
+                    } else {
+                        "All"
+                    },
                     shown(from),
                     rel_text(&r),
                     node_text(&t)
@@ -269,8 +288,45 @@ impl Step {
                     .join(", ")
             ),
             Step::VectorSearch(s) => s.describe(),
-            Step::Filter(_) => "Filter".into(),
+            Step::Filter(e) => format!("Filter{}", degree_note(std::iter::once(e))),
         }
+    }
+}
+
+/// ` with GetDegree …`: the degree lookups ([`rewrite`]) in `exprs`, if any.
+pub(super) fn degree_note<'e>(exprs: impl Iterator<Item = &'e Expr>) -> String {
+    let mut found: Vec<String> = Vec::new();
+    for e in exprs {
+        e.walk(&mut |x| {
+            if let Some(t) = DegreeLookup::of(x)
+                && !found.contains(&t)
+            {
+                found.push(t);
+            }
+        });
+    }
+    if found.is_empty() { String::new() } else { format!(" with GetDegree {}", found.join(", ")) }
+}
+
+/// For a read of the store's counts: `Node` or `Relationship`, and the pattern counted.
+fn stored_count_text(e: &Expr) -> Option<(&'static str, String)> {
+    let Expr::Function { name, args, .. } = e else { return None };
+    let arg = |i: usize| match args.get(i) {
+        Some(Expr::Literal(Value::String(s))) => vec![s.to_string()],
+        Some(Expr::Literal(Value::List(l))) => l.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+        _ => Vec::new(),
+    };
+    match name.as_str() {
+        crate::functions::NODE_COUNT => Some(("Node", match arg(0).first() {
+            Some(l) => format!("(:{l})"),
+            None => "()".into(),
+        })),
+        crate::functions::RELATIONSHIP_COUNT => {
+            let types = arg(0);
+            let rel = if types.is_empty() { String::new() } else { format!("[:{}]", types.join("|")) };
+            Some(("Relationship", format!("()-{rel}->()")))
+        }
+        _ => None,
     }
 }
 

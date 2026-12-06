@@ -98,6 +98,53 @@ impl Executor<'_> {
                     o => return Err(wrong_type(name, o)),
                 }
             }
+            // Planner rewrites (see `plan::rewrite`): a node's relationships of some types
+            // in one direction, for patterns that only count them; `null` has none.
+            super::GET_DEGREE => {
+                arity(name, args, 3, 3)?;
+                let dir = match &args[1] {
+                    Value::String(d) if &**d == "OUTGOING" => Direction::Outgoing,
+                    Value::String(d) if &**d == "INCOMING" => Direction::Incoming,
+                    _ => Direction::Both,
+                };
+                let types: Vec<String> = match &args[2] {
+                    Value::List(l) => l.iter().filter_map(|t| t.as_str().map(str::to_string)).collect(),
+                    _ => Vec::new(),
+                };
+                match a0 {
+                    Value::Null => Value::Int(0),
+                    Value::Node(id) => Value::Int(store.degree(*id, dir, &types)? as i64),
+                    o => {
+                        return Err(graphbuff_core::Error::Type(format!(
+                            "a pattern needs a node, got a {}",
+                            o.type_name()
+                        )));
+                    }
+                }
+            }
+            // The store's counts: all nodes, or those with a label.
+            super::NODE_COUNT => {
+                arity(name, args, 0, 1)?;
+                match a0 {
+                    Value::String(l) => Value::Int(store.label_count(l) as i64),
+                    _ => Value::Int(store.node_count() as i64),
+                }
+            }
+            // The store's counts: all relationships, or those of some types.
+            super::RELATIONSHIP_COUNT => {
+                arity(name, args, 0, 1)?;
+                let mut types: Vec<&str> = match a0 {
+                    Value::List(l) => l.iter().filter_map(Value::as_str).collect(),
+                    _ => Vec::new(),
+                };
+                types.sort_unstable();
+                types.dedup();
+                if types.is_empty() {
+                    Value::Int(store.relationship_count() as i64)
+                } else {
+                    Value::Int(types.iter().map(|t| store.relationship_type_count(t)).sum::<usize>() as i64)
+                }
+            }
             _ => return Ok(None),
         }))
     }

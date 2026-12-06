@@ -48,7 +48,7 @@ pub use persistent::{BulkLoader, DEFAULT_MAX_TRANSACTION_BYTES, PersistentGraph,
 pub use storage::{StorageMode, open_store};
 pub use store::{
     Adjacency, BoxedStore, Changes, ConstraintDef, ConstraintKind, Direction, Expansion, GraphStore, PropertyType,
-    CompressionConfig, HnswConfig, IndexDef, IndexEntity, IndexKind, IndexStats, MAX_INDEX_PROPERTIES, MAX_VECTOR_DIMENSIONS, Scan, Snapshot,
+    CompressionConfig, HnswConfig, IndexDef, IndexEntity, IndexKind, IndexOrder, IndexStats, MAX_INDEX_PROPERTIES, MAX_VECTOR_DIMENSIONS, Scan, Snapshot,
     ValueRange, VectorSimilarity, Analyzer,
 };
 pub use spatial::{Crs, Point};

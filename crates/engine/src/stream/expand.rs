@@ -445,3 +445,177 @@ impl<'a> Expander<'a> for ShortestStep<'a> {
         Ok(self.found.next())
     }
 }
+
+/// A variable-length expansion whose end nodes are needed once each (`Step::Expand` with
+/// `distinct`): the nodes at the end of some path of `min..=max` relationships, without
+/// enumerating the paths. The relationship column stays null.
+///
+/// Paths may not repeat a relationship (they are trails), while a breadth-first search
+/// finds walks. The two agree in most cases, which the search confirms directly:
+///
+/// * a node other than the start first reached at depth `d` with `min <= d <= max`: the
+///   shortest walk to it repeats no node, so it is a path of a length in range;
+/// * with `min = 0`, the start itself (the path of length 0);
+/// * directed, the start first reached again at depth `g` with `min <= g <= max`: the
+///   shortest closed walk through it is a simple cycle.
+///
+/// What is left, nodes only reached closer than `min` (and the start), is first narrowed
+/// to nodes some walk of a length in range reaches (breadth first with a set per depth),
+/// and those are then confirmed by a depth-first walk over the trails, as the full
+/// expansion does, which stops once all are confirmed.
+pub(super) struct PruneExpandStep<'a> {
+    pub(super) c: ExpandCommon<'a>,
+    pub(super) min: u64,
+    pub(super) max: Option<u64>,
+    pub(super) row: Row,
+    pub(super) found: std::vec::IntoIter<NodeId>,
+}
+
+impl<'a> PruneExpandStep<'a> {
+    /// The nodes one relationship from `node` that the pattern allows.
+    fn neighbours(&self, ex: &'a Executor<'_>, node: NodeId, out: &mut Vec<NodeId>) -> Result<()> {
+        for exp in ex.store().expand(node, self.c.dir, &self.c.pattern.types) {
+            let exp = exp?;
+            if rel_ok(ex, exp.rel, self.c.pattern, &self.c.scope, &self.row)? {
+                out.push(exp.other);
+            }
+        }
+        Ok(())
+    }
+
+    /// The next breadth-first level: the nodes one relationship from `level`.
+    fn step(&self, ex: &'a Executor<'_>, level: &[NodeId]) -> Result<Vec<NodeId>> {
+        let mut next = Vec::new();
+        let mut seen = HashSet::new();
+        let mut buf = Vec::new();
+        for &n in level {
+            ex.check_interrupt()?;
+            buf.clear();
+            self.neighbours(ex, n, &mut buf)?;
+            next.extend(buf.iter().copied().filter(|o| seen.insert(*o)));
+        }
+        Ok(next)
+    }
+
+    fn reach(&self, ex: &'a Executor<'_>, start: NodeId) -> Result<Vec<NodeId>> {
+        let (min, max) = (self.min, self.max);
+        if max.is_some_and(|m| m < min) {
+            return Ok(Vec::new());
+        }
+        // Breadth first, each node once: its distance, and when the start is reached again.
+        let mut dist: HashMap<NodeId, u64> = HashMap::from([(start, 0)]);
+        let mut order: Vec<NodeId> = Vec::new();
+        let mut back: Option<u64> = None;
+        let mut frontier = vec![start];
+        let mut depth = 0;
+        let mut buf = Vec::new();
+        while !frontier.is_empty() && max.is_none_or(|m| depth < m) {
+            depth += 1;
+            let mut next = Vec::new();
+            for &n in &frontier {
+                ex.check_interrupt()?;
+                buf.clear();
+                self.neighbours(ex, n, &mut buf)?;
+                for &o in &buf {
+                    if o == start && back.is_none() {
+                        back = Some(depth);
+                    }
+                    if let std::collections::hash_map::Entry::Vacant(e) = dist.entry(o) {
+                        e.insert(depth);
+                        order.push(o);
+                        next.push(o);
+                    }
+                }
+            }
+            frontier = next;
+        }
+        let directed = self.c.dir != graphbuff_core::Direction::Both;
+        let mut out: Vec<NodeId> = Vec::new();
+        let mut pending: HashSet<NodeId> = HashSet::new();
+        if min == 0 || (directed && back.is_some_and(|g| g >= min)) {
+            out.push(start);
+        } else if back.is_some() {
+            pending.insert(start);
+        }
+        for &n in &order {
+            if dist[&n] >= min {
+                out.push(n);
+            } else {
+                pending.insert(n);
+            }
+        }
+        if pending.is_empty() {
+            return Ok(out);
+        }
+        // Walks of a length in range: the level at depth `min`, then on to `max`.
+        let mut level = vec![start];
+        for _ in 0..min {
+            level = self.step(ex, &level)?;
+        }
+        let mut walked: HashSet<NodeId> = level.iter().copied().collect();
+        let mut d = min;
+        while !level.is_empty() && max.is_none_or(|m| d < m) {
+            level = self.step(ex, &level)?;
+            d += 1;
+            // Unbounded: the levels from here on only matter as a set.
+            if max.is_none() {
+                level.retain(|n| !walked.contains(n));
+            }
+            walked.extend(level.iter().copied());
+        }
+        pending.retain(|n| walked.contains(n));
+        // Trails, depth first, until every node left is confirmed.
+        let mut stack: Vec<Adjacency<'a>> = vec![ex.store().expand(start, self.c.dir, &self.c.pattern.types)];
+        let mut rels: Vec<RelId> = Vec::new();
+        while !pending.is_empty() {
+            let Some(top) = stack.last_mut() else { break };
+            match top.next() {
+                None => {
+                    stack.pop();
+                    rels.pop();
+                }
+                Some(exp) => {
+                    ex.check_interrupt()?;
+                    let exp = exp?;
+                    if rels.contains(&exp.rel) || !rel_ok(ex, exp.rel, self.c.pattern, &self.c.scope, &self.row)? {
+                        continue;
+                    }
+                    rels.push(exp.rel);
+                    let depth = rels.len() as u64;
+                    if depth >= min && pending.remove(&exp.other) {
+                        out.push(exp.other);
+                    }
+                    stack.push(if max.is_some_and(|m| depth >= m) {
+                        Box::new(std::iter::empty())
+                    } else {
+                        ex.store().expand(exp.other, self.c.dir, &self.c.pattern.types)
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl<'a> Expander<'a> for PruneExpandStep<'a> {
+    fn begin(&mut self, ex: &'a Executor<'_>, row: Row) -> Result<()> {
+        self.row = row;
+        let found = match self.c.start_node(&self.row) {
+            Some(start) => self.reach(ex, start)?,
+            None => Vec::new(),
+        };
+        self.found = found.into_iter();
+        Ok(())
+    }
+
+    fn next_row(&mut self, ex: &'a Executor<'_>) -> Result<Option<Row>> {
+        while let Some(node) = self.found.next() {
+            if self.c.target_ok(ex, node, &self.row)? {
+                let mut r = self.row.clone();
+                r[self.c.to] = Value::Node(node);
+                return Ok(Some(r));
+            }
+        }
+        Ok(None)
+    }
+}

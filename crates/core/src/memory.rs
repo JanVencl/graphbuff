@@ -24,7 +24,7 @@ use std::cmp::Ordering;
 use std::ops::Bound;
 
 use crate::store::{
-    Adjacency, ChangeLog, Changes, ConstraintDef, Direction, Expansion, GraphStore, IndexDef, IndexEntity, IndexStats, Scan,
+    Adjacency, ChangeLog, Changes, ConstraintDef, Direction, Expansion, GraphStore, IndexDef, IndexEntity, IndexOrder, IndexStats, Scan,
     Snapshot, ValueRange,
 };
 use cow::{CowVec, PMap, PSet, PVec};
@@ -529,6 +529,19 @@ impl IndexEntries {
             .and_then(|b| b.iter().find(|(x, _)| x == v))
             .map(|(_, ids)| ids.to_vec())
             .unwrap_or_default()
+    }
+
+    /// Every entry with a number or string value, in key order ([`GraphStore::schema_index_ordered`]).
+    fn ordered(&self, descending: bool) -> IndexOrder<'_> {
+        let ids: Box<dyn Iterator<Item = u64> + '_> = if descending {
+            Box::new(self.ordered.iter_rev().map(|(_, id)| *id))
+        } else {
+            Box::new(self.ordered.iter().map(|(_, id)| *id))
+        };
+        IndexOrder {
+            ids,
+            skipped: self.count - self.ordered.len(),
+        }
     }
 
     fn range(&self, range: &ValueRange) -> Vec<u64> {
@@ -1307,6 +1320,18 @@ impl GraphStore for MemoryGraph {
             return Ok(None);
         };
         Ok(Some(ix.entries.range(range)))
+    }
+
+    fn schema_index_ordered(
+        &self,
+        entity: IndexEntity,
+        label: &str,
+        property: &str,
+        descending: bool,
+    ) -> Result<Option<IndexOrder<'_>>> {
+        Ok(self
+            .find_index(entity, label, &[property.to_string()])
+            .map(|ix| ix.entries.ordered(descending)))
     }
 
     fn snapshot(&self) -> Option<Snapshot> {

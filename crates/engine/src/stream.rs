@@ -37,6 +37,7 @@ mod blocking;
 mod expand;
 mod joins;
 mod matching;
+mod ordered;
 mod per_row;
 mod starts;
 
