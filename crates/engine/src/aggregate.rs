@@ -218,6 +218,11 @@ pub(crate) struct Accumulator {
     seen: Option<HashSet<Value>>,
 }
 
+/// Adds `v` to `seen` unless it is there already, copying it only when it is new.
+fn insert_new(seen: &mut HashSet<Value>, v: &Value) -> bool {
+    !seen.contains(v) && seen.insert(v.clone())
+}
+
 impl Accumulator {
     pub fn new(spec: &AggSpec) -> Result<Self> {
         let acc = match spec.name.as_str() {
@@ -286,7 +291,7 @@ impl Accumulator {
             };
             p.get_or_insert(pct);
             if let Some(seen) = &mut self.seen
-                && !seen.insert(value.clone())
+                && !insert_new(seen, &value)
             {
                 return Ok(());
             }
@@ -303,7 +308,7 @@ impl Accumulator {
             return Ok(());
         }
         if let Some(seen) = &mut self.seen
-            && !seen.insert(v.clone())
+            && !insert_new(seen, &v)
         {
             return Ok(());
         }

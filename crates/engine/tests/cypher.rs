@@ -2268,3 +2268,43 @@ fn schema_procedures() {
     let s = db.schema(1, &Default::default()).unwrap();
     assert_eq!(s.labels.iter().find(|l| l.name == "Person").unwrap().sampled, 1);
 }
+
+#[test]
+fn inline_property_maps_joins_and_distinct() {
+    let db = db_with(
+        "UNWIND range(1, 6) AS i CREATE (:P {i: i, m: i % 2, s: 'v' + toString(i % 3)});
+         MATCH (a:P), (b:P) WHERE b.i = a.i + 1 CREATE (a)-[:NEXT {d: a.i % 2, s: 'x'}]->(b)",
+    );
+    let one = |q: &str| rows(&run(&db, q));
+    // Inline maps of literals, on nodes and relationships, with strings and numbers.
+    assert_eq!(one("MATCH (n:P {m: 1, s: 'v1'}) RETURN collect(n.i) AS c"), vec!["[1]"]);
+    assert_eq!(one("MATCH (n:P {m: 1.0}) RETURN count(n)"), vec!["3"]);
+    assert_eq!(one("MATCH ()-[r:NEXT {d: 0, s: 'x'}]->(b) RETURN collect(b.i) AS c ORDER BY c"), vec!["[3, 5]"]);
+    // A key given twice: the last value counts, as in a map.
+    assert_eq!(one("MATCH (n:P {m: 0, m: 1}) RETURN count(n)"), vec!["3"]);
+    assert_eq!(one("MATCH (n:P {m: 1, m: 0}) RETURN count(n)"), vec!["3"]);
+    // Null never matches; a missing property is null.
+    assert_eq!(one("MATCH (n:P {m: null}) RETURN count(n)"), vec!["0"]);
+    assert_eq!(one("MATCH (n:P {missing: 1}) RETURN count(n)"), vec!["0"]);
+    // Parameters, and values from the row.
+    let r = db.execute_with_params("MATCH (n:P {m: $m, s: $s}) RETURN count(n)", &params! { "m" => 0, "s" => "v0" }).unwrap();
+    assert_eq!(rows(&r), vec!["1"]);
+    assert_eq!(one("MATCH (a:P)-[:NEXT]->(b:P {m: a.m + 1}) RETURN collect(a.i) AS c"), vec!["[2, 4]"]);
+    assert_eq!(one("UNWIND [1, 2] AS k MATCH (n:P {i: k * 3, m: k % 2}) RETURN collect(n.i) AS c"), vec!["[3, 6]"]);
+    // Every value is evaluated, even after a key that does not match.
+    let e = db.execute("MATCH (n:P {m: 5, s: toInteger([])}) RETURN count(n)").unwrap_err();
+    assert!(matches!(e, Error::Type(_) | Error::Runtime(_)), "{e}");
+    // Joins: by key, as a product, and never using one relationship twice.
+    assert_eq!(one("MATCH (a:P), (b:P) WHERE a.i = b.m + 1 RETURN count(*)"), vec!["6"]);
+    assert_eq!(one("MATCH (a:P {m: 0}), (b:P {m: 1}) RETURN count(*)"), vec!["9"]);
+    assert_eq!(one("MATCH (a:P), (b:P) WHERE a.i * b.i = 6 RETURN count(*)"), vec!["4"]);
+    assert_eq!(one("MATCH (a:P)-[r]->(), (c)-[s]->() WHERE a.m = c.m RETURN count(*)"), vec!["8"]);
+    assert_eq!(one("MATCH (a:P), (b:Missing) RETURN count(*)"), vec!["0"]);
+    assert_eq!(one("OPTIONAL MATCH (a:P {i: 1}), (b:Missing) RETURN a, b"), vec!["null, null"]);
+    // DISTINCT, with repeats spread over batches, and in an aggregate.
+    assert_eq!(one("UNWIND range(1, 5000) AS i WITH DISTINCT i % 7 AS k RETURN count(*)"), vec!["7"]);
+    assert_eq!(one("MATCH (n:P) WITH DISTINCT n.m AS m, n.s AS s RETURN count(*)"), vec!["6"]);
+    assert_eq!(one("UNWIND range(1, 5000) AS i RETURN count(DISTINCT 'k' + toString(i % 9)) AS c"), vec!["9"]);
+    assert_eq!(one("UNWIND [1, 1, 2, null] AS x RETURN count(DISTINCT x) AS c"), vec!["2"]);
+    assert_eq!(one("MATCH (n:P) RETURN DISTINCT n.m AS m ORDER BY m DESC"), vec!["1", "0"]);
+}
