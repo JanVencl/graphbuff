@@ -10,7 +10,7 @@ members = ["crates/ann", "crates/cli", "crates/core", "crates/cypher", "crates/e
 default-members = ["crates/ann", "crates/cli", "crates/core", "crates/cypher", "crates/engine", "crates/server", "crates/term", "crates/util"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 rust-version = "1.100"

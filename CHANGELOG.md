@@ -3,7 +3,7 @@
 Notable changes per release. Releases are also tagged (`vX.Y.Z`); the tag messages carry
 the same notes.
 
-## Unreleased
+## 0.7.0 — 2026-12-07
 
 ### Added
 
@@ -82,6 +82,31 @@ the same notes.
 
 ### Changed
 
+- Statements are kept parsed and planned for reuse: a statement run again by its text
+  skips parsing, and planning while its plan still fits. Plans are kept per database and
+  made again when the indexes or procedures change, or when the counts the planner read
+  have more than doubled or halved. HTTP, Bolt and MCP use it, and Rust programs can
+  prepare a statement once with `DatabaseManager::prepare` (`PreparedStatement`).
+- The planner rewrites more queries into cheaper forms with the same results:
+  relationship tests and counts of a bound node (`WHERE (m)-[:T]->()`,
+  `COUNT { (m)-->() }`, `size([(m)-->() | 1])`) read the node's degree instead of running
+  a subquery per row; `MATCH (n:L) RETURN count(n)` and `MATCH ()-[r:T]->() RETURN count(r)` read the
+  store's counts; `ORDER BY n.p LIMIT k` over a label reads an index on `p` in order and
+  stops after `k` rows; and a variable-length expansion whose paths are not used and
+  whose ends only matter as distinct values finds each end node once. `EXPLAIN` shows
+  them.
+- `MERGE` and pattern predicates (`WHERE (a)-->(b)`) are planned like `MATCH`, so they
+  use index seeks and the same join order.
+- Automatic checkpoints of hybrid databases write the snapshot on a thread of their own
+  while later commits go on, instead of inside the commit that started them. Commits no
+  longer stall while a large graph is written out.
+- Persistent databases: concurrent reads share the page cache (a page that is not cached
+  is read under the shared lock too), B+tree pages are searched in place, one property is
+  read without decoding the others, and log records are checksummed 8 bytes at a time.
+- Values are cheaper to copy: strings, lists and maps are shared instead of copied as
+  rows pass through projections, `collect`, `UNWIND` and results.
+- Bolt reads each connection through a buffer and encodes records straight into the
+  outgoing message; the JSON API escapes strings by copying the runs between escapes.
 - Loading an embedding model reads its safetensors file one tensor at a time instead of
   all at once, which lowers the peak memory of a load (multilingual-e5-small: from
   1185 to 874 MiB in f32).
@@ -165,7 +190,7 @@ the same notes.
   replace the old ones, so that a crash does not leave one that has to be built again.
 - The error for `CALL { … } IN TRANSACTIONS` in an explicit transaction had a run of
   spaces in the middle of a sentence.
- overflowed the stack and
+- A query nested very deeply (thousands of `[`, `(`, `NOT`, …) overflowed the stack and
   ended the process; nesting past 128 levels is now a syntax error.
 - A long chain of operators (`1 + 1 + …`, `a AND b AND …`, `m.a.b…`, `x[0][0]…`: tens
   of thousands of terms, well within the request size limit) overflowed the stack when
@@ -176,6 +201,13 @@ the same notes.
   panicked the connection's thread instead of being refused.
 - The request for an OAuth client's metadata document (`mcp.oauth_client_hosts`) is sent
   with `\r\n` line endings and no indented header line; a strict server could refuse it.
+
+### Breaking
+
+- `Value::String`, `Value::List` and `Value::Map` hold `Arc<str>`, `Arc<[Value]>` and
+  `Arc<BTreeMap<String, Value>>` instead of `String`, `Vec<Value>` and `BTreeMap`, so that
+  copying a value shares them. Build them with `Value::from` or `.into()`; read them with
+  `as_str`, `as_list` and `as_map`.
 
 ## 0.6.0 — 2026-11-27
 

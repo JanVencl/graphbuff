@@ -3375,7 +3375,7 @@ dependencies = [
 
 [[package]]
 name = "graphbuff"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "graphbuff-ann",
  "graphbuff-core",
@@ -3388,14 +3388,14 @@ dependencies = [
 
 [[package]]
 name = "graphbuff-ann"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "graphbuff-core",
 ]
 
 [[package]]
 name = "graphbuff-cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "base64 0.23.1",
  "graphbuff",
@@ -3407,7 +3407,7 @@ dependencies = [
 
 [[package]]
 name = "graphbuff-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "jiff",
  "jiff-tzdb",
@@ -3415,14 +3415,14 @@ dependencies = [
 
 [[package]]
 name = "graphbuff-cypher"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "graphbuff-core",
 ]
 
 [[package]]
 name = "graphbuff-embed"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "burn",
  "graphbuff",
@@ -3433,7 +3433,7 @@ dependencies = [
 
 [[package]]
 name = "graphbuff-gpu"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bytemuck",
  "graphbuff-core",
@@ -3442,7 +3442,7 @@ dependencies = [
 
 [[package]]
 name = "graphbuff-server"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -3460,11 +3460,11 @@ dependencies = [
 
 [[package]]
 name = "graphbuff-term"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "graphbuff-util"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "csv-core",
  "flate2",
@@ -3475,7 +3475,7 @@ dependencies = [
 
 [[package]]
 name = "graphbuff-wasm"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "graphbuff",
 ]
