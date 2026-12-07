@@ -152,53 +152,102 @@ impl<P: PageRead> Rd<'_, P> {
         Ok(out)
     }
 
-    pub(super) fn node_data(&mut self, rec: &NodeRec) -> Result<NodeData> {
-        let bytes = self.blob(rec.blob)?;
-        if bytes.is_empty() {
-            return Ok(NodeData::default());
+    /// Runs `f` on the bytes of blob `ptr` (none for `0`). A blob in one block is read
+    /// in place, without copying it.
+    fn with_blob<R>(&mut self, ptr: u64, f: impl FnOnce(&[u8]) -> Result<R>) -> Result<R> {
+        if ptr == 0 {
+            return f(&[]);
         }
-        let what = format!("node blob {}", rec.blob);
-        let mut d = Decoder::new(&bytes, &what);
-        let n = d.len(4)?;
-        let labels = (0..n)
-            .map(|_| decode_token(&mut d, &self.m.labels))
-            .collect::<Result<_>>()?;
-        let props = decode_props(&mut d, &self.m.keys)?;
-        Ok(NodeData { labels, props })
+        if ptr >= self.m.blobs.next {
+            return Err(corrupt(format!("blob block {ptr} is out of range")));
+        }
+        let (k, o) = locate(BLOBS, ptr, BLOCK);
+        let mut f = Some(f);
+        let done = self.p.read(k, |p| {
+            let total = get32(p, o + 8) as usize;
+            (total <= BLOCK_PAYLOAD - 4).then(|| (f.take().expect("called once"))(&p[o + 12..o + 12 + total]))
+        })?;
+        match (done, f) {
+            (Some(r), _) => r,
+            (None, Some(f)) => f(&self.blob(ptr)?),
+            (None, None) => unreachable!("`f` runs at most once"),
+        }
+    }
+
+    pub(super) fn node_data(&mut self, rec: &NodeRec) -> Result<NodeData> {
+        let m = self.m;
+        self.with_blob(rec.blob, |bytes| {
+            if bytes.is_empty() {
+                return Ok(NodeData::default());
+            }
+            let mut d = Decoder::numbered(bytes, "node blob", rec.blob);
+            let labels = decode_labels(&mut d, &m.labels)?;
+            let props = decode_props(&mut d, &m.keys)?;
+            Ok(NodeData { labels, props })
+        })
+    }
+
+    /// The labels of a node, decoding none of its properties.
+    pub(super) fn node_labels(&mut self, rec: &NodeRec) -> Result<Vec<Token>> {
+        let m = self.m;
+        self.with_blob(rec.blob, |bytes| {
+            if bytes.is_empty() {
+                return Ok(Vec::new());
+            }
+            decode_labels(&mut Decoder::numbered(bytes, "node blob", rec.blob), &m.labels)
+        })
+    }
+
+    /// Whether a node has label `label`, decoding none of its properties.
+    pub(super) fn node_has_label(&mut self, rec: &NodeRec, label: Token) -> Result<bool> {
+        let m = self.m;
+        self.with_blob(rec.blob, |bytes| {
+            if bytes.is_empty() {
+                return Ok(false);
+            }
+            let mut d = Decoder::numbered(bytes, "node blob", rec.blob);
+            let mut found = false;
+            for _ in 0..d.len(4)? {
+                found |= decode_token(&mut d, &m.labels)? == label;
+            }
+            Ok(found)
+        })
     }
 
     /// Property `key` of a node, decoding only that value.
     pub(super) fn node_property(&mut self, rec: &NodeRec, key: Token) -> Result<Option<Value>> {
-        let bytes = self.blob(rec.blob)?;
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let what = format!("node blob {}", rec.blob);
-        let mut d = Decoder::new(&bytes, &what);
-        let n = d.len(4)?;
-        for _ in 0..n {
-            decode_token(&mut d, &self.m.labels)?;
-        }
-        decode_prop(&mut d, &self.m.keys, key)
+        let m = self.m;
+        self.with_blob(rec.blob, |bytes| {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            let mut d = Decoder::numbered(bytes, "node blob", rec.blob);
+            for _ in 0..d.len(4)? {
+                decode_token(&mut d, &m.labels)?;
+            }
+            decode_prop(&mut d, &m.keys, key)
+        })
     }
 
     /// Property `key` of a relationship, decoding only that value.
     pub(super) fn rel_property(&mut self, rec: &RelRec, key: Token) -> Result<Option<Value>> {
-        let bytes = self.blob(rec.blob)?;
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let what = format!("relationship blob {}", rec.blob);
-        decode_prop(&mut Decoder::new(&bytes, &what), &self.m.keys, key)
+        let m = self.m;
+        self.with_blob(rec.blob, |bytes| {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            decode_prop(&mut Decoder::numbered(bytes, "relationship blob", rec.blob), &m.keys, key)
+        })
     }
 
     pub(super) fn rel_props(&mut self, rec: &RelRec) -> Result<Props> {
-        let bytes = self.blob(rec.blob)?;
-        if bytes.is_empty() {
-            return Ok(Props::new());
-        }
-        let what = format!("relationship blob {}", rec.blob);
-        decode_props(&mut Decoder::new(&bytes, &what), &self.m.keys)
+        let m = self.m;
+        self.with_blob(rec.blob, |bytes| {
+            if bytes.is_empty() {
+                return Ok(Props::new());
+            }
+            decode_props(&mut Decoder::numbered(bytes, "relationship blob", rec.blob), &m.keys)
+        })
     }
 
     /// The relationships of one adjacency list, in order.

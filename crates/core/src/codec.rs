@@ -167,13 +167,43 @@ impl Encoder {
 pub(crate) struct Decoder<'a> {
     buf: &'a [u8],
     pos: usize,
-    /// Names the file being decoded, for error messages.
-    what: &'a str,
+    /// Names what is being decoded, for error messages.
+    what: What<'a>,
+}
+
+/// What a [`Decoder`] decodes, named only when an error needs it.
+#[derive(Clone, Copy)]
+enum What<'a> {
+    Name(&'a str),
+    /// A kind of numbered item, such as `"node blob"` and its number.
+    Numbered(&'static str, u64),
+}
+
+impl std::fmt::Display for What<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            What::Name(s) => f.write_str(s),
+            What::Numbered(kind, n) => write!(f, "{kind} {n}"),
+        }
+    }
 }
 
 impl<'a> Decoder<'a> {
     pub fn new(buf: &'a [u8], what: &'a str) -> Self {
-        Decoder { buf, pos: 0, what }
+        Decoder {
+            buf,
+            pos: 0,
+            what: What::Name(what),
+        }
+    }
+
+    /// A decoder of item `n` of a kind (`"node blob"`), named so only in errors.
+    pub fn numbered(buf: &'a [u8], kind: &'static str, n: u64) -> Self {
+        Decoder {
+            buf,
+            pos: 0,
+            what: What::Numbered(kind, n),
+        }
     }
 
     pub fn corrupt(&self, msg: impl std::fmt::Display) -> Error {

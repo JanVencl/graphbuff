@@ -117,11 +117,17 @@ impl<'a> Expander<'a> for NodeStartStep<'a> {
         let Some(cands) = &mut self.cands else {
             return Ok(None);
         };
+        // Nodes found by a label have it: an update below this step would have run to
+        // the end before it, so no label changes while the scan runs.
+        let known = match self.start {
+            Start::LabelScan(l) | Start::IndexOrdered { label: l, .. } => Some(l.as_str()),
+            _ => None,
+        };
         for c in cands {
             ex.check_interrupt()?;
             let c = c?;
             // For a bound start the candidate is the bound node itself.
-            if !node_ok(ex, c, self.node, self.var, None, &self.scope, &self.row)? {
+            if !node_ok_having(ex, c, self.node, self.var, None, &self.scope, &self.row, known)? {
                 continue;
             }
             let mut r = self.row.clone();

@@ -515,3 +515,33 @@ fn transaction_size_cap() {
     create_padded(&mut g, 5000).unwrap();
     assert_eq!(g.node_count(), 10_100);
 }
+
+#[test]
+fn labels_and_properties_read_from_small_and_large_blobs() {
+    let dir = Dir::new("blobs");
+    let mut g = PersistentGraph::open(PersistentOptions::new(&dir.0)).unwrap();
+    // One blob fits a block, the others span two and many.
+    let labels: Vec<String> = ["A", "B", "C"].map(String::from).to_vec();
+    let mut ids = Vec::new();
+    for len in [1, 150, 5000] {
+        let mut p = props("s", Value::string("x".repeat(len)));
+        p.insert("i".into(), Value::Int(len as i64));
+        ids.push(g.create_node(&labels, p.clone()).unwrap());
+        let r = g.create_relationship(ids[0], *ids.last().unwrap(), "T", p).unwrap();
+        assert_eq!(g.relationship_property(r, "s").unwrap(), Some(Value::string("x".repeat(len))));
+        assert_eq!(g.relationship_properties(r).unwrap().len(), 2);
+    }
+    let bare = g.create_node(&[], none()).unwrap();
+    for (&n, len) in ids.iter().zip([1, 150, 5000]) {
+        assert_eq!(g.node_labels(n).unwrap(), labels);
+        assert!(g.node_has_label(n, "B").unwrap());
+        assert!(!g.node_has_label(n, "Z").unwrap());
+        assert_eq!(g.node_property(n, "i").unwrap(), Some(Value::Int(len)));
+        assert_eq!(g.node_property(n, "s").unwrap(), Some(Value::string("x".repeat(len as usize))));
+        assert_eq!(g.node_property(n, "none").unwrap(), None);
+        assert_eq!(g.node_properties(n).unwrap().len(), 2);
+    }
+    assert!(g.node_labels(bare).unwrap().is_empty());
+    assert!(!g.node_has_label(bare, "A").unwrap());
+    assert_eq!(g.node_property(bare, "i").unwrap(), None);
+}

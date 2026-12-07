@@ -476,6 +476,22 @@ fn node_ok(
     scope: &Scope,
     row: &[Value],
 ) -> Result<bool> {
+    node_ok_having(ex, id, np, var, bound, scope, row, None)
+}
+
+/// [`node_ok`] for a node known to have label `known` (it was found by it), which is
+/// then not checked again.
+#[allow(clippy::too_many_arguments)]
+fn node_ok_having(
+    ex: &Executor<'_>,
+    id: NodeId,
+    np: &NodePattern,
+    var: &str,
+    bound: Option<usize>,
+    scope: &Scope,
+    row: &[Value],
+    known: Option<&str>,
+) -> Result<bool> {
     if let Some(i) = bound
         && bound_node(&row[i], var)? != Some(id)
     {
@@ -483,7 +499,7 @@ fn node_ok(
     }
     let store = ex.store();
     for l in &np.labels {
-        if !store.node_has_label(id, l)? {
+        if known != Some(l.as_str()) && !store.node_has_label(id, l)? {
             return Ok(false);
         }
     }
