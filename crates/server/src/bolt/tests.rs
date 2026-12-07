@@ -84,3 +84,57 @@ fn invalid_temporals_are_refused() {
     let Ok(PackValue::Struct { fields, .. }) = crate::packstream::decode(seed) else { panic!() };
     assert!(fields.into_iter().any(|f| to_value(f).is_err()));
 }
+
+#[test]
+fn records_are_written_as_their_values_encode() {
+    let db = graphbuff::Database::in_memory();
+    let long: String = "é".repeat(40_000);
+    let params = BTreeMap::from([("long".to_string(), Value::string(long))]);
+    db.execute_with_params(
+        "CREATE (a:A:B {name: 'x', n: -129, big: 2^40, f: 1.5, l: range(1, 20), s: $long,
+                 d: date('2020-01-02'), p: point({x: 1, y: 2}), m: [70000, -5000000000]})
+                -[:R {w: 2, at: datetime('2021-03-04T05:06:07+02:00')}]->(:C)",
+        &params,
+    )
+    .unwrap();
+    let queries = [
+        "MATCH (a)-[r]->(b) RETURN a, r, b",
+        "MATCH p = (a)-[r]->(b) RETURN p, [a, r], {node: a, rel: r, items: [1, 'y', null, true, 2.5]}",
+        "RETURN null, true, false, 0, -16, -17, 127, 128, 32767, 32768, 2147483648, -9223372036854775807 - 1",
+        "RETURN range(1, 300), 'é', $long, {k1: 1, k2: 2, k3: 3, k4: 4, k5: 5, k6: 6, k7: 7, k8: 8,
+                k9: 9, k10: 10, k11: 11, k12: 12, k13: 13, k14: 14, k15: 15, k16: 16}",
+        "RETURN date('2020-01-02'), localtime('12:00'), time('12:00+01:00'), localdatetime('2020-01-02T03:04'),
+                datetime('2020-01-02T03:04[Europe/Stockholm]'), duration('P1Y2DT3S'),
+                point({x: 1, y: 2}), point({x: 1, y: 2, z: 3}), point({latitude: 1, longitude: 2})",
+        "MATCH p = (a)-[r]->(b)<-[r2]-(a) RETURN p",
+        "MATCH (a)-[r]->(b) MATCH p = (b)<-[r]-(a) RETURN p",
+    ];
+    let mut checked = 0;
+    for q in queries {
+        let r = db.execute_with_params(q, &params).unwrap();
+        for row in &r.rows {
+            for element_ids in [true, false] {
+                for utc in [true, false] {
+                    let enc = Encoder { element_ids, utc };
+                    let mut want = Vec::new();
+                    crate::packstream::encode(
+                        &mut want,
+                        &PackValue::Struct {
+                            tag: RECORD,
+                            fields: vec![PackValue::List(row.iter().map(|v| enc.result(v)).collect())],
+                        },
+                    );
+                    let mut got = Vec::new();
+                    crate::packstream::encode_struct_header(&mut got, RECORD, 1);
+                    crate::packstream::encode_list_header(&mut got, row.len());
+                    for v in row {
+                        enc.write_result(&mut got, v);
+                    }
+                    assert!(got == want, "{q} (element ids {element_ids}, utc {utc}): {row:?}");
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked >= 24, "{checked}");
+}

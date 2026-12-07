@@ -163,14 +163,9 @@ impl Conn<'_> {
                 return Ok(false);
             }
         };
-        let enc = Encoder {
-            element_ids: self.version.0 >= 5,
-            utc: self.utc,
-        };
         for row in p.rows.by_ref().take(n) {
             if send_rows {
-                let values = row.iter().map(|v| enc.result(v)).collect();
-                self.send(RECORD, vec![PackValue::List(values)])?;
+                self.send_record(&row)?;
             }
         }
         if p.rows.len() > 0 {
@@ -647,12 +642,7 @@ impl RowSink for Streamer<'_, '_> {
         let request = self.request.as_mut().expect("opening waited for a request");
         request.left -= 1;
         if request.send {
-            let enc = Encoder {
-                element_ids: self.conn.version.0 >= 5,
-                utc: self.conn.utc,
-            };
-            let values = row.iter().map(|v| enc.result(v)).collect();
-            let r = self.conn.send(RECORD, vec![PackValue::List(values)]);
+            let r = self.conn.send_record(&row);
             self.io(r)?;
         }
         Ok(())

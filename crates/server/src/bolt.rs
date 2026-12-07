@@ -198,6 +198,7 @@ pub(crate) fn serve(mut stream: Stream, shared: &Shared) {
             tx_stop: None,
             stashed: None,
             listed: crate::connections::current(),
+            message: Vec::new(),
         };
         let _ = conn.run();
         let _ = conn.out.flush();
