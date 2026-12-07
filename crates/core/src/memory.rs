@@ -1264,6 +1264,10 @@ impl GraphStore for MemoryGraph {
         Ok(true)
     }
 
+    fn index_fingerprint(&self) -> u64 {
+        crate::store::fingerprint(self.indexes.iter().map(|ix| &ix.def).chain(&self.engine_indexes))
+    }
+
     fn indexes(&self) -> Vec<IndexDef> {
         let mut out: Vec<IndexDef> = self.indexes.iter().map(|ix| ix.def.clone()).collect();
         out.extend(self.engine_indexes.iter().cloned());

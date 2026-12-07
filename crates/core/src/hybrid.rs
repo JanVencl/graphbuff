@@ -806,6 +806,9 @@ impl GraphStore for HybridGraph {
     fn indexes(&self) -> Vec<IndexDef> {
         self.mem.indexes()
     }
+    fn index_fingerprint(&self) -> u64 {
+        self.mem.index_fingerprint()
+    }
     fn create_constraint(&mut self, def: ConstraintDef) -> Result<()> {
         let logged = def.clone();
         self.logged(|g| g.create_constraint(def), |_| Some(Op::CreateConstraint(logged)))

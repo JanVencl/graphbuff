@@ -6,7 +6,7 @@ use std::fmt::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use graphbuff::{CancelHandle, DatabaseManager, Error, QueryOptions, QueryResult, ResultValue, RowSink, Value};
+use graphbuff::{CancelHandle, DatabaseManager, Error, PreparedStatement, QueryOptions, QueryResult, ResultValue, RowSink, Value};
 
 use graphbuff::cypher::ast::{ConnectionAction, DatabaseCommand, DbName, Query, QueryMode, Statement, UserCommand};
 

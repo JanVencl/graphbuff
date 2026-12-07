@@ -324,8 +324,12 @@ pub(super) fn plan_procedure_call(
             .inputs
             .iter()
             .map(|p| match &p.default {
-                Some(d) if !ex.params.contains_key(&p.name) => Expr::Literal(d.clone()),
-                _ => Expr::Param(p.name.clone()),
+                Some(d) => {
+                    // The plan depends on which parameters are given.
+                    ex.plan_not_reusable();
+                    if ex.params.contains_key(&p.name) { Expr::Param(p.name.clone()) } else { Expr::Literal(d.clone()) }
+                }
+                None => Expr::Param(p.name.clone()),
             })
             .collect(),
         None => {

@@ -214,6 +214,8 @@ impl Executor<'_> {
                 }
             }
             Some(Expr::Param(p)) => {
+                // The plan holds the parameter's values.
+                self.plan_not_reusable();
                 if let Some(Value::Map(m)) = self.params.get(p) {
                     for (k, v) in m.iter() {
                         out.push((k.clone(), SeekKind::Eq, Expr::Literal(v.clone())));

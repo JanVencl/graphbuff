@@ -70,13 +70,13 @@ impl<'db, S: GraphStore> Transaction<'db, S> {
     pub fn execute_with_params(&mut self, query: &str, params: &BTreeMap<String, Value>) -> Result<QueryResult> {
         // A statement that does not parse changes nothing: the transaction stays open.
         self.open_store()?;
-        let ast = graphbuff_cypher::parse(query)?;
-        self.execute_query(&ast, params)
+        let prepared = self.db.plans.prepare(query)?;
+        self.run(prepared.statement.plain_query()?, params, None, Some(&prepared))
     }
 
     /// Runs an already parsed statement in the transaction.
     pub fn execute_query(&mut self, ast: &cypher::ast::Query, params: &BTreeMap<String, Value>) -> Result<QueryResult> {
-        self.run(ast, params, None)
+        self.run(ast, params, None, None)
     }
 
     /// Runs a statement in the transaction with a time limit or a
@@ -90,8 +90,22 @@ impl<'db, S: GraphStore> Transaction<'db, S> {
     ) -> Result<QueryResult> {
         let interrupt = Interrupt::start(options);
         self.open_store()?;
-        let ast = graphbuff_cypher::parse(query)?;
-        self.run(&ast, params, interrupt)
+        let prepared = self.db.plans.prepare(query)?;
+        self.run(prepared.statement.plain_query()?, params, interrupt, Some(&prepared))
+    }
+
+    /// Runs a prepared statement (see [`DatabaseManager::prepare`](crate::DatabaseManager::prepare))
+    /// in the transaction, as [`Transaction::execute_with_options`] does: a graph query,
+    /// on this transaction's database even if it starts with `USE` (resolving that is the
+    /// caller's).
+    pub fn execute_prepared(
+        &mut self,
+        statement: &crate::PreparedStatement,
+        params: &BTreeMap<String, Value>,
+        options: &QueryOptions,
+    ) -> Result<QueryResult> {
+        let interrupt = Interrupt::start(options);
+        self.run(statement.0.query()?, params, interrupt, Some(&statement.0))
     }
 
     /// Runs an already parsed statement in the transaction with a time limit or a
@@ -102,7 +116,7 @@ impl<'db, S: GraphStore> Transaction<'db, S> {
         params: &BTreeMap<String, Value>,
         options: &QueryOptions,
     ) -> Result<QueryResult> {
-        self.run(ast, params, Interrupt::start(options))
+        self.run(ast, params, Interrupt::start(options), None)
     }
 
     fn run(
@@ -110,6 +124,7 @@ impl<'db, S: GraphStore> Transaction<'db, S> {
         ast: &cypher::ast::Query,
         params: &BTreeMap<String, Value>,
         interrupt: Option<Interrupt>,
+        prepared: Option<&std::sync::Arc<crate::plan_cache::Prepared>>,
     ) -> Result<QueryResult> {
         // Refused before it runs: the transaction stays usable.
         if ast.mode != cypher::ast::QueryMode::Explain && crate::batched::position(ast)?.is_some() {
@@ -117,7 +132,7 @@ impl<'db, S: GraphStore> Transaction<'db, S> {
         }
         let db = self.db;
         let store = self.open_store()?;
-        match db.run_on_store(&mut **store, ast, params, interrupt) {
+        match db.run_on_store(&mut **store, ast, params, interrupt, prepared) {
             Ok(r) => {
                 db.transaction_statement_done(store);
                 Ok(r)

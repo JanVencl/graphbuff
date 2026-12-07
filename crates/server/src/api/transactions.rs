@@ -107,13 +107,17 @@ pub(super) fn in_transaction(&(ctx, me): &Req, db: Option<&str>, id: &str, req: 
 
 /// Parses a statement for a transaction on database `name`: a query, with no `USE` of
 /// another database. `USE` alone and database commands are refused.
-pub(crate) fn transaction_query(name: &str, text: &str, params: &BTreeMap<String, Value>) -> Result<Query, Error> {
-    match graphbuff::cypher::parse_statement(text)? {
+pub(crate) fn transaction_query(
+    name: &str,
+    statement: PreparedStatement,
+    params: &BTreeMap<String, Value>,
+) -> Result<PreparedStatement, Error> {
+    match &*statement {
         Statement::Query { use_db, query } => {
             if let Some(other) = use_db {
                 let other = match other {
-                    DbName::Name(n) => Some(n),
-                    DbName::Param(p) => match params.get(&p) {
+                    DbName::Name(n) => Some(n.clone()),
+                    DbName::Param(p) => match params.get(p) {
                         Some(Value::String(s)) => Some(s.as_ref().to_owned()),
                         _ => None,
                     },
@@ -130,7 +134,7 @@ pub(crate) fn transaction_query(name: &str, text: &str, params: &BTreeMap<String
                         .into(),
                 ));
             }
-            Ok(query)
+            Ok(statement)
         }
         _ => Err(Error::Unsupported(
             "USE, database commands and user commands cannot run in a transaction".into(),

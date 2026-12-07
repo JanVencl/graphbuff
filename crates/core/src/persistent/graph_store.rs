@@ -181,6 +181,10 @@ macro_rules! persistent_reads {
         out
     }
 
+    fn index_fingerprint(&self) -> u64 {
+        crate::store::fingerprint(self.meta.indexes.iter().map(|ix| &ix.def).chain(&self.meta.engine_indexes))
+    }
+
     fn indexes(&self) -> Vec<IndexDef> {
         let mut out: Vec<IndexDef> = self.meta.indexes.iter().map(|ix| ix.def.clone()).collect();
         out.extend(self.meta.engine_indexes.iter().cloned());

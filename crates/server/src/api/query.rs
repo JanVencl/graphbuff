@@ -47,7 +47,7 @@ pub(super) fn run_query(&(ctx, me): &Req, db: Option<&str>, req: &Request, out: 
     let stop = Stop::Cancel(options.cancel.clone().expect("query_options sets one"));
     let tracked = ctx.track(&caller, session.current_database(), &query, action, Listing::Own(stop));
     let mut rows = Rows { out, json: String::new(), rows: 0, chunked: false, failed: None };
-    let result = session.execute_streaming(&query, &params, &options, &mut rows);
+    let result = session.execute_prepared_streaming(&statement, &params, &options, &mut rows);
     // A client that left stopped the query: not the query's failure.
     let failure = match (&result, &rows.failed) {
         (Err(e), None) => Some(e),

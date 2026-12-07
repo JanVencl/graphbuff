@@ -49,9 +49,10 @@ impl Ctx {
         self.access_on(who, &self.mgr.resolve_name(name))
     }
 
-    /// Parses `text`; a statement that does not parse is counted as a failed query.
-    pub(crate) fn parse(&self, protocol: &str, text: &str) -> Result<Statement, Error> {
-        graphbuff::cypher::parse_statement(text).inspect_err(|e| self.metrics.query(protocol, Duration::ZERO, Some(e)))
+    /// Parses `text` (or finds it parsed: graph queries are kept, with their plans); a
+    /// statement that does not parse is counted as a failed query.
+    pub(crate) fn parse(&self, protocol: &str, text: &str) -> Result<PreparedStatement, Error> {
+        self.mgr.prepare(text).inspect_err(|e| self.metrics.query(protocol, Duration::ZERO, Some(e)))
     }
 
     /// A statement for the open transaction on database `name`: parsed as a query that
@@ -62,11 +63,12 @@ impl Ctx {
         name: &str,
         text: &str,
         params: &BTreeMap<String, Value>,
-    ) -> Result<Query, Error> {
-        let query = transaction_query(name, text, params)?;
-        let (needed, what) = authorize_query(&self.mgr, name, &query);
+    ) -> Result<PreparedStatement, Error> {
+        let statement = transaction_query(name, self.mgr.prepare(text)?, params)?;
+        let query = statement.query().expect("transaction_query takes graph queries only");
+        let (needed, what) = authorize_query(&self.mgr, name, query);
         check_as(who, self.access_to(who, name), needed, what)?;
-        Ok(query)
+        Ok(statement)
     }
 
     /// Runs a user, transaction, settings, connection or locks command for `who`, which checks the caller's

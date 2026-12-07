@@ -66,7 +66,7 @@ impl Conn<'_> {
             } else {
                 session.use_database(&db)?;
             }
-            session.execute_streaming(&query, &params, options, &mut streamer)
+            session.execute_prepared_streaming(&statement, &params, options, &mut streamer)
         });
         let Streamer {
             opened,
@@ -386,9 +386,9 @@ impl Conn<'_> {
                                 action = api::audit_action(&s, &params);
                                 ctx.authorize(who, &s, name, &params)?;
                                 system_command(&s)?;
-                                Ok(match s {
-                                    Statement::User(cmd) => TxStatement::User(cmd),
-                                    _ => TxStatement::System(text),
+                                Ok(match &*s {
+                                    Statement::User(cmd) => TxStatement::User(cmd.clone()),
+                                    _ => TxStatement::System(s),
                                 })
                             }),
                         };
@@ -415,8 +415,8 @@ impl Conn<'_> {
                     let connection = self.connection.clone();
                     let caller = api::Caller { protocol: "bolt", who: &who, peer: &peer, connection: &connection };
                     let run = |options: &QueryOptions| match (&mut tx, &query) {
-                        (Some(tx), TxStatement::Query(q)) => tx.execute_query_with_options(q, &params, options),
-                        (_, TxStatement::System(text)) => ctx.mgr.session().execute_with_options(text, &params, options),
+                        (Some(tx), TxStatement::Query(q)) => tx.execute_prepared(q, &params, options),
+                        (_, TxStatement::System(s)) => ctx.mgr.session().execute_prepared(s, &params, options),
                         (_, TxStatement::User(cmd)) => ctx.user_command(&who, access, cmd, &params),
                         (None, TxStatement::Query(_)) => unreachable!("system transactions only take database commands"),
                     };
@@ -661,9 +661,9 @@ impl RowSink for Streamer<'_, '_> {
 
 /// A statement in a Bolt transaction.
 pub(super) enum TxStatement {
-    Query(Query),
+    Query(PreparedStatement),
     /// A database command, on the `system` database.
-    System(String),
+    System(PreparedStatement),
     /// A user command, on the `system` database.
     User(UserCommand),
 }

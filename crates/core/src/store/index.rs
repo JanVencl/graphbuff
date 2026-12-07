@@ -247,7 +247,7 @@ impl IndexKind {
 /// An index on one or more properties of the nodes with a label, or of the
 /// relationships of a type: a property (range) index, a vector index, or a full-text
 /// index (which may cover several labels or types).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct IndexDef {
     pub name: String,
     pub entity: IndexEntity,
