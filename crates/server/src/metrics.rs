@@ -1,8 +1,8 @@
 //! `GET /metrics`: server and database metrics in the Prometheus text format.
 //!
-//! Counters (queries by protocol and outcome, a query latency histogram, connections,
-//! failed logins and lockouts) are kept here as the server runs; gauges (open
-//! transactions and connections, database sizes, memory) are read when scraped.
+//! * Counters, kept here as the server runs: queries by protocol and outcome, a query
+//!   latency histogram, connections, failed logins and lockouts.
+//! * Gauges, read when scraped: open transactions and connections, database sizes, memory.
 
 use std::collections::BTreeMap;
 use std::fmt::Write;

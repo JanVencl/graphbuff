@@ -1,17 +1,20 @@
 //! # graphbuff-server
 //!
-//! An HTTP/JSON server for graphbuff, so that programs in any language (Java, Python,
-//! JavaScript, …) can run Cypher against a [`DatabaseManager`]. With
-//! [`ServerConfig::bolt`] set it also speaks Bolt (4.4, 5.0–5.4 and 5.6–5.8), the protocol of the
-//! Neo4j drivers: auto-commit and explicit transactions, `PULL {n}`, `RESET`, and `ROUTE`
-//! (this server is its own routing table, so `neo4j://` URIs work too). With a token,
-//! Bolt clients send it as the password (`basic`, any user name) or as a `bearer` token.
+//! An HTTP/JSON server that runs Cypher against a [`DatabaseManager`] for programs in any
+//! language.
 //!
-//! With [`ServerConfig::users`], clients log in as user accounts (HTTP Basic
-//! authentication, Bolt `basic`) whose roles decide what they may run; see [`users`].
-//! With [`ServerConfig::tls`] (and the `tls` or `tls-rustcrypto` feature) both protocols
-//! run over TLS. With [`ServerConfig::mcp`] it also serves the Model Context Protocol, for
-//! AI agents, on a port of its own (see [`McpConfig`]).
+//! * [`ServerConfig::bolt`]: also speak Bolt (4.4, 5.0–5.4 and 5.6–5.8), the Neo4j drivers'
+//!   protocol: auto-commit and explicit transactions, `PULL {n}`, `RESET`, and `ROUTE` (the
+//!   server is its own routing table, so `neo4j://` URIs work). With a token, Bolt clients
+//!   send it as the password (`basic`, any user name) or as a `bearer` token.
+//! * [`ServerConfig::users`]: clients log in as user accounts (HTTP Basic, Bolt `basic`)
+//!   whose roles decide what they may run; see [`users`].
+//! * [`ServerConfig::tls`] (with the `tls` or `tls-rustcrypto` feature): both protocols run
+//!   over TLS.
+//! * [`ServerConfig::mcp`]: also serve the Model Context Protocol for AI agents, on its own
+//!   port (see [`McpConfig`]).
+//!
+//! ## Endpoints
 //!
 //! ```text
 //! GET  /health              {"status":"ok"} (no token needed)
@@ -26,29 +29,40 @@
 //! /tx, /tx/{id}, …                  the same, against the default database
 //! ```
 //!
-//! A query answers `200` with `{"columns":[…],"rows":[[…]],"stats":{…}}`, or an error
-//! status with `{"error":{"code","message"}}`. A query request is its own transaction, as
-//! with [`graphbuff::Database::execute`]. Database commands (`CREATE DATABASE`, `SHOW
-//! DATABASES`, …) work through either query endpoint.
+//! * A query answers `200` with `{"columns":[…],"rows":[[…]],"stats":{…}}`, or an error
+//!   status with `{"error":{"code","message"}}`.
+//! * A query request is its own transaction, as with [`graphbuff::Database::execute`].
+//! * Database commands (`CREATE DATABASE`, `SHOW DATABASES`, …) work through either query
+//!   endpoint.
 //!
-//! An explicit transaction ([`graphbuff::Transaction`]) groups statements sent in
-//! separate requests, on any connection. Its statements see each other's changes; other
-//! clients see none of them until the commit. While it is open, other writers on that
-//! database wait (including `begin`); readers do not. A statement that fails rolls the
-//! whole transaction back (the error then has `"rolledBack":true`); one that does not
-//! parse, or that is a `USE` or database command, is rejected and the transaction stays
-//! open. A transaction with no request for [`ServerConfig::transaction_timeout`] is
-//! rolled back, and later requests to it answer `404 TransactionNotFound`.
+//! ## Explicit transactions
 //!
-//! A query (or a statement in a transaction) may run for at most
-//! [`ServerConfig::query_timeout`], or less if its request asks with `"timeoutMs"`; one
-//! that runs out of time is rolled back and answers `408 Timeout`. Rolling back a
-//! transaction, and shutting down, cancel the statement it is running (`409 Cancelled`).
+//! * A transaction ([`graphbuff::Transaction`]) groups statements sent in separate
+//!   requests, on any connection.
+//! * Its statements see each other's changes; other clients see none until the commit.
+//! * While it is open, other writers on that database wait (including `begin`); readers do
+//!   not.
+//! * A failing statement rolls the whole transaction back (the error has
+//!   `"rolledBack":true`).
+//! * A statement that does not parse, or is a `USE` or database command, is rejected and
+//!   the transaction stays open.
+//! * A transaction idle for [`ServerConfig::transaction_timeout`] is rolled back; later
+//!   requests to it answer `404 TransactionNotFound`.
 //!
-//! The server uses the standard library, a few small crates (Argon2, SHA-256, HMAC, base64,
-//! constant-time comparison, random numbers, `httparse` for request heads) and rustls for TLS: one thread
-//! per connection (two for Bolt), HTTP/1.1 keep-alive, `Content-Length` or chunked request
-//! bodies.
+//! ## Timeouts
+//!
+//! * A query or transaction statement runs for at most [`ServerConfig::query_timeout`], or
+//!   less if the request sets `"timeoutMs"`.
+//! * One that runs out of time is rolled back and answers `408 Timeout`.
+//! * Rolling back a transaction, and shutting down, cancel its running statement
+//!   (`409 Cancelled`).
+//!
+//! ## Implementation
+//!
+//! * The standard library, a few small crates (Argon2, SHA-256, HMAC, base64, constant-time
+//!   comparison, random numbers, `httparse` for request heads) and rustls for TLS.
+//! * One thread per connection (two for Bolt), HTTP/1.1 keep-alive, `Content-Length` or
+//!   chunked request bodies.
 //!
 //! ```no_run
 //! use std::sync::Arc;

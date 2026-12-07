@@ -1,13 +1,13 @@
-//! Planner rewrite benchmark: degree lookups, stored counts, index-ordered `ORDER BY …
-//! LIMIT` and pruning variable-length expansion, on a synthetic link graph.
+//! Planner rewrite benchmark on a synthetic link graph: degree lookups, stored counts,
+//! index-ordered `ORDER BY … LIMIT` and pruning variable-length expansion.
+//!
+//! Each query runs as written (rewritten by the planner) and in an equivalent form the
+//! planner does not rewrite (a `WHERE true` in a subquery, a named relationship, a sort key
+//! that is not a plain property); both must return the same rows.
 //!
 //! ```text
 //! cargo run --release -p graphbuff --example plannerbench [nodes] [links per node]
 //! ```
-//!
-//! Each query runs as written (rewritten by the planner) and in an equivalent form the
-//! planner does not rewrite (a `WHERE true` in a subquery, a named relationship, a sort
-//! key that is not a plain property), and both must return the same rows.
 
 use std::time::{Duration, Instant};
 

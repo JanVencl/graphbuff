@@ -1,15 +1,14 @@
-//! The client connections of a server, for `SHOW CONNECTIONS` and
-//! `TERMINATE CONNECTIONS`, and the record each leaves when it closes
-//! (`SHOW CONNECTION HISTORY`, see [`crate::history`]).
+//! The server's client connections, for `SHOW CONNECTIONS` and `TERMINATE CONNECTIONS`, and
+//! the record each leaves when it closes (`SHOW CONNECTION HISTORY`, see
+//! [`crate::history`]).
 //!
-//! Every TCP connection accepted (HTTP, Bolt or MCP) is listed from when it is set up
-//! until it closes, with an id `PROTOCOL-N`. Its connection thread knows its entry
-//! ([`current`]), so a login on that thread records who uses the connection, and each
-//! statement it runs is counted.
-//!
-//! Terminating a connection shuts its socket down: the client's reader sees it closed, the
-//! statement it runs is cancelled, and its transactions (a Bolt transaction, and the
-//! transactions listed with its id or client address) are terminated and rolled back.
+//! * Every accepted TCP connection (HTTP, Bolt or MCP) is listed from setup until it
+//!   closes, with an id `PROTOCOL-N`.
+//! * Its connection thread knows its entry ([`current`]), so a login on that thread records
+//!   who uses the connection, and each statement it runs is counted.
+//! * Terminating a connection shuts its socket down: the client's reader sees it closed,
+//!   its running statement is cancelled, and its transactions (a Bolt transaction, and
+//!   those listed with its id or client address) are terminated and rolled back.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;

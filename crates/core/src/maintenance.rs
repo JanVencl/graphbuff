@@ -1,11 +1,12 @@
 //! Backups and consistency checks ([`GraphStore::backup`](crate::GraphStore::backup),
 //! [`GraphStore::check`](crate::GraphStore::check)).
 //!
-//! A backup is a directory that opens as a store: a persistent store's backup holds its
-//! data files and metadata, an in-memory or hybrid store's backup holds a hybrid
-//! snapshot file. While a backup is written, the directory holds a [`BACKUP_MARKER`]
-//! file; stores refuse to open a directory that still has it, so an interrupted backup
-//! is never mistaken for a complete one.
+//! * A backup is a directory that opens as a store.
+//! * A persistent store's backup holds its data files and metadata; an in-memory or hybrid
+//!   store's backup holds a hybrid snapshot.
+//! * While a backup is written, the directory holds a [`BACKUP_MARKER`] file. Stores refuse
+//!   to open a directory that has one, so an interrupted backup is never taken for a
+//!   complete one.
 
 use std::fmt;
 use std::fs;

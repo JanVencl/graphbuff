@@ -1,18 +1,18 @@
-//! `CALL { … } IN TRANSACTIONS`: a subquery that runs in batches of input rows, each in
-//! a transaction of its own that commits before the next batch starts, so one query can
-//! change more of the graph than a single transaction should hold.
+//! `CALL { … } IN TRANSACTIONS`: a subquery run in batches of input rows, each in its own
+//! transaction committed before the next batch, so one query can change more than a single
+//! transaction should hold.
 //!
-//! The query is split at the clause. The clauses before it (which must only read) run as
-//! a stream on the committed state the query started on, and are pulled a batch at a
-//! time. Each batch runs as
+//! * The query is split at the clause.
+//! * The clauses before it must only read. They run as a stream on the committed state the
+//!   query started on, pulled one batch at a time.
+//! * Each batch runs in its own transaction as:
 //!
-//! ```text
-//! UNWIND $rows AS row WITH row[0] AS a, row[1] AS b, … CALL { … } RETURN *
-//! ```
-//!
-//! in a transaction of its own; the rows it returns (or, for a subquery that returns
-//! nothing, the batch's own rows) go on to the clauses after the `CALL`, which must also
-//! only read and run once all batches are done, on the state they left.
+//!   ```text
+//!   UNWIND $rows AS row WITH row[0] AS a, row[1] AS b, … CALL { … } RETURN *
+//!   ```
+//! * The rows it returns (or, for a subquery that returns nothing, the batch's own rows) go
+//!   to the clauses after the `CALL`. Those must also only read, and run once all batches
+//!   are done, on the state they left.
 
 use std::collections::BTreeMap;
 

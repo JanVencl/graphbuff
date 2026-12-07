@@ -1,6 +1,9 @@
-//! The real binary: user accounts in the system database, the first administrator from
-//! GRAPHBUFF_ADMIN_USER and GRAPHBUFF_ADMIN_PASSWORD (or _FILE) when there are no
-//! accounts yet, and the offline `graphbuff-server users` and `admin` commands.
+//! Tests of the real binary's accounts.
+//!
+//! * User accounts in the system database.
+//! * The first administrator from `GRAPHBUFF_ADMIN_USER` and `GRAPHBUFF_ADMIN_PASSWORD` (or
+//!   `_FILE`) when there are no accounts yet.
+//! * The offline `graphbuff-server users` and `admin` commands.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;

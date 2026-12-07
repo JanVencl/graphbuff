@@ -1,18 +1,23 @@
-//! Hybrid storage: the whole graph is held in memory, and made durable with a
-//! write-ahead log plus periodic snapshots.
+//! Hybrid storage: the graph is held in memory and made durable by a write-ahead log plus
+//! snapshots.
 //!
-//! Reads and writes run at [`MemoryGraph`] speed. Every committed transaction is appended
-//! to the log as one checksummed record of logical operations (`create node 7 with
-//! labels …`, `set property …`). A checkpoint writes the full graph to a snapshot file
-//! and empties the log. On open, the snapshot is loaded and the log is replayed on top.
+//! * Reads and writes run at [`MemoryGraph`] speed.
+//! * Each commit appends one checksummed log record of logical operations (create node, set
+//!   property, …).
+//! * A checkpoint writes the whole graph to a snapshot and empties the log.
+//! * On open, the snapshot is loaded and the log replayed on top.
 //!
-//! Automatic checkpoints (see [`HybridOptions::checkpoint_after_bytes`]) write their
-//! snapshot on a thread of their own, from a copy of the graph as of the commit that
-//! started them (copies share their data), while later commits go on. Once it is
-//! written, the records it covers are dropped from the log: the next commit writes the
-//! later records to a new log, which replaces the old one.
+//! ## Background checkpoints
 //!
-//! Directory layout:
+//! Automatic checkpoints ([`HybridOptions::checkpoint_after_bytes`]) run on their own
+//! thread:
+//!
+//! * The snapshot is written from a copy-on-write copy of the graph as of the commit that
+//!   started it; later commits go on meanwhile.
+//! * Once it is written, the next commit moves the records written since to a new log,
+//!   which replaces the old one.
+//!
+//! ## Layout
 //!
 //! ```text
 //! <dir>/LOCK            held for as long as the store is open (one process at a time)
@@ -20,15 +25,16 @@
 //! <dir>/graph.wal       "GBWAL_v9", then records: len u32 | crc u32 | seq u64, ops…
 //! ```
 //!
-//! Only the current format (version 9) is read: a snapshot or log written by an older
-//! version is rejected on open.
+//! Only format version 9 is read; older snapshots and logs are rejected on open.
 //!
-//! A record that was only partly written when the process died fails its length or
-//! checksum check and is cut off on the next open, so the store always recovers to the
-//! last fully committed transaction. Records whose sequence number is already covered by
-//! the snapshot (a crash between writing the snapshot and emptying the log) are skipped.
-//! A new log (`graph.wal.tmp`) or snapshot (`graph.snapshot.tmp`) not yet renamed into
-//! place is from a checkpoint that never finished, and is removed.
+//! ## Recovery
+//!
+//! * A partly written record fails its length or checksum check and is cut off, so the
+//!   store recovers to the last fully committed transaction.
+//! * Records the snapshot already covers (a crash between writing the snapshot and emptying
+//!   the log) are skipped.
+//! * A leftover `graph.wal.tmp` or `graph.snapshot.tmp` is from an unfinished checkpoint
+//!   and is removed.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};

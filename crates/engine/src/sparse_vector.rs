@@ -1,6 +1,8 @@
-//! Sparse vector indexes: lexical weights (bge-m3's sparse output, `vector.embedSparse`),
-//! stored as a list of tokens and a list of their weights, found through an inverted index
-//! (a list of entities per token) and scored as `vector.sparseScore` scores them.
+//! Sparse vector indexes: lexical weights (bge-m3's sparse output, `vector.embedSparse`).
+//!
+//! * Stored as a list of tokens and a list of their weights.
+//! * Found through an inverted index (entities per token) and scored as
+//!   `vector.sparseScore` does.
 
 use std::collections::{BTreeMap, HashMap};
 

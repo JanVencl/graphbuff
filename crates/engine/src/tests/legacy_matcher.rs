@@ -1,8 +1,9 @@
-//! The backtracking pattern matcher that query plans replaced, kept as the independent
-//! side of the differential tests ([`super::legacy`]): a depth-first search that, for
-//! each pattern part, picks a starting end, finds candidates for it, then expands
-//! relationship by relationship. Relationship uniqueness holds across all parts of one
-//! `MATCH`, as Cypher requires.
+//! The backtracking pattern matcher that query plans replaced, kept as the independent side
+//! of the differential tests ([`super::legacy`]).
+//!
+//! * Depth-first: for each pattern part, pick a starting end, find candidates, then expand
+//!   one relationship at a time.
+//! * Relationship uniqueness holds across all parts of one `MATCH`, as Cypher requires.
 
 use std::collections::HashSet;
 use std::rc::Rc;

@@ -1,7 +1,9 @@
-//! What every protocol (HTTP, Bolt, MCP) does around a statement it runs, so that they
-//! agree: which database a role is checked on, the statements that are commands rather
-//! than queries, and what happens while and after one runs: it is listed for
-//! `SHOW TRANSACTIONS`, then counted, logged if slow, and audited.
+//! What every protocol (HTTP, Bolt, MCP) does around a statement it runs, so they agree.
+//!
+//! * Which database a role is checked on.
+//! * Which statements are commands rather than queries.
+//! * While and after a statement runs: listed for `SHOW TRANSACTIONS`, then counted, logged
+//!   if slow, and audited.
 
 use super::*;
 

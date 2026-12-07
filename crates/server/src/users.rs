@@ -1,24 +1,33 @@
 //! User accounts: names, password hashes and roles, kept in the system database
 //! ([`Users::system`]).
 //!
-//! In the system database each account is a node
-//! `(:User {name, password, roles, databaseRoles})` (`password` is the encoded hash,
-//! `roles` a list of role names, `databaseRoles` a list of `role:database` strings), with
-//! a uniqueness constraint on `name`. A `(:SystemInfo {version})` node
-//! records the layout, so a newer layout is refused rather than misread. Every change
-//! is one statement, so it is applied completely or not at all, and is synced to disk
-//! before it takes effect.
+//! ## Storage
 //!
-//! Passwords are stored as Argon2id hashes with a random 16-byte salt, in the PHC string
-//! format (`$argon2id$v=19$m=65536,t=3,p=1$salt$hash`), so each hash carries its own
-//! cost ([`HashParams::DEFAULT`] for new ones). A hash made with other parameters is
-//! replaced at the user's next successful login. A successful login is remembered (as a
-//! fast salted hash) until the password changes, so clients that open many connections
-//! pay the slow hash once.
+//! * Each account is a node `(:User {name, password, roles, databaseRoles})`, unique on
+//!   `name`:
+//!   * `password`: the encoded hash;
+//!   * `roles`: role names;
+//!   * `databaseRoles`: `role:database` strings.
+//! * A `(:SystemInfo {version})` node records the layout; a newer layout is refused rather
+//!   than misread.
+//! * Every change is one statement, applied completely or not at all, and synced to disk
+//!   before it takes effect.
 //!
-//! Each user has a set of roles, held everywhere or (reader and editor) on one database
-//! only; on each database, the strongest role the user holds there decides what they may
-//! do:
+//! ## Passwords
+//!
+//! * Stored as Argon2id hashes with a random 16-byte salt, in PHC string format
+//!   (`$argon2id$v=19$m=65536,t=3,p=1$salt$hash`), so each hash carries its own cost.
+//! * New hashes use [`HashParams::DEFAULT`]; a hash with other parameters is replaced at
+//!   the next successful login.
+//! * A successful login is remembered as a fast salted hash until the password changes, so
+//!   clients opening many connections pay the slow hash once.
+//! * New passwords need at least [`MIN_PASSWORD_LENGTH`] characters and must differ from
+//!   the user name.
+//!
+//! ## Roles
+//!
+//! A role is held everywhere or, for `reader` and `editor`, on one database. On each
+//! database the strongest role the user holds there applies:
 //!
 //! | Role | May |
 //! |------|-----|
@@ -26,22 +35,24 @@
 //! | `editor` | also write: `CREATE`, `MERGE`, `SET`, `DELETE`, indexes and constraints |
 //! | `admin`  | also create and drop databases, and manage users |
 //!
-//! A user with no role may only connect, run `SHOW CURRENT USER` and change their own
-//! password. Once there is an administrator, no change may leave none: dropping the last
-//! one, revoking their role or replacing their account is refused.
+//! * A user with no role may only connect, run `SHOW CURRENT USER` and change their own
+//!   password.
+//! * Once an administrator exists, no change may leave none: dropping the last one,
+//!   revoking their role or replacing their account is refused.
 //!
-//! New passwords need at least [`MIN_PASSWORD_LENGTH`] characters and must differ from
-//! the user name.
+//! ## API tokens
 //!
-//! A user may also have API tokens, for programs: `gbt_<id>_<secret>`, where the secret is
-//! 256 random bits, stored as a SHA-256 hash (a random secret needs no slow hash). A token
-//! may do what its user may, but only up to its own cap (reading, or also writing) and
-//! only on its databases, if it names some; it never administers, nor manages tokens or
-//! passwords. In the system database each token is a node
-//! `(:ApiToken {id, hash, name, user, accountId, access, databases, created, expires,
-//! lastUsed})`. It belongs to the account whose random `accountId` it has, not to whoever
-//! has the name: a user who is dropped or replaced loses their tokens. Tokens are not
-//! connected to the `User` nodes, so that versions without tokens can still delete those.
+//! * Format `gbt_<id>_<secret>`; the secret is 256 random bits, stored as a SHA-256 hash (a
+//!   random secret needs no slow hash).
+//! * A token may do what its user may, capped at its own access (read, or read and write)
+//!   and limited to its databases if it names any.
+//! * A token never administers, and never manages tokens or passwords.
+//! * Each token is an `(:ApiToken)` node with `id`, `hash`, `name`, `user`, `accountId`,
+//!   `access`, `databases`, `created`, `expires` and `lastUsed`.
+//! * It belongs to the account with its random `accountId`, not to whoever has the name: a
+//!   dropped or replaced user loses their tokens.
+//! * Tokens are not connected to `User` nodes, so versions without tokens can still delete
+//!   users.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;

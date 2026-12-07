@@ -1,7 +1,9 @@
-//! Reading gzip files (RFC 1952) for `LOAD CSV`, with the `flate2` crate. The file streams:
-//! only a window of it is in memory. Several members one after the other (as `cat a.gz
-//! b.gz` makes) read as one, and zero bytes after the last member are ignored; each
-//! member's CRC-32 and length are checked.
+//! Streaming gzip (RFC 1952) reader for `LOAD CSV`, on the `flate2` crate.
+//!
+//! * Only a window of the file is in memory.
+//! * Concatenated members (as `cat a.gz b.gz` makes) read as one; zero bytes after the last
+//!   member are ignored.
+//! * Each member's CRC-32 and length are checked.
 
 use std::io::{self, BufRead, Read};
 

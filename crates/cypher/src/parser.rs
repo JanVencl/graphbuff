@@ -1,9 +1,20 @@
 //! Recursive-descent parser producing the [`crate::ast`] tree.
 //!
 //! Operator precedence, lowest to highest:
-//! `OR` < `XOR` < `AND` < `NOT` < comparison (`= <> < > <= >= =~`) <
-//! string/list/null predicates (`IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `IS [NOT] NULL`) <
-//! `+ -` < `* / %` < `^` < unary `- +` < postfix (`.prop`, `[i]`, `[a..b]`, `:Label`) < atoms.
+//!
+//! 1. `OR`
+//! 2. `XOR`
+//! 3. `AND`
+//! 4. `NOT`
+//! 5. comparison: `= <> < > <= >= =~`
+//! 6. string, list and null predicates: `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`,
+//!    `IS [NOT] NULL`
+//! 7. `+ -`
+//! 8. `* / %`
+//! 9. `^`
+//! 10. unary `- +`
+//! 11. postfix: `.prop`, `[i]`, `[a..b]`, `:Label`
+//! 12. atoms
 
 use std::collections::HashSet;
 

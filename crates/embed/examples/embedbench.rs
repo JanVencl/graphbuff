@@ -1,15 +1,21 @@
-//! Embedding throughput: texts/s and tokens/s by batch size and text length, on the CPU
-//! and (with `--features gpu`) the GPU, plus Cypher end to end (`vector.embedBatch`
-//! against per-row `vector.embed`).
+//! Embedding throughput benchmark: texts/s and tokens/s by batch size and text length, plus
+//! Cypher end to end (`vector.embedBatch` against per-row `vector.embed`).
+//!
+//! Runs on the CPU and, with `--features gpu`, the GPU.
 //!
 //! ```text
 //! cargo run --release -p graphbuff-embed --example embedbench -- --model path/to/model/minilm
 //! cargo run --release -p graphbuff-embed --example embedbench --features gpu -- --model ... --device both
 //! ```
 //!
-//! Options: `--model DIR` (default: the tiny test fixture, which measures overhead, not a
-//! real model), `--threads N` (0: half the cores), `--reps N`, `--device cpu|gpu|both`,
-//! `--quick` (fewer cases).
+//! Options:
+//!
+//! * `--model DIR`: default is the tiny test fixture, which measures overhead, not a real
+//!   model.
+//! * `--threads N`: 0 means half the cores.
+//! * `--reps N`
+//! * `--device cpu|gpu|both`
+//! * `--quick`: fewer cases.
 
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -1,33 +1,35 @@
 //! Kernel execution inside query plans.
 //!
-//! The planner recognizes query parts that the batched kernels of
-//! [`graphbuff_core::kernels`] answer exactly, estimates their cost both ways, and when
-//! the kernels are cheaper puts an [`Operator::Kernel`] in the plan in place of the row
-//! operators. The row operators stay in the plan as its fallback: a kernel that meets
-//! something it cannot answer exactly (a property that is not a number, a sum that could
-//! round differently, a count that overflows) reports `Unsupported`, and the fallback
-//! runs instead, so results never differ.
+//! * The planner recognizes query parts the batched kernels of [`graphbuff_core::kernels`]
+//!   answer exactly, costs them both ways, and when kernels are cheaper puts an
+//!   [`Operator::Kernel`] in place of the row operators.
+//! * The row operators stay in the plan as fallback. A kernel that meets something it
+//!   cannot answer exactly (a non-numeric property, a sum that could round differently, an
+//!   overflowing count) reports `Unsupported` and the fallback runs, so results never
+//!   differ.
+//! * Kernels run on the CSR export and property columns of the committed state the query
+//!   reads, cached in a [`KernelCache`] until the next commit.
+//! * Queries inside a transaction, and writing queries, always run on rows.
 //!
-//! Recognized parts (the whole query part: `MATCH … [WHERE …] RETURN …`, no imports):
+//! ## Recognized parts
 //!
-//! * **Aggregates over a path of up to two hops:** one pattern of up to two single
-//!   relationships (types and direction, no properties), distinct node variables with
-//!   labels and constant property maps, a `WHERE` whose conjuncts each test one node
-//!   (comparisons of a property with a constant or parameter, `IS [NOT] NULL`, labels,
-//!   combined with `AND`, `OR`, `NOT`), and a `RETURN` of only `count(*)`, `count(x)`,
-//!   and `count`, `sum`, `avg`, `min`, `max` of one property of the first or last node.
-//!   Walk counts are propagated hop by hop over the CSR export; for two hops, walks that
-//!   use one relationship twice (which Cypher paths may not) are subtracted. Numeric
-//!   aggregates need an integer property whose sums stay below 2^53, where every order
-//!   of addition gives the same result.
-//! * **`ORDER BY` a property `LIMIT n` over one node pattern** whose row plan scans all
-//!   nodes or a label (so its rows come in id order, and ties keep that order): the
-//!   kernels filter and pick the first `skip + limit` nodes, and the row operators above
-//!   project them.
+//! A whole query part `MATCH … [WHERE …] RETURN …` with no imports, of one of these shapes:
 //!
-//! The kernels run on the CSR export and property columns of the committed state the
-//! query reads, cached in a [`KernelCache`] until the next commit. Queries inside a
-//! transaction, or that write, always run on rows.
+//! * Aggregates over a path of up to two hops:
+//!   * one pattern of up to two single relationships (types and direction, no properties);
+//!   * distinct node variables with labels and constant property maps;
+//!   * a `WHERE` whose conjuncts each test one node: property comparisons with a constant
+//!     or parameter, `IS [NOT] NULL`, labels, combined with `AND`, `OR`, `NOT`;
+//!   * a `RETURN` of only `count(*)`, `count(x)`, and `count`, `sum`, `avg`, `min`, `max`
+//!     of one property of the first or last node.
+//!
+//!   Walk counts are propagated hop by hop over the CSR export. For two hops, walks that
+//!   use one relationship twice (not valid Cypher paths) are subtracted. Numeric aggregates
+//!   need an integer property whose sums stay below 2^53, where addition order does not
+//!   change the result.
+//! * `ORDER BY` a property `LIMIT n` over one node pattern whose row plan scans all nodes
+//!   or a label (rows in id order, ties keep that order): kernels filter and pick the first
+//!   `skip + limit` nodes, and the row operators above project them.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};

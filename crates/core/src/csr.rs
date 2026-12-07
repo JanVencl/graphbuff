@@ -1,22 +1,22 @@
-//! Compressed sparse row (CSR) export of a store's adjacency.
+//! Compressed sparse row (CSR) export of a store's adjacency, for GPU kernels and graph
+//! algorithms.
 //!
-//! [`Csr::build`] reads any [`GraphStore`] once and lays its relationships out as flat
-//! arrays, the form GPU kernels and graph algorithms work on:
+//! [`Csr::build`] reads a [`GraphStore`] once into flat arrays:
 //!
-//! * nodes get dense indexes `0..n` in ascending [`NodeId`] order,
-//! * relationship types get dense ids `0..t` in the order of
-//!   [`GraphStore::relationship_types`] (types with no relationships are left out),
-//! * per type and per direction ([`Direction::Outgoing`], [`Direction::Incoming`]) a
-//!   [`CsrAdjacency`] holds `offsets` (`n + 1` entries), and per entry the node index on
-//!   the other end (`targets`) and the relationship id (`rels`). The entries of node `i`
-//!   are `offsets[i]..offsets[i + 1]`, sorted by target and then by relationship id.
+//! * Nodes get dense indexes `0..n` in ascending [`NodeId`] order.
+//! * Relationship types get dense ids `0..t` in the order of
+//!   [`GraphStore::relationship_types`]; types with no relationships are left out.
+//! * Per type and direction ([`Direction::Outgoing`], [`Direction::Incoming`]), a
+//!   [`CsrAdjacency`] holds `offsets` (`n + 1` entries), `targets` (node index on the other
+//!   end) and `rels` (relationship id).
+//! * The entries of node `i` are `offsets[i]..offsets[i + 1]`, sorted by target, then
+//!   relationship id.
+//! * Indexes are `u32`: more than `u32::MAX - 1` nodes, or more than `u32::MAX`
+//!   relationships of one type, is `Unsupported`.
 //!
-//! The export is read-only and does not follow later writes: build it from a
-//! [`snapshot`](GraphStore::snapshot) and rebuild it after commits
-//! (`graphbuff::Database::csr` caches one per committed state).
-//!
-//! Indexes are `u32`, as GPU kernels prefer: a store with more than `u32::MAX - 1`
-//! nodes, or a type with more than `u32::MAX` relationships, is `Unsupported`.
+//! The export does not follow later writes: build it from a
+//! [`snapshot`](GraphStore::snapshot) and rebuild after commits (`graphbuff::Database::csr`
+//! caches one per committed state).
 
 use std::collections::HashMap;
 

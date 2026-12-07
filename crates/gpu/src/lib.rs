@@ -1,20 +1,19 @@
-//! A GPU backend for graphbuff's kernels, on [`wgpu`]: Vulkan, Direct3D 12
-//! or Metal, whichever the machine has.
+//! A GPU backend for graphbuff's kernels on [`wgpu`] (Vulkan, Direct3D 12 or Metal).
 //!
-//! [`WgpuKernels`] implements [`Kernels`]. The graph-wide kernels run on the GPU: walk
-//! counts ([`Kernels::propagate`]), [`Kernels::bfs`], [`Kernels::wcc`],
-//! [`Kernels::triangles`] and, on devices with 64-bit floats, [`Kernels::page_rank`].
-//! Their results are the CPU's exactly: integer work is order-independent, and PageRank
-//! sums each node's shares on the GPU in the CPU's order, with additions only (divisions
-//! and the damping step stay on the CPU). The rest (expand, filter, select, aggregates,
-//! Top-N) is one pass over data that lives in host memory, where copying it to the GPU
-//! costs as much as the pass, so it runs on [`CpuKernels`]; so does any kernel below
-//! [`WgpuKernels::with_min_work`] relationships, and any the device cannot hold. A device
-//! error (out of memory, a lost device) turns the backend off and runs everything on the
-//! CPU from then on.
+//! [`WgpuKernels`] implements [`Kernels`].
 //!
-//! The CSR adjacency is copied to the GPU once per export ([`Csr::id`]), a layout (type and
-//! direction) at a time as kernels first need it; the two most recent exports stay.
+//! * On the GPU: walk counts ([`Kernels::propagate`]), [`Kernels::bfs`], [`Kernels::wcc`],
+//!   [`Kernels::triangles`] and, on devices with 64-bit floats, [`Kernels::page_rank`].
+//! * Results equal the CPU's exactly: integer work is order-independent, and PageRank sums
+//!   each node's shares in the CPU's order with additions only (divisions and damping stay
+//!   on the CPU).
+//! * On [`CpuKernels`]: expand, filter, select, aggregates and Top-N (one pass over host
+//!   data, where the copy would cost as much as the pass), kernels below
+//!   [`WgpuKernels::with_min_work`] relationships, and anything the device cannot hold.
+//! * A device error (out of memory, lost device) turns the backend off; everything runs on
+//!   the CPU from then on.
+//! * The CSR adjacency is copied to the GPU once per export ([`Csr::id`]), one layout (type
+//!   and direction) at a time as kernels first need it. The two most recent exports stay.
 
 mod shaders;
 

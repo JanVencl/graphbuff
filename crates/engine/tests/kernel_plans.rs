@@ -1,6 +1,8 @@
-//! Kernel operators in plans: random queries give the same rows with kernels
-//! forced on and off, on every kind of storage; the cost model and `EXPLAIN` show the
-//! choice; writes and transactions stay on rows.
+//! Kernel operators in plans, on every kind of storage.
+//!
+//! * Random queries give the same rows with kernels forced on and off.
+//! * The cost model and `EXPLAIN` show the choice.
+//! * Writes and transactions stay on rows.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};

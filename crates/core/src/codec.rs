@@ -1,8 +1,9 @@
-//! Little-endian binary encoding shared by snapshots and the write-ahead log.
+//! Little-endian binary encoding for snapshots and the write-ahead log.
 //!
-//! The format is deliberately simple: fixed-width integers, length-prefixed strings and
-//! sequences, and one tag byte per [`Value`]. Every decode is bounds-checked and reports
-//! [`Error::Storage`] instead of panicking, because the input comes from disk.
+//! * Fixed-width integers, length-prefixed strings and sequences, one tag byte per
+//!   [`Value`].
+//! * Every decode is bounds-checked and returns [`Error::Storage`] on bad input, never
+//!   panics.
 
 use std::collections::BTreeMap;
 

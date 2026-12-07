@@ -15,26 +15,35 @@
 //! precision    = "f32"    # f32 | f16 | int8: the weights in memory and the matrix products
 //! ```
 //!
-//! `matryoshka` says the model was trained so that the start of its vector is a good
-//! vector too (Matryoshka representation learning), and lets a call ask for fewer
-//! dimensions (`{dimensions: n}`). Without it, the model makes only full vectors. How the
-//! vector is cut follows the model's own instructions: `truncate` keeps the first `n`
-//! values (most such models: mxbai-embed-large, arctic-embed v1.5, gte-v1.5);
-//! `layer-norm` first normalizes the pooled vector to mean 0 and variance 1, as
-//! nomic-embed-text v1.5 asks. Either way the cut vector is L2-normalized again if
-//! `normalize` is on. Full vectors are never changed by it.
+//! * The file is flat `key = value` lines (strings, integers, booleans) with `#` comments.
+//!   Unknown keys are errors.
 //!
-//! `rotary_scaling` is nomic-bert's `rotary_scaling_factor` (dynamic NTK): with it, the
-//! model takes inputs up to its `n_positions` (8192 for nomic-embed-text v1.5) instead of
-//! the 2048 it was trained on, as its model card says (factor 2). Inputs up to the
-//! trained length embed as without it. It overrides the `config.json` value.
+//! ## `matryoshka`
 //!
-//! `precision` trades a little accuracy for less memory and, where the hardware has the
-//! instructions for it, faster matrix products (see [`Precision`]). Without it, the
-//! embedder's default applies (the server's `embedding.precision`, else `f32`).
+//! * The model was trained so a prefix of its vector is a good vector too (Matryoshka
+//!   representation learning); calls may ask for fewer dimensions (`{dimensions: n}`).
+//!   Without it, only full vectors are made.
+//! * `truncate`: keep the first `n` values (mxbai-embed-large, arctic-embed v1.5,
+//!   gte-v1.5).
+//! * `layer-norm`: normalize the pooled vector to mean 0 and variance 1 first, as
+//!   nomic-embed-text v1.5 asks.
+//! * The cut vector is L2-normalized again if `normalize` is on. Full vectors are never
+//!   changed.
 //!
-//! The file is a flat list of `key = value` lines (strings, integers, booleans) with `#`
-//! comments; unknown keys are errors, so typos do not go unnoticed.
+//! ## `rotary_scaling`
+//!
+//! * nomic-bert's `rotary_scaling_factor` (dynamic NTK). It overrides the `config.json`
+//!   value.
+//! * The model then takes inputs up to its `n_positions` (8192 for nomic-embed-text v1.5)
+//!   instead of the trained 2048 (factor 2, per its model card).
+//! * Inputs up to the trained length embed as without it.
+//!
+//! ## `precision`
+//!
+//! * Trades a little accuracy for less memory and, where the hardware supports it, faster
+//!   matrix products (see [`Precision`]).
+//! * Without it, the embedder's default applies: the server's `embedding.precision`, else
+//!   `f32`.
 
 use std::collections::BTreeMap;
 

@@ -1,6 +1,8 @@
-//! Temporal values (`date`, `localtime`, `time`, `localdatetime`, `datetime`,
-//! `duration`), end to end: constructors, fields, arithmetic, comparison and ordering,
-//! and storage (with indexes) on every store.
+//! Temporal values end to end: `date`, `localtime`, `time`, `localdatetime`, `datetime`,
+//! `duration`.
+//!
+//! Covers constructors, fields, arithmetic, comparison, ordering, and storage (with
+//! indexes) on every store.
 
 use std::fs;
 use std::path::PathBuf;

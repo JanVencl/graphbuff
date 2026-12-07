@@ -1,13 +1,13 @@
-//! Point indexes: the points of one property of the nodes with a label (or the
-//! relationships of a type), kept in memory per committed state like the full-text and
-//! vector indexes (see [`IndexCache`]), and used by index seeks for
-//! `point.distance(n.p, c) < r` (or `<=`) and `point.withinBBox(n.p, lowerLeft,
-//! upperRight)`.
+//! Point indexes: the points of one property of a label's nodes (or a type's
+//! relationships), used by index seeks for `point.distance(n.p, c) < r` (or `<=`) and
+//! `point.withinBBox(n.p, lowerLeft, upperRight)`.
 //!
-//! Each coordinate reference system has a uniform grid over its first two coordinates
-//! (longitude and latitude for WGS-84), with cells sized to the points when it is built.
-//! A seek returns the entities in the cells its box overlaps: a superset of the matches,
-//! which the `WHERE` then checks exactly.
+//! * Held in memory per committed state, like the full-text and vector indexes (see
+//!   [`IndexCache`]).
+//! * Each coordinate reference system has a uniform grid over its first two coordinates
+//!   (longitude and latitude for WGS-84), with cells sized to the points at build time.
+//! * A seek returns the entities in the cells its box overlaps, a superset of the matches;
+//!   the `WHERE` then checks them exactly.
 
 use std::collections::{BTreeMap, HashMap};
 

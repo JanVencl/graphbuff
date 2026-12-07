@@ -1,6 +1,7 @@
-//! Constraints (`CREATE CONSTRAINT … IS UNIQUE | IS NOT NULL | IS NODE KEY |
-//! IS RELATIONSHIP KEY | IS :: <type>`) on nodes and relationships, end to end on every
-//! store: enforcement, rollback, schema commands and durability.
+//! Constraints on nodes and relationships, end to end on every store.
+//!
+//! Covers `IS UNIQUE`, `IS NOT NULL`, `IS NODE KEY`, `IS RELATIONSHIP KEY` and
+//! `IS :: <type>`: enforcement, rollback, schema commands and durability.
 
 use std::fs;
 use std::path::PathBuf;

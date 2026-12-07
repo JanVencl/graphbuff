@@ -1,15 +1,15 @@
 //! Cypher's temporal types: `DATE`, `LOCAL TIME`, `ZONED TIME`, `LOCAL DATETIME`,
 //! `ZONED DATETIME` and `DURATION`.
 //!
-//! Dates use the proleptic Gregorian calendar and count days from 1970-01-01. Times
-//! count nanoseconds from midnight. Zoned values carry a UTC offset in seconds; a zoned
-//! date-time may also carry a named time zone (`Europe/Berlin`, see [`crate::tz`]), whose
-//! rules then decide its offset. A zoned date-time keeps its local wall-clock fields and
-//! its offset, and compares and equals by instant.
-//!
-//! A duration has three independent parts, as in Cypher: months, days and seconds (with
-//! nanoseconds). Adding one to a date-time adds the months first (clamping the day to the
-//! end of a shorter month), then the days, then the seconds.
+//! * Dates use the proleptic Gregorian calendar and count days from 1970-01-01.
+//! * Times count nanoseconds from midnight.
+//! * Zoned values carry a UTC offset in seconds. A zoned date-time may also carry a named
+//!   time zone (`Europe/Berlin`, see [`crate::tz`]) whose rules decide the offset.
+//! * A zoned date-time keeps its local wall-clock fields and offset, and compares and
+//!   equals by instant.
+//! * A duration has three independent parts: months, days and seconds (with nanoseconds).
+//! * Adding a duration to a date-time adds months first (clamping the day to the month's
+//!   end), then days, then seconds.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;

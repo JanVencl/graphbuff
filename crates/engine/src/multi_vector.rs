@@ -1,12 +1,14 @@
-//! Multi-vector indexes: a vector per token (bge-m3's ColBERT output, `vector.embedMulti`),
-//! stored one after another in one flat list, scored as `vector.maxSim` scores them. An
-//! exact index scores every token vector against every query vector; an approximate one
-//! takes candidates from a graph (HNSW) of all token vectors, the nearest few of each
-//! query vector, and scores those entities. That graph is kept in a file, as the graph of a
-//! dense approximate index is (see `hnsw/file.rs`). A compressed one keeps each token
-//! vector as a centroid and a few bits per dimension (see `plaid.rs`), and takes
-//! candidates from the centroids nearest to each query vector; its centroids, and which
-//! token vector has which, are kept in a file too (see `plaid/file.rs`).
+//! Multi-vector indexes: one vector per token (bge-m3's ColBERT output,
+//! `vector.embedMulti`), stored back to back in one flat list and scored as `vector.maxSim`
+//! does.
+//!
+//! * Exact: scores every token vector against every query vector.
+//! * Approximate: takes the nearest few token vectors of each query vector from an HNSW
+//!   graph of all token vectors, then scores those entities. The graph is saved to a file
+//!   like a dense approximate index's (see `hnsw/file.rs`).
+//! * Compressed: keeps each token vector as a centroid and a few bits per dimension (see
+//!   `plaid.rs`), and takes candidates from the centroids nearest to each query vector. The
+//!   centroids and token assignments are saved to a file (see `plaid/file.rs`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;

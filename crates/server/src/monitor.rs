@@ -1,19 +1,19 @@
-//! `SHOW CONNECTIONS`, `TERMINATE CONNECTIONS`, `SHOW CONNECTION HISTORY` and
-//! `SHOW LOCKS`: what administrators see of the server's sessions.
+//! Administrator views of the server's sessions: `SHOW CONNECTIONS`,
+//! `TERMINATE CONNECTIONS`, `SHOW CONNECTION HISTORY` and `SHOW LOCKS`.
 //!
-//! Like `SHOW TRANSACTIONS`, each command makes rows and runs the command's `YIELD`,
-//! `WHERE` and `RETURN` on them ([`crate::running::project`]).
+//! Like `SHOW TRANSACTIONS`, each command makes rows and runs its `YIELD`, `WHERE` and
+//! `RETURN` on them ([`crate::running::project`]).
 //!
-//! - `SHOW CONNECTIONS` lists the open client connections (see [`crate::connections`]):
-//!   everyone's for administrators, a user's own for other users.
-//! - `TERMINATE CONNECTIONS ids` closes connections, terminating (rolling back) the
-//!   transactions they run. Administrators may terminate any; users their own.
-//! - `SHOW CONNECTION HISTORY` lists the connections that have closed, newest last (see
-//!   [`crate::history`]): everyone's for administrators, a user's own for other users.
-//! - `SHOW LOCKS [databases]` (administrators) lists the databases whose write lock is
-//!   held or waited for (or the databases named, locked or not): the transaction that
-//!   holds it, the nodes and relationships it has created, deleted or changed so far
-//!   (locked until it ends), and the transactions waiting for it.
+//! * `SHOW CONNECTIONS`: open client connections (see [`crate::connections`]); all for
+//!   administrators, their own for other users.
+//! * `TERMINATE CONNECTIONS ids`: closes connections and terminates (rolls back) their
+//!   transactions. Administrators may terminate any; users their own.
+//! * `SHOW CONNECTION HISTORY`: closed connections, newest last (see [`crate::history`]);
+//!   all for administrators, their own for other users.
+//! * `SHOW LOCKS [databases]` (administrators): databases whose write lock is held or
+//!   awaited (or the named ones, locked or not), with the holding transaction, the nodes
+//!   and relationships it has created, deleted or changed (locked until it ends), and the
+//!   waiting transactions.
 
 use std::collections::BTreeMap;
 

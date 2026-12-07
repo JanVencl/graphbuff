@@ -1,9 +1,9 @@
 //! Vectors: `vector.similarity.cosine` / `vector.similarity.euclidean`, and the similarity
 //! measures vector indexes score with.
 //!
-//! A vector is a list of numbers. Scores are normalized to [0, 1] as Neo4j does:
-//! cosine `(1 + cos) / 2`, euclidean `1 / (1 + d²)`, so a higher score is always more
-//! similar.
+//! * A vector is a list of numbers.
+//! * Scores are normalized to [0, 1] as in Neo4j, higher meaning more similar: cosine
+//!   `(1 + cos) / 2`, euclidean `1 / (1 + d²)`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;

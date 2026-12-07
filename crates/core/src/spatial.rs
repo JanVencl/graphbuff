@@ -1,4 +1,4 @@
-//! Spatial values: 2D and 3D points in a Cartesian or a WGS-84 (geographic) coordinate
+//! Spatial values: 2D and 3D points in a Cartesian or WGS-84 (geographic) coordinate
 //! reference system, as in Neo4j.
 //!
 //! | CRS | SRID | coordinates |
@@ -8,8 +8,8 @@
 //! | `wgs-84` | 4326 | `longitude` (`x`), `latitude` (`y`) |
 //! | `wgs-84-3d` | 4979 | `longitude`, `latitude`, `height` (`z`, metres) |
 //!
-//! Points of one CRS test equality by coordinates; points are never ordered by `<`
-//! (the comparison is `null`), but `ORDER BY` sorts them by CRS, then coordinates.
+//! * Points of one CRS are equal when their coordinates are.
+//! * `<` on points is `null`; `ORDER BY` sorts them by CRS, then coordinates.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;

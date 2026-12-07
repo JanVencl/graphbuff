@@ -1,6 +1,7 @@
-//! `graphbuff-server mcp`, the stdio bridge, against a running server. (A test binary of
-//! its own: on Windows the child processes would inherit the sockets of tests running
-//! beside them.)
+//! Tests of `graphbuff-server mcp`, the stdio bridge, against a running server.
+//!
+//! A separate test binary, because on Windows the child processes would inherit the sockets
+//! of tests running beside them.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};

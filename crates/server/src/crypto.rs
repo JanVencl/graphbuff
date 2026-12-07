@@ -1,8 +1,11 @@
-//! The little cryptography the server needs besides Argon2id (password hashes, from the
-//! `argon2` crate): SHA-256 and HMAC-SHA256 (from `sha2` and `hmac`; the cache of verified
-//! logins, API tokens, OAuth state), base64 (from `base64`; HTTP Basic authentication, PHC
-//! hash strings), constant-time comparison (from `subtle`), and random salts and secrets
-//! (from `getrandom`).
+//! The cryptography the server needs besides Argon2id password hashes (from the `argon2`
+//! crate).
+//!
+//! * SHA-256 and HMAC-SHA256 (`sha2`, `hmac`): the cache of verified logins, API tokens,
+//!   OAuth state.
+//! * base64 (`base64`): HTTP Basic authentication, PHC hash strings.
+//! * Constant-time comparison (`subtle`).
+//! * Random salts and secrets (`getrandom`).
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;

@@ -1,21 +1,23 @@
 //! Rewrites of planned query parts into cheaper forms with the same results.
 //!
-//! * **Degree lookups.** A pattern that only tests or counts the relationships of a bound
-//!   node, with the far node unconstrained (`WHERE (m)-[:T]->()`, `NOT (m)<--()`,
+//! * Degree lookups: a pattern that only tests or counts a bound node's relationships, with
+//!   the far node unconstrained (`WHERE (m)-[:T]->()`, `NOT (m)<--()`,
 //!   `EXISTS { (m)-[:T]-() }`, `COUNT { (m)-->() }`, `size([(m)-->() | 1])`), becomes
-//!   [`GET_DEGREE`]: the node's relationship count by type and direction, which stores keep
-//!   per node, instead of a subquery run per row. Likewise a match whose last relationship
-//!   leads to an unconstrained node and is only counted per node (`MATCH (m:L)<-[:T]-()
-//!   RETURN m.p, count(*)`) keeps the nodes with a degree above zero and sums the degrees.
-//! * **Stored counts.** `MATCH (n[:L]) RETURN count(n)` and `MATCH ()-[r[:T]]->() RETURN
-//!   count(r)` read the store's counts ([`NODE_COUNT`], [`RELATIONSHIP_COUNT`]).
-//! * **Index order.** `ORDER BY n.p [DESC] LIMIT k` over a label scan of `n` reads `n` in
-//!   the order of an index on `p` ([`Start::IndexOrdered`]), so the scan stops after the
-//!   rows the limit takes instead of sorting every node.
-//! * **Pruning variable-length expansion.** When the rows of a match only matter as distinct
-//!   bindings (`RETURN DISTINCT c`, `count(DISTINCT c)`) and the relationships of a
-//!   variable-length pattern are not used, the expansion finds each reachable end node once
-//!   (breadth first) instead of every path to it ([`Step::Expand`] with `distinct`).
+//!   [`GET_DEGREE`], the per-node count by type and direction the stores keep, instead of a
+//!   subquery per row.
+//! * Counted last hops: a match whose last relationship leads to an unconstrained node and
+//!   is only counted per node (`MATCH (m:L)<-[:T]-() RETURN m.p, count(*)`) keeps the nodes
+//!   with a nonzero degree and sums the degrees.
+//! * Stored counts: `MATCH (n[:L]) RETURN count(n)` and
+//!   `MATCH ()-[r[:T]]->() RETURN count(r)` read the store's counts ([`NODE_COUNT`],
+//!   [`RELATIONSHIP_COUNT`]).
+//! * Index order: `ORDER BY n.p [DESC] LIMIT k` over a label scan of `n` reads `n` in the
+//!   order of an index on `p` ([`Start::IndexOrdered`]), stopping after the rows the limit
+//!   takes instead of sorting every node.
+//! * Pruning variable-length expansion: when only distinct bindings matter
+//!   (`RETURN DISTINCT c`, `count(DISTINCT c)`) and the pattern's relationships are not
+//!   used, the expansion finds each reachable end node once, breadth first, instead of
+//!   every path ([`Step::Expand`] with `distinct`).
 
 use super::*;
 use crate::functions::{GET_DEGREE, NODE_COUNT, RELATIONSHIP_COUNT};

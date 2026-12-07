@@ -1,8 +1,9 @@
 //! PackStream, the binary encoding of Bolt messages and values.
 //!
-//! A value is a null, boolean, 64-bit integer, 64-bit float, byte array, string, list,
-//! map (string keys) or structure (a one-byte tag and up to 15 fields). Integers use the
-//! smallest of the tiny, 8, 16, 32 and 64-bit forms; sizes are big-endian.
+//! * A value is a null, boolean, 64-bit integer, 64-bit float, byte array, string, list,
+//!   map (string keys) or structure (a one-byte tag and up to 15 fields).
+//! * Integers use the smallest of the tiny, 8, 16, 32 and 64-bit forms.
+//! * Sizes are big-endian.
 
 use std::collections::BTreeMap;
 use std::fmt;

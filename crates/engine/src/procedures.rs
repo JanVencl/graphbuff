@@ -1,26 +1,40 @@
 //! Procedures run by `CALL name(args) YIELD …`, and the registry that names them.
 //!
-//! A procedure takes argument values and returns rows of output values, one value per
-//! output field of its [`ProcedureSignature`]. A procedure sees the store through a
-//! [`ProcedureContext`]. Procedures read, unless their signature says
-//! [`ProcedureMode::Write`]: those change the graph through the context
-//! ([`ProcedureContext::set_property`], [`add_label`](ProcedureContext::add_label),
-//! [`remove_label`](ProcedureContext::remove_label)), and a query that calls one is a
-//! writing query (it runs as a write and needs write access). Their changes are made when
-//! the call returns, in order, so the next input row's call sees them; the call itself
-//! does not. The built-in ones (`db.labels()`,
-//! `db.relationshipTypes()`, `db.propertyKeys()`, the `db.schema.*` procedures, `db.indexes()`, `db.constraints()`,
-//! `db.awaitIndexes()`, `dbms.procedures()`, `dbms.components()`, the writing
-//! `db.create.setNodeVectorProperty()` and `db.create.setRelationshipVectorProperty()`, and the graph
-//! algorithms `algo.pageRank`, `algo.wcc`, `algo.triangleCount`, `algo.bfs`) are in every
-//! registry; applications add their own with [`crate::Database::register_procedure`].
+//! * A procedure takes argument values and returns rows, one value per output field of its
+//!   [`ProcedureSignature`].
+//! * It sees the store through a [`ProcedureContext`].
+//! * Applications add procedures with [`crate::Database::register_procedure`].
 //!
-//! The graph algorithms run as kernels ([`graphbuff_core::Kernels`]) over the CSR export
-//! of the state the query reads (cached per committed state; inside a transaction it is
-//! built from the transaction's own view). Each takes an optional configuration map:
-//! `relationshipTypes` (a type or a list; default all), `orientation` (`'NATURAL'`,
-//! `'REVERSE'` or `'UNDIRECTED'`), and per algorithm `maxIterations`, `dampingFactor`,
-//! `tolerance` (PageRank) or `maxDepth` (BFS).
+//! ## Writing procedures
+//!
+//! * Procedures only read unless their signature says [`ProcedureMode::Write`].
+//! * Writing procedures change the graph through the context:
+//!   [`ProcedureContext::set_property`], [`add_label`](ProcedureContext::add_label),
+//!   [`remove_label`](ProcedureContext::remove_label).
+//! * A query calling one is a writing query: it runs as a write and needs write access.
+//! * Changes are applied in order when the call returns, so the next input row's call sees
+//!   them; the call itself does not.
+//!
+//! ## Built-in procedures
+//!
+//! Every registry has:
+//!
+//! * `db.labels()`, `db.relationshipTypes()`, `db.propertyKeys()`, the `db.schema.*`
+//!   procedures, `db.indexes()`, `db.constraints()`, `db.awaitIndexes()`;
+//! * `dbms.procedures()`, `dbms.components()`;
+//! * writing: `db.create.setNodeVectorProperty()`,
+//!   `db.create.setRelationshipVectorProperty()`;
+//! * graph algorithms: `algo.pageRank`, `algo.wcc`, `algo.triangleCount`, `algo.bfs`.
+//!
+//! ## Graph algorithms
+//!
+//! * They run as kernels ([`graphbuff_core::Kernels`]) over the CSR export of the state the
+//!   query reads: cached per committed state, or built from a transaction's own view inside
+//!   one.
+//! * Each takes an optional configuration map:
+//!   * `relationshipTypes`: a type or a list; default all;
+//!   * `orientation`: `'NATURAL'`, `'REVERSE'` or `'UNDIRECTED'`;
+//!   * `maxIterations`, `dampingFactor`, `tolerance` (PageRank) or `maxDepth` (BFS).
 //!
 //! ```
 //! use graphbuff::{Database, ProcedureSignature, Value};

@@ -1,7 +1,9 @@
-//! `graphbuff-server mcp`: MCP over standard input and output, for clients that start
-//! their MCP servers as programs (Claude Desktop, and others). Each message read is sent
-//! to a running server's MCP endpoint, and its answer written back; the bridge never
-//! opens a data folder.
+//! `graphbuff-server mcp`: MCP over standard input and output, for clients that start MCP
+//! servers as programs (Claude Desktop and others).
+//!
+//! * Each message read is sent to a running server's MCP endpoint, and its answer written
+//!   back.
+//! * The bridge never opens a data folder.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};

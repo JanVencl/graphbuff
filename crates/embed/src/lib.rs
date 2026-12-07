@@ -1,11 +1,13 @@
-//! Local text embedding models for graphbuff: a [`graphbuff::Embedder`] that runs
-//! sentence encoders (BERT: MiniLM, BGE, E5, GTE …; XLM-RoBERTa: multilingual E5, bge-m3;
-//! nomic-bert: nomic-embed-text) in [Burn](https://burn.dev), on the CPU or, with the
-//! `gpu` feature, through wgpu.
+//! Local text embedding models for graphbuff: a [`graphbuff::Embedder`] that runs sentence
+//! encoders in [Burn](https://burn.dev), on the CPU or, with the `gpu` feature, through
+//! wgpu.
 //!
-//! Models live in a folder, one sub-folder per model (see [`registry`]). They are read
-//! from Hugging Face files as they are (`config.json`, `tokenizer.json`,
-//! `model.safetensors`) plus a small `model.toml` ([`manifest`]). Nothing is downloaded.
+//! * Supported: BERT (MiniLM, BGE, E5, GTE, …), XLM-RoBERTa (multilingual E5, bge-m3),
+//!   nomic-bert (nomic-embed-text).
+//! * Models live in a folder, one sub-folder per model (see [`registry`]).
+//! * Each model is the Hugging Face files as they are (`config.json`, `tokenizer.json`,
+//!   `model.safetensors`) plus a small `model.toml` ([`manifest`]).
+//! * Nothing is downloaded.
 //!
 //! ```no_run
 //! use std::sync::Arc;

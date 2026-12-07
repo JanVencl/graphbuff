@@ -1,12 +1,14 @@
-//! Who holds a database's write lock, who waits for it, and what the holder has changed
-//! so far: what `SHOW LOCKS` reports ([`Database::lock_status`](crate::Database::lock_status)).
+//! Write lock status for `SHOW LOCKS`
+//! ([`Database::lock_status`](crate::Database::lock_status)): who holds a database's write
+//! lock, who waits for it, and what the holder has changed.
 //!
-//! A database has one write lock (see [`Database`](crate::Database)): a writing query or
-//! an explicit [`Transaction`](crate::Transaction) holds it until it ends, and the other
-//! writers wait. The nodes and relationships the holder has created, deleted or changed
-//! stay invisible to everyone else until it commits; they are the ones it locks. A
-//! transaction reports them after each of its statements; a writing query run on its own
-//! reports none until it ends (it is atomic).
+//! * A database has one write lock (see [`Database`](crate::Database)). A writing query or
+//!   an explicit [`Transaction`](crate::Transaction) holds it until it ends; other writers
+//!   wait.
+//! * The nodes and relationships the holder created, deleted or changed stay invisible to
+//!   others until it commits; these are what it locks.
+//! * A transaction reports them after each statement. A writing query run on its own is
+//!   atomic and reports none until it ends.
 
 use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, MutexGuard, RwLockWriteGuard};

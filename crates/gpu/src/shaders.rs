@@ -1,8 +1,8 @@
-//! WGSL compute shaders. Every kernel runs one invocation per node (or per node of a
-//! range), 256 to a workgroup, over a two-dimensional grid of workgroups (a dimension
-//! holds at most 65,535): see `idx`.
+//! WGSL compute shaders.
 //!
-//! WGSL has 32-bit integers only, so 64-bit counts are pairs `(low, high)`.
+//! * Each kernel runs one invocation per node (or per node of a range), 256 per workgroup.
+//! * Workgroups form a two-dimensional grid, at most 65,535 per dimension; see `idx`.
+//! * WGSL has only 32-bit integers, so 64-bit counts are `(low, high)` pairs.
 
 /// Shared by every shader: parameters and the invocation's node index.
 const COMMON: &str = r"

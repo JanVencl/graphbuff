@@ -1,12 +1,14 @@
 //! Full-text indexes: `CREATE FULLTEXT INDEX`, `db.index.fulltext.queryNodes` /
 //! `queryRelationships` and `db.index.fulltext.listAvailableAnalyzers`.
 //!
-//! An index splits the string properties it covers into terms with an analyzer (Lucene's
-//! analyzers, as Neo4j names them) and keeps an inverted index of them in memory, built
-//! on first use and kept up to date with each commit (see [`IndexCache`]). Queries use
-//! Lucene's classic syntax (terms, phrases, `AND` / `OR` / `NOT`, `+` / `-`, `field:`,
-//! wildcards, fuzzy terms, boosts, grouping) and are scored with BM25, as Lucene scores
-//! them; scores are close to Neo4j's but not identical.
+//! * An analyzer (Lucene's analyzers, as Neo4j names them) splits the covered string
+//!   properties into terms.
+//! * The inverted index is held in memory, built on first use and kept current with each
+//!   commit (see [`IndexCache`]).
+//! * Queries use Lucene's classic syntax: terms, phrases, `AND` / `OR` / `NOT`, `+` / `-`,
+//!   `field:`, wildcards, fuzzy terms, boosts, grouping.
+//! * Results are scored with BM25 as Lucene does; scores are close to Neo4j's but not
+//!   identical.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 

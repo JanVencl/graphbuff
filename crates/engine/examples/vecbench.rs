@@ -1,17 +1,18 @@
-//! Vector index benchmark: `db.index.vector.queryNodes` against the same question asked
-//! with `ORDER BY vector.similarity.cosine(…) DESC LIMIT k`, with the scores on the CPU
-//! (every core) and, with the `gpu` feature, on the GPU. Results are checked equal. Then
-//! filtered searches (`SEARCH … WHERE d.p < share`), by the share of the vectors that pass,
-//! against `MATCH … WHERE … ORDER BY … LIMIT k`; with `--hnsw 1` also through an approximate
-//! index, with its recall.
+//! Vector index benchmark, with results checked equal.
+//!
+//! * `db.index.vector.queryNodes` against
+//!   `ORDER BY vector.similarity.cosine(…) DESC LIMIT k`, scored on the CPU (every core)
+//!   and, with the `gpu` feature, on the GPU.
+//! * Filtered searches (`SEARCH … WHERE d.p < share`) by the share of vectors that pass,
+//!   against `MATCH … WHERE … ORDER BY … LIMIT k`.
+//! * With `--hnsw 1`, also through an approximate index, with its recall.
+//! * Graph (in memory): `--docs` `(:Doc {emb})` nodes with random `--dims`-dimensional
+//!   vectors (`--clusters N`: around N random centers) and a cosine vector index.
 //!
 //! ```text
 //! cargo run --release -p graphbuff --example vecbench
 //! cargo run --release -p graphbuff --features gpu --example vecbench -- --docs 200000 --dims 768
 //! ```
-//!
-//! The graph (in memory): `--docs` `(:Doc {emb})` nodes with random `--dims`-dimensional
-//! vectors (`--clusters N`: around N random centers), and a cosine vector index on them.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

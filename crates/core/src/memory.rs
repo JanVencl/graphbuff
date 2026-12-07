@@ -1,17 +1,18 @@
-//! Stage-1 storage: a fully in-memory property graph.
+//! An in-memory property graph.
 //!
-//! Layout:
-//! * nodes and relationships live in slab vectors indexed by id (ids are never reused),
-//! * each node keeps its relationships grouped by type, with outgoing and incoming
-//!   lists per group; each entry holds the relationship id and the node on the other end,
-//!   so an expansion never looks up the relationship record (see [`TypeGroup`]),
-//! * labels, relationship types and property keys are interned to `u32` tokens,
-//! * a label index maps each label to the sorted set of nodes carrying it,
-//! * optional property indexes map `(label, key, value)` to the nodes carrying them.
+//! ## Layout
 //!
-//! All of it is kept in copy-on-write containers ([`cow`]), so cloning the graph is
-//! cheap and shares everything: [`GraphStore::snapshot`] hands out such clones to readers,
-//! and a transaction keeps one of the state at `begin` to roll back to.
+//! * Nodes and relationships live in slab vectors indexed by id; ids are never reused.
+//! * Each node keeps its relationships grouped by type, with outgoing and incoming lists
+//!   per group ([`TypeGroup`]). Each entry holds the relationship id and the node on the
+//!   other end, so expansion never reads the relationship record.
+//! * Labels, relationship types and property keys are interned to `u32` tokens.
+//! * A label index maps each label to the sorted set of its nodes.
+//! * Optional property indexes map `(label, key, value)` to nodes.
+//!
+//! Everything is kept in copy-on-write containers ([`cow`]), so a clone is cheap and shares
+//! all data. [`GraphStore::snapshot`] hands such clones to readers, and a transaction keeps
+//! one taken at `begin` to roll back to.
 
 mod cow;
 mod snapshot;

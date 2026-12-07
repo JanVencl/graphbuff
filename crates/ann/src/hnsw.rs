@@ -1,16 +1,16 @@
-//! Approximate nearest neighbours: a hierarchical navigable small world graph (HNSW;
-//! Malkov and Yashunin, 2016) over the vectors of an approximate vector index.
+//! A hierarchical navigable small world graph (HNSW; Malkov and Yashunin, 2016) over the
+//! vectors of an approximate vector index.
 //!
-//! Every vector lives in a slot and is a node of the bottom layer; a node is also on each
-//! layer above with probability `1/m` per layer. A search descends greedily from the
-//! entry point through the upper layers, then explores the bottom layer best first,
-//! keeping the `ef` closest nodes found. An insertion searches the same way and links the
-//! new node to neighbours chosen by the paper's heuristic (a candidate is kept only if it
-//! is closer to the new node than to every neighbour kept so far), pruning the
-//! neighbours' lists back to size with the same heuristic.
-//!
-//! Removal marks a slot deleted: it still routes searches but is never a result. The
-//! owner rebuilds the graph once deleted slots outnumber live ones.
+//! * Every vector lives in a slot and is a node of the bottom layer; it is also on each
+//!   higher layer with probability `1/m` per layer.
+//! * Search descends greedily from the entry point through the upper layers, then explores
+//!   the bottom layer best first, keeping the `ef` closest nodes.
+//! * Insertion searches the same way and links the new node to neighbours chosen by the
+//!   paper's heuristic: a candidate is kept only if it is closer to the new node than to
+//!   every neighbour kept so far. The neighbours' lists are pruned back to size with the
+//!   same heuristic.
+//! * Removal marks a slot deleted: it still routes searches but is never a result. The
+//!   owner rebuilds the graph once deleted slots outnumber live ones.
 
 use graphbuff_core::Result;
 use std::cmp::{Ordering, Reverse};

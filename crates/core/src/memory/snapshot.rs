@@ -1,9 +1,9 @@
-//! Serializing a whole [`MemoryGraph`] and loading it back.
+//! Serialization of a whole [`MemoryGraph`] and loading it back.
 //!
-//! The snapshot stores the interner tables, the live node and relationship records with
-//! their ids, the slab lengths (so ids are never reused after a reload) and the property
-//! index and constraint definitions. Adjacency lists, the label index and index entries
-//! are derived data and are rebuilt on load.
+//! * Stored: interner tables, live node and relationship records with their ids, slab
+//!   lengths (so ids are not reused after a reload), property index and constraint
+//!   definitions.
+//! * Rebuilt on load: adjacency lists, the label index and index entries.
 
 use std::collections::HashMap;
 use std::sync::Arc;

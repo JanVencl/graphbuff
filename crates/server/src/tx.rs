@@ -1,13 +1,13 @@
 //! Explicit transactions that span several HTTP requests.
 //!
-//! A [`graphbuff::Transaction`] holds its database's write lock, which belongs to the
-//! thread that took it, while the requests of one transaction may arrive on any
-//! connection. So each open transaction gets a thread of its own that owns it and runs
-//! the statements sent to it over a channel. The thread rolls the transaction back when
-//! no request arrives for the configured timeout, or when the server shuts down.
-//!
-//! A rollback request, and shutdown, cancel the statement the transaction is running (its
-//! [`CancelHandle`]), so they do not wait for it to finish.
+//! * A [`graphbuff::Transaction`] holds its database's write lock, which belongs to the
+//!   thread that took it, while a transaction's requests may arrive on any connection.
+//! * So each open transaction gets its own thread, which owns it and runs the statements
+//!   sent to it over a channel.
+//! * The thread rolls the transaction back after the configured timeout without a request,
+//!   or at server shutdown.
+//! * A rollback request and shutdown cancel the running statement (its [`CancelHandle`])
+//!   instead of waiting for it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -1,6 +1,7 @@
-//! The built-in functions, for `SHOW FUNCTIONS` and `dbms.functions()`: name, category,
-//! signature and description. Names are matched without regard to case when a query
-//! calls them; the catalogue gives each its usual spelling.
+//! Catalogue of built-in functions for `SHOW FUNCTIONS` and `dbms.functions()`: name,
+//! category, signature and description.
+//!
+//! Calls match names case-insensitively; the catalogue gives each its usual spelling.
 
 use graphbuff_core::Value;
 

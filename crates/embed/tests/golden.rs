@@ -1,5 +1,8 @@
-//! Vectors against Hugging Face `transformers`: the tiny random BERT fixture always (its
-//! reference comes from scripts/make_fixture.py), a real model when one is given:
+//! Embedding vectors checked against Hugging Face `transformers`.
+//!
+//! * Always: the tiny random BERT fixture, whose reference comes from
+//!   `scripts/make_fixture.py`.
+//! * With a real model given:
 //!
 //! ```text
 //! python scripts/reference.py path/to/model/minilm      # writes reference.json there

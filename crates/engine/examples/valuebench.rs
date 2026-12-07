@@ -1,12 +1,13 @@
-//! Value-heavy query benchmark: queries that move strings, lists and maps through
-//! operators (projection, `collect`, `UNWIND`, map literals, sorting on strings).
+//! Value-heavy query benchmark: strings, lists and maps moving through projection,
+//! `collect`, `UNWIND`, map literals and string sorts.
 //!
 //! ```text
 //! cargo run --release -p graphbuff --example valuebench [-- --people N --reps N]
 //!     [--store memory|persistent] [--query TEXT]
 //! ```
 //!
-//! `--store` runs one store only; `--query` runs only the queries whose label contains TEXT.
+//! * `--store`: run one store only.
+//! * `--query`: run only queries whose label contains TEXT.
 
 use std::time::Instant;
 

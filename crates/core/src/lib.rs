@@ -1,19 +1,15 @@
-//! Core data model for graphbuff.
+//! Core data model and storage for graphbuff.
 //!
-//! This crate defines the pieces every other layer agrees on:
-//!
-//! * [`Value`] — the dynamically typed value used by queries and stored as properties,
-//! * [`NodeId`] / [`RelId`] — stable entity identifiers,
-//! * [`GraphStore`] — the storage abstraction the query engine runs against,
-//! * [`MemoryGraph`] — the stage-1 in-memory implementation of [`GraphStore`],
-//! * [`HybridGraph`] — a `MemoryGraph` made durable with a write-ahead log and snapshots,
-//! * [`PersistentGraph`] — disk-resident paged storage with a bounded page cache,
-//! * [`StorageMode`] / [`open_store`] — picking one of these at runtime,
-//! * [`Csr`] — a compressed sparse row export of the adjacency, for GPU execution,
-//! * [`Kernels`] / [`CpuKernels`] — batched expand, filter, aggregate and Top-N kernels over it.
-//!
-//! Later stages (persistent storage, GPU-accelerated execution) plug in by providing
-//! additional [`GraphStore`] implementations, without touching the Cypher front end.
+//! * [`Value`]: the dynamically typed value used by queries and stored as properties.
+//! * [`NodeId`] / [`RelId`]: stable entity identifiers.
+//! * [`GraphStore`]: the storage interface the query engine runs against.
+//! * [`MemoryGraph`]: in-memory [`GraphStore`].
+//! * [`HybridGraph`]: a `MemoryGraph` made durable with a write-ahead log and snapshots.
+//! * [`PersistentGraph`]: disk-resident paged storage with a bounded page cache.
+//! * [`StorageMode`] / [`open_store`]: choose one of these at runtime.
+//! * [`Csr`]: compressed sparse row export of the adjacency, for GPU execution.
+//! * [`Kernels`] / [`CpuKernels`]: batched expand, filter, aggregate and Top-N kernels over
+//!   it.
 
 pub mod accounting;
 #[cfg(feature = "fuzzing")]

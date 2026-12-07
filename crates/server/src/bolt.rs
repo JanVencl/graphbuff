@@ -1,24 +1,32 @@
 //! The Bolt protocol (versions 4.4, 5.0–5.4 and 5.6–5.8), spoken by the Neo4j drivers.
 //!
-//! A connection starts with a handshake: the magic `60 60 B0 17` and four version
-//! proposals, answered with the chosen version; or (5.7+) a manifest request
-//! `00 00 01 FF`, answered with the versions served, from which the client picks one.
-//! Bolt 5.5 was never served by Neo4j and is skipped. Then messages flow, each a PackStream
-//! structure split into chunks (a big-endian `u16` size, the bytes, and a `00 00` end).
+//! ## Framing
 //!
-//! Every connection has two threads. A reader decodes messages and queues them, so that
-//! a `RESET` can interrupt the statement that is running (it cancels its
-//! [`CancelHandle`]); messages queued before the `RESET` are then answered `IGNORED`. The
-//! connection's own thread runs the messages in order and writes the answers.
+//! * Handshake: the magic `60 60 B0 17` and four version proposals, answered with the
+//!   chosen version; or (5.7+) a manifest request `00 00 01 FF`, answered with the served
+//!   versions, from which the client picks.
+//! * Bolt 5.5 was never served by Neo4j and is skipped.
+//! * Then messages flow, each a PackStream structure split into chunks: a big-endian `u16`
+//!   size, the bytes, and a `00 00` end.
 //!
-//! An auto-commit `RUN` of a read-only query streams: the query runs while `PULL`s take
-//! its rows, `n` at a time, and waits for the next `PULL` when `n` are sent, so a result
-//! is never held in memory. Other results (in an explicit transaction, or of a query
-//! that writes) are computed by `RUN` and kept until `PULL` or `DISCARD` take them. An
-//! explicit transaction (`BEGIN` … `COMMIT`) is owned by the connection's
-//! thread, which holds the database's write lock until it ends; it is rolled back when
-//! no message arrives for [`crate::ServerConfig::transaction_timeout`], or when the
-//! connection closes.
+//! ## Threads
+//!
+//! * A reader thread decodes messages and queues them, so a `RESET` can interrupt the
+//!   running statement (it cancels its [`CancelHandle`]); messages queued before the
+//!   `RESET` are answered `IGNORED`.
+//! * The connection's thread runs the messages in order and writes the answers.
+//!
+//! ## Results and transactions
+//!
+//! * An auto-commit `RUN` of a read-only query streams: the query runs while `PULL`s take
+//!   `n` rows at a time, and waits for the next `PULL`, so a result is never held in
+//!   memory.
+//! * Other results (in an explicit transaction, or of a writing query) are computed by
+//!   `RUN` and kept until `PULL` or `DISCARD` takes them.
+//! * An explicit transaction (`BEGIN` … `COMMIT`) is owned by the connection's thread,
+//!   which holds the database's write lock until it ends.
+//! * It is rolled back after [`crate::ServerConfig::transaction_timeout`] without a
+//!   message, or when the connection closes.
 
 use std::collections::BTreeMap;
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};

@@ -1,15 +1,14 @@
-//! Bulk loading: fills a new, empty store without the redo log.
+//! Bulk loading into a new, empty store without the redo log.
 //!
-//! A [`BulkLoader`] writes records through the page cache with no transaction open, so
-//! there are no before-images, no log records and no transaction size cap: pages go to
-//! the data files when they are evicted, and at [`BulkLoader::finish`]. Relationships are
-//! linked (and nodes made dense) by the same code as ordinary writes. The label index and
-//! the property indexes are not maintained per entity: [`finish`](BulkLoader::finish)
-//! builds them bottom-up from sorted keys, with full pages.
-//!
-//! Nothing is durable until `finish` returns. While loading, the directory holds an
-//! `IMPORTING` marker, and [`PersistentGraph::open`] refuses a directory that still has
-//! one: an import that failed or crashed must be deleted and run again.
+//! * A [`BulkLoader`] writes records through the page cache with no transaction: no
+//!   before-images, no log records, no transaction size cap.
+//! * Pages reach the data files on eviction and at [`BulkLoader::finish`].
+//! * Relationships are linked (and nodes made dense) by the same code as ordinary writes.
+//! * The label and property indexes are built bottom-up from sorted keys, with full pages,
+//!   at [`finish`](BulkLoader::finish).
+//! * Nothing is durable until `finish` returns. While loading, the directory holds an
+//!   `IMPORTING` marker, and [`PersistentGraph::open`] refuses it: a failed import must be
+//!   deleted and run again.
 
 use super::*;
 

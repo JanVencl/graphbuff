@@ -1,6 +1,7 @@
-//! Embeddings, end to end with the model-free [`HashEmbedder`]: `vector.embed`,
-//! `vector.embedBatch`, `vector.models`, the error without an embedder, and embedded
-//! vectors in a vector index.
+//! Embeddings end to end with the model-free [`HashEmbedder`].
+//!
+//! Covers `vector.embed`, `vector.embedBatch`, `vector.models`, the error without an
+//! embedder, and embedded vectors in a vector index.
 
 use std::sync::Arc;
 

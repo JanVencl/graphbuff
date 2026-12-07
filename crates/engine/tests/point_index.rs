@@ -1,6 +1,8 @@
-//! Point indexes, end to end: `CREATE POINT INDEX` on every store, index seeks for
-//! `point.distance(…) < r` and `point.withinBBox(…)` on nodes and relationships (the same
-//! rows as without the index), updates, and transactions.
+//! Point indexes end to end on every store.
+//!
+//! Covers `CREATE POINT INDEX`, index seeks for `point.distance(…) < r` and
+//! `point.withinBBox(…)` on nodes and relationships (same rows as without the index),
+//! updates and transactions.
 
 use std::fs;
 use std::path::PathBuf;

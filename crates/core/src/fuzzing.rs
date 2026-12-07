@@ -1,5 +1,6 @@
-//! Entry points for the fuzz targets in `fuzz/` (feature `fuzzing`). Each decodes bytes
-//! the way a store reads them from disk, after the file's checksum matched: any input
+//! Entry points for the fuzz targets in `fuzz/` (feature `fuzzing`).
+//!
+//! Each decodes bytes as a store reads them from disk after the checksum matched. Any input
 //! must give a value or an error, never a panic.
 
 /// The first byte picks the format, the rest is its body: a hybrid snapshot, a hybrid

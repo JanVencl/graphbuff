@@ -1,6 +1,7 @@
-//! Differential tests of the query planner: random queries must give the same rows (or the
-//! same error), the same update statistics and the same graph through the plans and through
-//! the clause-by-clause executor in [`super::legacy`].
+//! Differential tests of the query planner.
+//!
+//! Random queries must give the same rows (or error), update statistics and graph through
+//! the plans and through the clause-by-clause executor in [`super::legacy`].
 
 use std::collections::BTreeMap;
 

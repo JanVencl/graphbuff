@@ -1,8 +1,9 @@
-//! Compile-time type checks of expressions (openCypher's `InvalidArgumentType`): an
-//! operand whose type is known before the query runs (a literal, a list of them, a
-//! node or relationship variable …) must suit its operator or function — `NOT 1`,
-//! `[] AND true`, `'a' % 2`, `1 IN 'abc'`, `length(n)` for a node. Anything whose type
-//! is not known is left to the runtime checks.
+//! Compile-time type checks of expressions (openCypher's `InvalidArgumentType`).
+//!
+//! * An operand whose type is known before the query runs (a literal, a list of them, a
+//!   node or relationship variable, …) must suit its operator or function: `NOT 1`,
+//!   `[] AND true`, `'a' % 2`, `1 IN 'abc'` and `length(n)` for a node are errors.
+//! * Operands of unknown type are left to the runtime checks.
 
 use std::collections::HashMap;
 

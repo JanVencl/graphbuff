@@ -1,14 +1,14 @@
 //! Login throttling: failed logins lock a client out for a while, so passwords cannot be
-//! guessed at the speed of the network.
+//! guessed at network speed.
 //!
-//! Failures are counted per client address and user name, and per client address over
-//! all names (so trying many names does not help). After
-//! [`LoginLimits::max_failures`] failures of a key (or three times as many for an
-//! address over all names) the key is locked for [`LoginLimits::lockout`]; every failure
-//! after a lockout ends doubles it, up to an hour. While a key is locked its logins are
-//! refused without looking at the password, whether it is right or not. A successful
-//! login clears its address-and-name key (the address's count only ages out), and a key
-//! with no failure for an hour is forgotten.
+//! * Failures are counted per client address and user name, and per address over all names
+//!   (so trying many names does not help).
+//! * After [`LoginLimits::max_failures`] failures of a key (three times as many for an
+//!   address over all names), the key is locked for [`LoginLimits::lockout`].
+//! * Each failure after a lockout ends doubles the lockout, up to an hour.
+//! * While a key is locked, its logins are refused without checking the password.
+//! * A successful login clears its address-and-name key; the address count only ages out.
+//! * A key with no failure for an hour is forgotten.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};

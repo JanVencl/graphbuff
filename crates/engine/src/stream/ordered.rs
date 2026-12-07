@@ -1,14 +1,16 @@
-//! [`Start::IndexOrdered`]: the nodes of a label in `ORDER BY` order of a property, read
-//! from an index on it so that a `LIMIT` above stops the scan early.
+//! [`Start::IndexOrdered`]: a label's nodes in `ORDER BY` order of a property, read from an
+//! index so a `LIMIT` above stops the scan early.
 //!
-//! The order is exactly that of a stable sort of the label scan (ascending ids) by the
-//! property: nulls (nodes without it) last ascending and first descending, equal values
-//! in id order. The index yields numbers by their `f64` approximation and strings in byte
-//! order ([`graphbuff_core::GraphStore::schema_index_ordered`]); entries that approximate
-//! alike are read as one group and sorted exactly. Nodes without the property are found
-//! by a label scan, which stops once it has found as many as the index lacks. When the
-//! index holds values it does not order, or numbers and strings together (whose order in
-//! the index differs from `ORDER BY`'s), or NaN, the nodes are sorted instead.
+//! * The order equals a stable sort of the label scan (ascending ids) by the property:
+//!   nulls (nodes without it) last ascending and first descending, equal values in id
+//!   order.
+//! * The index yields numbers by their `f64` approximation and strings in byte order
+//!   ([`graphbuff_core::GraphStore::schema_index_ordered`]). Entries that approximate alike
+//!   are read as one group and sorted exactly.
+//! * Nodes without the property come from a label scan, which stops once it has found as
+//!   many as the index lacks.
+//! * The nodes are sorted instead when the index holds values it does not order, numbers
+//!   and strings together (their index order differs from `ORDER BY`'s), or NaN.
 
 use super::*;
 use crate::ops::order_cmp;

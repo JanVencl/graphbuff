@@ -1,14 +1,24 @@
-//! The settings of `graphbuff-server`, from its config file, `graphbuff.toml`.
+//! Settings of `graphbuff-server`, from its config file `graphbuff.toml`.
 //!
-//! The file is TOML: sections (`[server]`, `[storage]`, …) of `key = value` lines, with
-//! strings in quotes, numbers and `true` / `false`; `#` starts a comment. Unknown sections
-//! and keys are errors, so a misspelt setting is not silently ignored. Relative paths are
-//! relative to the file's folder. [`TEMPLATE`] lists every setting.
+//! ## Format
 //!
-//! Where the file is: `--config FILE`, else env `GRAPHBUFF_CONFIG`, else `config/graphbuff.toml`
-//! next to the program, else the per-user (or system) one ([`user_config_file`]). With none
-//! of them, the server creates one from the template next to the program (or, if that
-//! folder cannot be written, in the per-user place).
+//! * TOML: sections (`[server]`, `[storage]`, …) of `key = value` lines; quoted strings,
+//!   numbers, `true` / `false`; `#` starts a comment.
+//! * Unknown sections and keys are errors.
+//! * Relative paths are relative to the file's folder.
+//! * [`TEMPLATE`] lists every setting.
+//!
+//! ## Location
+//!
+//! The first that applies:
+//!
+//! 1. `--config FILE`;
+//! 2. env `GRAPHBUFF_CONFIG`;
+//! 3. `config/graphbuff.toml` next to the program;
+//! 4. the per-user (or system) file ([`user_config_file`]).
+//!
+//! With none, the server creates one from the template next to the program, or in the
+//! per-user place if that folder is not writable.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

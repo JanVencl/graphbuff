@@ -9,10 +9,11 @@
 //!     model.safetensors   the weights
 //! ```
 //!
-//! [`Registry::scan`] reads the manifests and configs (not the weights) and checks them.
-//! A folder that fails a check is skipped, with the reason in [`Registry::skipped`], and
-//! the others are still used. Models are found only by their folder names, and a name
-//! from a query is only looked up, never joined to a path.
+//! * [`Registry::scan`] reads and checks the manifests and configs, not the weights.
+//! * A folder that fails a check is skipped, with the reason in [`Registry::skipped`]; the
+//!   others are still used.
+//! * Models are found only by folder name; a name from a query is looked up, never joined
+//!   to a path.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

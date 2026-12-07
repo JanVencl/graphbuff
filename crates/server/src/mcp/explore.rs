@@ -1,6 +1,7 @@
-//! `get_node`, `neighbors` and `find_path`: exploring a graph without writing Cypher.
-//! They build Cypher with parameters (names quoted), and run it as `read_cypher` does,
-//! so roles, timeouts and limits apply.
+//! `get_node`, `neighbors` and `find_path`: graph exploration without writing Cypher.
+//!
+//! They build parameterized Cypher (names quoted) and run it as `read_cypher` does, so
+//! roles, timeouts and limits apply.
 
 use std::collections::BTreeMap;
 

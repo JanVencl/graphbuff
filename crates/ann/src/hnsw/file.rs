@@ -1,13 +1,15 @@
-//! Keeping an HNSW graph in a file, so that it need not be built again when the database
-//! is opened.
+//! Saved HNSW graphs, so a graph need not be rebuilt when the database opens.
 //!
-//! The file holds the links, and per slot the entity and a hash of its vector, but not the
-//! vectors: those are read from the store anyway, which is also what makes a saved graph
-//! safe to use. Whatever happened since it was saved (commits that were lost in a crash or
-//! replayed from a log, a restored backup, a version of graphbuff that does not know the
-//! file), [`Graph::load`] gives a graph of exactly the vectors passed in: slots whose
-//! vector is the same keep their links, and the others are taken out of the graph. Only
-//! deleted slots, which still route searches, have their vectors in the file.
+//! * The file holds the links and, per slot, the entity and a hash of its vector. Live
+//!   vectors are not stored: they are read from the store.
+//! * [`Graph::load`] returns a graph of exactly the vectors passed in, whatever happened
+//!   since the save (lost or replayed commits, a restored backup, another graphbuff
+//!   version): slots whose vector hash matches keep their links, others are taken out.
+//! * Deleted slots, which still route searches, have their vectors in the file.
+//! * `key` names the index the graph belongs to. Numbers are little-endian.
+//! * A file that is not exactly as expected is ignored.
+//! * The hash, writer, reader and [`save_atomically`] are shared with saved multi-vector
+//!   centroids (`plaid/file.rs`).
 //!
 //! ```text
 //! "GBHNSW01" | key | dims, m | rng | entry | top | slots
@@ -15,12 +17,6 @@
 //! per slot: layers u8, per layer: count u32, slots u32…
 //! checksum u64
 //! ```
-//!
-//! `key` says what index the graph is of. Numbers are little-endian. A file that is not
-//! exactly as expected is ignored.
-//!
-//! The hash, writer, reader and [`save_atomically`] are also those of the centroids of a
-//! compressed multi-vector index (`plaid/file.rs`).
 
 use std::collections::HashSet;
 use std::fs::File;

@@ -1,6 +1,8 @@
-//! Named time zones (`Europe/Stockholm`) from the IANA time zone database. The database is
-//! compiled in by the `jiff-tzdb` crate (TZif data, the same on every platform; nothing is
-//! read from the system), and `jiff` reads each zone's data the first time it is used.
+//! Named time zones (`Europe/Stockholm`) from the IANA time zone database.
+//!
+//! * The database is compiled in by the `jiff-tzdb` crate (TZif data, the same on every
+//!   platform); nothing is read from the system.
+//! * `jiff` parses each zone's data the first time it is used.
 
 use std::sync::OnceLock;
 

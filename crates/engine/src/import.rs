@@ -1,31 +1,35 @@
-//! Bulk CSV import into a new persistent store, in the file format of `neo4j-admin
-//! database import`.
+//! Bulk CSV import into a new persistent store, in the file format of
+//! `neo4j-admin database import`.
 //!
-//! Inputs come in groups ([`ImportFiles`]): the first record of a group's first file is
-//! its header, and the other files of the group have no header. A header names one
-//! column per field:
+//! * Inputs come in groups ([`ImportFiles`]). The first record of a group's first file is
+//!   its header; the group's other files have none.
+//! * A header names one column per field:
 //!
 //! ```text
 //! personId:ID(Person),name,born:int,tags:string[],:LABEL      node files
 //! :START_ID(Person),:END_ID(Movie),:TYPE,roles:string[]        relationship files
 //! ```
 //!
-//! * `name:ID(space)` / `:ID(space)`: the node's import id, unique within its id space
-//!   (one global space when `(space)` is left out). With a name, the id is also stored
-//!   as that property.
-//! * `:START_ID(space)`, `:END_ID(space)`: the ends of a relationship.
-//! * `:LABEL`: labels, separated by the array delimiter; `:TYPE`: the relationship type.
-//!   A group may give labels or a type for all its records too.
-//! * `name:type` a property: `int`, `long`, `short`, `byte`, `float`, `double`,
-//!   `boolean`, `string`, `char`, `point`, `date`, `localtime`, `time`, `localdatetime`,
-//!   `datetime`, `duration`, or an array of one of them (`int[]`, split on the array
-//!   delimiter). A plain `name` is a string.
-//! * `:IGNORE`: a column that is skipped.
+//! ## Columns
 //!
-//! An empty unquoted field (and an empty quoted one, except for strings) sets no
-//! property. Points are written as maps, `{x: 1, y: 2}` or `{latitude: 52.1, longitude:
-//! 4.3, crs: 'WGS-84'}`; `point{crs:WGS-84}` sets a default CRS for a column. Temporal
-//! values are ISO 8601 text.
+//! * `name:ID(space)` / `:ID(space)`: the node's import id, unique within its id space (one
+//!   global space without `(space)`). With a name, the id is also stored as that property.
+//! * `:START_ID(space)`, `:END_ID(space)`: the ends of a relationship.
+//! * `:LABEL`: labels, separated by the array delimiter. `:TYPE`: the relationship type. A
+//!   group may also give labels or a type for all its records.
+//! * `name:type`: a property of type `int`, `long`, `short`, `byte`, `float`, `double`,
+//!   `boolean`, `string`, `char`, `point`, `date`, `localtime`, `time`, `localdatetime`,
+//!   `datetime`, `duration`, or an array of one (`int[]`, split on the array delimiter). A
+//!   plain `name` is a string.
+//! * `:IGNORE`: a skipped column.
+//!
+//! ## Values
+//!
+//! * An empty unquoted field sets no property; neither does an empty quoted one, except for
+//!   strings.
+//! * Points are maps: `{x: 1, y: 2}` or `{latitude: 52.1, longitude: 4.3, crs: 'WGS-84'}`.
+//!   `point{crs:WGS-84}` sets a column's default CRS.
+//! * Temporal values are ISO 8601 text.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;

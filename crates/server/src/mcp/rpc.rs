@@ -1,6 +1,7 @@
-//! JSON-RPC messages of the Model Context Protocol, in both eras: 2026-07-28 (every
-//! request says its version in `_meta` and in HTTP headers) and the `initialize`-based
-//! 2025-06-18 and 2025-11-25.
+//! JSON-RPC messages of the Model Context Protocol.
+//!
+//! * Protocol 2026-07-28: every request states its version in `_meta` and in HTTP headers.
+//! * The `initialize`-based 2025-06-18 and 2025-11-25.
 
 use std::collections::BTreeMap;
 use std::fmt::Write;

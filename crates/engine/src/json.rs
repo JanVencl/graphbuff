@@ -1,8 +1,9 @@
-//! JSON reading (with `serde_json`) and writing (RFC 8259), and the JSON form of query
-//! results and errors: the one the HTTP API of `graphbuff-server` sends.
+//! JSON reading (`serde_json`) and writing (RFC 8259), and the JSON form of query results
+//! and errors that `graphbuff-server`'s HTTP API sends.
 //!
-//! Parsing produces [`Json`]; numbers keep whether they were written as integers, so
-//! `1` becomes a Cypher INTEGER and `1.0` a FLOAT. Writing goes straight to a `String`.
+//! * Parsing produces [`Json`]. Numbers keep whether they were written as integers, so `1`
+//!   becomes a Cypher INTEGER and `1.0` a FLOAT.
+//! * Writing goes straight to a `String`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write;

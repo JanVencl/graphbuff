@@ -1,5 +1,6 @@
-//! Sparse (lexical weights) and multi-vector (ColBERT) indexes, end to end: their
-//! definitions on every store, and their agreement with `vector.sparseScore` /
+//! Sparse (lexical weight) and multi-vector (ColBERT) indexes end to end.
+//!
+//! Covers their definitions on every store, and agreement with `vector.sparseScore` /
 //! `vector.maxSim` under `ORDER BY … LIMIT k`.
 
 use std::fs;

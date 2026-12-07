@@ -1,6 +1,6 @@
 //! Connections: plain TCP, or TLS over TCP (with the `tls` feature).
 //!
-//! A [`Stream`] can be cloned for a reader and a writer on different threads, like a
+//! A [`Stream`] can be cloned into a reader and a writer on different threads, like a
 //! [`TcpStream`]; TLS clones share one TLS session.
 
 use std::io::{self, ErrorKind, Read, Write};

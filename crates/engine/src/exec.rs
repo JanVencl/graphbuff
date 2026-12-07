@@ -1,9 +1,10 @@
-//! Runs query plans ([`crate::plan`]).
+//! Execution of query plans ([`crate::plan`]).
 //!
-//! Read-only stretches of a plan run as pull-based streams ([`crate::stream`]). Updates
-//! are eager: an update first materializes everything below it, applies itself to every
-//! row, and hands its rows to the stream above. Every clause therefore sees the effects
-//! of the clauses before it, and a `LIMIT` above an update never skips part of it.
+//! * Read-only stretches of a plan run as pull-based streams ([`crate::stream`]).
+//! * Updates are eager: an update materializes everything below it, applies itself to every
+//!   row, then hands its rows to the stream above.
+//! * So every clause sees the effects of the clauses before it, and a `LIMIT` above an
+//!   update never cuts it short.
 
 use std::sync::Arc;
 use std::collections::{BTreeMap, HashMap, HashSet};
