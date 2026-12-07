@@ -34,7 +34,12 @@ impl Control {
     }
 }
 
-pub(super) fn read_messages(mut stream: Stream, queue: Sender<Incoming>, control: &Control, shared: &Shared) {
+pub(super) fn read_messages(stream: Stream, queue: Sender<Incoming>, control: &Control, shared: &Shared) {
+    // Buffered: a message is a chunk header, a body and an end marker, and a client sends
+    // several at once (`RUN` then `PULL`), which one read now takes in. Only this thread
+    // reads after the handshake, which reads exactly what it needs, so nothing is lost.
+    // Bodies larger than the buffer are read straight into the message.
+    let mut stream = BufReader::with_capacity(16 * 1024, stream);
     let keep_going = || !shared.stop();
     let mut message = Vec::new();
     loop {

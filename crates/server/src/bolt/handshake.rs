@@ -76,7 +76,7 @@ pub(super) fn read_varint(stream: &mut Stream, keep_going: &dyn Fn() -> bool) ->
 
 /// Reads exactly `buf.len()` bytes. Read timeouts are retried while `keep_going` says
 /// so; `Ok(false)` means it said stop.
-pub(super) fn read_full(stream: &mut Stream, buf: &mut [u8], keep_going: &dyn Fn() -> bool) -> io::Result<bool> {
+pub(super) fn read_full(stream: &mut impl Read, buf: &mut [u8], keep_going: &dyn Fn() -> bool) -> io::Result<bool> {
     let mut filled = 0;
     while filled < buf.len() {
         match stream.read(&mut buf[filled..]) {
