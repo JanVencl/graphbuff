@@ -167,13 +167,43 @@ impl Encoder {
 pub(crate) struct Decoder<'a> {
     buf: &'a [u8],
     pos: usize,
-    /// Names the file being decoded, for error messages.
-    what: &'a str,
+    /// Names what is being decoded, for error messages.
+    what: What<'a>,
+}
+
+/// What a [`Decoder`] decodes, named only when an error needs it.
+#[derive(Clone, Copy)]
+enum What<'a> {
+    Name(&'a str),
+    /// A kind of numbered item, such as `"node blob"` and its number.
+    Numbered(&'static str, u64),
+}
+
+impl std::fmt::Display for What<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            What::Name(s) => f.write_str(s),
+            What::Numbered(kind, n) => write!(f, "{kind} {n}"),
+        }
+    }
 }
 
 impl<'a> Decoder<'a> {
     pub fn new(buf: &'a [u8], what: &'a str) -> Self {
-        Decoder { buf, pos: 0, what }
+        Decoder {
+            buf,
+            pos: 0,
+            what: What::Name(what),
+        }
+    }
+
+    /// A decoder of item `n` of a kind (`"node blob"`), named so only in errors.
+    pub fn numbered(buf: &'a [u8], kind: &'static str, n: u64) -> Self {
+        Decoder {
+            buf,
+            pos: 0,
+            what: What::Numbered(kind, n),
+        }
     }
 
     pub fn corrupt(&self, msg: impl std::fmt::Display) -> Error {
@@ -439,43 +469,82 @@ impl<'a> Decoder<'a> {
     }
 }
 
-/// CRC-32 (IEEE 802.3, reflected, polynomial 0xEDB88320).
-pub(crate) fn crc32(data: &[u8]) -> u32 {
-    const TABLE: [u32; 256] = {
-        let mut table = [0u32; 256];
-        let mut i = 0;
-        while i < 256 {
-            let mut c = i as u32;
-            let mut k = 0;
-            while k < 8 {
-                c = if c & 1 != 0 {
-                    0xEDB8_8320 ^ (c >> 1)
-                } else {
-                    c >> 1
-                };
-                k += 1;
-            }
-            table[i] = c;
-            i += 1;
+/// Tables for [`crc32`]: `[0]` is the byte-at-a-time table; `[k]` advances a byte's CRC
+/// by `k` more zero bytes, so eight bytes are folded in with eight lookups at once.
+const CRC_TABLES: [[u32; 256]; 8] = {
+    let mut t = [[0u32; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            k += 1;
         }
-        table
-    };
+        t[0][i] = c;
+        i += 1;
+    }
+    let mut i = 0;
+    while i < 256 {
+        let mut k = 1;
+        while k < 8 {
+            let prev = t[k - 1][i];
+            t[k][i] = (prev >> 8) ^ t[0][(prev & 0xFF) as usize];
+            k += 1;
+        }
+        i += 1;
+    }
+    t
+};
+
+/// CRC-32 (IEEE 802.3, reflected, polynomial 0xEDB88320), eight bytes at a time
+/// ("slicing-by-8").
+pub(crate) fn crc32(data: &[u8]) -> u32 {
+    let t = &CRC_TABLES;
     let mut crc = !0u32;
-    for &b in data {
-        crc = TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    let mut chunks = data.chunks_exact(8);
+    for c in &mut chunks {
+        let lo = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;
+        let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        crc = t[7][(lo & 0xFF) as usize]
+            ^ t[6][((lo >> 8) & 0xFF) as usize]
+            ^ t[5][((lo >> 16) & 0xFF) as usize]
+            ^ t[4][(lo >> 24) as usize]
+            ^ t[3][(hi & 0xFF) as usize]
+            ^ t[2][((hi >> 8) & 0xFF) as usize]
+            ^ t[1][((hi >> 16) & 0xFF) as usize]
+            ^ t[0][(hi >> 24) as usize];
+    }
+    for &b in chunks.remainder() {
+        crc = t[0][((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }
 
+/// The bytes a log record's header takes: the payload's length (u32 LE), then its
+/// CRC-32 (u32 LE).
+pub(crate) const FRAME_HEADER: usize = 8;
+
+/// Frames a log record built after [`FRAME_HEADER`] bytes of room at the start of
+/// `buf`, writing the header there, so the payload need not be copied after one.
+/// `false` if the payload is too long for a record.
+pub(crate) fn frame_in_place(buf: &mut [u8]) -> bool {
+    let (head, payload) = buf.split_at_mut(FRAME_HEADER);
+    let Ok(len) = u32::try_from(payload.len()) else {
+        return false;
+    };
+    head[..4].copy_from_slice(&len.to_le_bytes());
+    head[4..].copy_from_slice(&crc32(payload).to_le_bytes());
+    true
+}
+
 /// Frames a log record: the payload's length (u32 LE), its CRC-32 (u32 LE), then the
 /// payload, as [`Records`] reads it back. `None` if the payload is too long for a record.
+#[cfg(test)]
 pub(crate) fn frame(payload: &[u8]) -> Option<Vec<u8>> {
-    let len = u32::try_from(payload.len()).ok()?;
-    let mut frame = Vec::with_capacity(8 + payload.len());
-    frame.extend_from_slice(&len.to_le_bytes());
-    frame.extend_from_slice(&crc32(payload).to_le_bytes());
-    frame.extend_from_slice(payload);
-    Some(frame)
+    let mut buf = vec![0; FRAME_HEADER];
+    buf.extend_from_slice(payload);
+    frame_in_place(&mut buf).then_some(buf)
 }
 
 /// The log records [`frame`] wrote, from byte `start` of a log: `(offset, payload)` for
@@ -552,6 +621,24 @@ mod tests {
     #[test]
     fn crc32_known_vector() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0);
+        // Eight bytes at a time agrees with one bit at a time, at every length and
+        // alignment of the tail.
+        let bitwise = |data: &[u8]| {
+            let mut crc = !0u32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+                }
+            }
+            !crc
+        };
+        let data: Vec<u8> = (0..300u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        for len in 0..data.len() {
+            assert_eq!(crc32(&data[..len]), bitwise(&data[..len]), "length {len}");
+            assert_eq!(crc32(&data[len..]), bitwise(&data[len..]), "from {len}");
+        }
     }
 
     #[test]

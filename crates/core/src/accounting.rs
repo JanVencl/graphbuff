@@ -20,10 +20,11 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // NET: bytes allocated minus bytes freed by this thread. EXEMPT: net bytes allocated
-// inside [`exempt`] on this thread.
+// inside [`exempt`] on this thread. DEPTH: how many calls of [`exempt`] are running.
 thread_local! {
     static NET: Cell<i64> = const { Cell::new(0) };
     static EXEMPT: Cell<i64> = const { Cell::new(0) };
+    static DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -102,8 +103,25 @@ pub fn thread_bytes() -> i64 {
 }
 
 /// Runs `f` without counting what it allocates or frees on this thread: for shared caches
-/// that outlive the query that fills them.
+/// that outlive the query that fills them. Calls may nest: an inner call's bytes are
+/// counted (as exempt) once, by the outermost.
 pub fn exempt<R>(f: impl FnOnce() -> R) -> R {
+    struct Leave;
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            let _ = DEPTH.try_with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    let outermost = DEPTH
+        .try_with(|d| {
+            d.set(d.get() + 1);
+            d.get() == 1
+        })
+        .unwrap_or(true);
+    let _leave = Leave;
+    if !outermost {
+        return f();
+    }
     let before = NET.try_with(Cell::get).unwrap_or(0);
     let r = f();
     let grown = NET.try_with(Cell::get).unwrap_or(0).wrapping_sub(before);

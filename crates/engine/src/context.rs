@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use graphbuff_core::{Error, GraphStore, NodeId, RelId, Result, Value};
@@ -11,8 +12,14 @@ use crate::plan::QueryPlan;
 use crate::result::QueryStats;
 
 /// Ordered set of variable names; a row stores one value per name, by position.
+///
+/// Shared: a clone (operators clone their input's scope) costs a reference count, and
+/// copies the names only when one of the two is then extended.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Scope {
+pub(crate) struct Scope(Arc<Names>);
+
+#[derive(Clone, Debug, Default)]
+struct Names {
     names: Vec<String>,
     index: HashMap<String, usize>,
 }
@@ -32,7 +39,7 @@ impl Scope {
     }
 
     pub fn get(&self, name: &str) -> Option<usize> {
-        self.index.get(name).copied()
+        self.0.index.get(name).copied()
     }
 
     /// Adds `name` if missing and returns its slot.
@@ -40,18 +47,25 @@ impl Scope {
         if let Some(i) = self.get(name) {
             return i;
         }
-        let i = self.names.len();
-        self.names.push(name.to_string());
-        self.index.insert(name.to_string(), i);
+        let s = Arc::make_mut(&mut self.0);
+        let i = s.names.len();
+        s.names.push(name.to_string());
+        s.index.insert(name.to_string(), i);
         i
     }
 
     pub fn len(&self) -> usize {
-        self.names.len()
+        self.0.names.len()
     }
 
     pub fn names(&self) -> &[String] {
-        &self.names
+        &self.0.names
+    }
+
+    /// Identifies these names among the scopes alive now: a scope extended after a
+    /// clone (see [`Scope::add`]) gets a new identity.
+    pub fn id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
     }
 }
 
@@ -138,6 +152,7 @@ pub(crate) struct Executor<'s> {
     /// Plans of `EXISTS` / `COUNT` / `COLLECT` subqueries and of pattern predicates, by
     /// the address of their query or pattern and the outer variables visible to them.
     pub subplans: RefCell<SubPlans>,
+    pub subshapes: RefCell<SubShapes>,
     /// Compiled `=~` patterns, by source.
     pub regexes: RefCell<HashMap<String, Rc<crate::regex::Regex>>>,
     /// Where `LOAD CSV` reads files; `None` disables it.
@@ -173,7 +188,27 @@ pub(crate) enum SubSource {
 }
 
 /// Cached subquery plans: (source, visible variables) → plan.
-pub(crate) type SubPlans = HashMap<(SubSource, Vec<String>), Rc<QueryPlan>>;
+pub(crate) type SubPlans = HashMap<(SubSource, Vec<String>), Rc<SubPlan>>;
+
+/// A planned expression subquery, and the scope of the row it starts from.
+pub(crate) struct SubPlan {
+    pub plan: Rc<QueryPlan>,
+    pub scope: Scope,
+}
+
+/// Expression subqueries by source, with the scope they last ran in: how to make their
+/// start row there without looking up their plan again.
+pub(crate) type SubShapes = HashMap<SubSource, SubShape>;
+
+pub(crate) struct SubShape {
+    /// The scope it ran in (kept, so that its [`Scope::id`] stays unique).
+    pub outer: Scope,
+    /// The names of the locals it ran with.
+    pub locals: Vec<String>,
+    /// Where each value of the start row comes from: a local, or a slot of `outer`.
+    pub from: Vec<(bool, Option<usize>)>,
+    pub sub: Rc<SubPlan>,
+}
 
 /// What `PROFILE` measured, keyed by the address of an [`crate::plan::Operator`] or
 /// [`crate::plan::Step`] (the plan outlives the run, so addresses are stable).
@@ -199,6 +234,7 @@ impl<'s> Executor<'s> {
             touched_rels: None,
             argument: None,
             subplans: RefCell::default(),
+            subshapes: RefCell::default(),
             regexes: RefCell::default(),
             import_dir: None,
             csv_urls: None,

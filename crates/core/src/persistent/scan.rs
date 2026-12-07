@@ -1,6 +1,9 @@
 //! Batched scans, the shared page cache and its locking, and adjacency walks.
 
 use std::cell::UnsafeCell;
+use std::sync::Mutex;
+
+use pager::Page;
 
 use super::*;
 
@@ -88,6 +91,9 @@ pub(super) struct Shared {
     pager: UnsafeCell<Pager>,
     /// Snapshot readers waiting for the lock.
     pub(super) waiting: AtomicUsize,
+    /// Pages readers read from their data files on a miss, to be cached together: each
+    /// with the pager's [`Pager::disk_writes`] when it was read.
+    pub(super) missed: Mutex<Vec<(PageKey, Page, u64)>>,
 }
 
 // SAFETY: the pager is only reached through `SharedGuard` (with a stripe held shared,
@@ -105,6 +111,7 @@ impl Shared {
             stripes: std::array::from_fn(|_| Stripe(RwLock::new(()))),
             pager: UnsafeCell::new(pager),
             waiting: AtomicUsize::new(0),
+            missed: Mutex::new(Vec::new()),
         }
     }
 
@@ -144,6 +151,28 @@ impl Shared {
             Err(TryLockError::WouldBlock) => self.waited(at, || s.read().unwrap_or_else(|e| e.into_inner())),
         };
         SharedGuard { shared: self, _guard: guard }
+    }
+
+    /// Keeps `page`, read from its data file after `writes` disk writes, to be cached;
+    /// returns whether enough pages wait to cache them now. A batch is an eighth of the
+    /// cache, at most 256 pages (2 MiB): the pages wait beside the cache, and each batch
+    /// costs every reader one wait for the exclusive lock.
+    fn missed(&self, key: PageKey, page: Page, writes: u64, capacity: usize) -> bool {
+        let mut missed = self.missed.lock().unwrap_or_else(|e| e.into_inner());
+        crate::accounting::exempt(|| missed.push((key, page, writes)));
+        missed.len() >= (capacity / 8).clamp(1, 256)
+    }
+
+    /// Caches the pages readers read on a miss, but not those a write to a data file may
+    /// have made out of date.
+    pub(super) fn cache_missed(&self, p: &mut Pager) -> Result<()> {
+        let missed = std::mem::take(&mut *self.missed.lock().unwrap_or_else(|e| e.into_inner()));
+        crate::accounting::exempt(|| {
+            for (key, page, writes) in missed {
+                p.load_read(key, Some((page, writes)))?;
+            }
+            Ok(())
+        })
     }
 
     /// Runs `lock` counted as a waiting snapshot reader if `at` is set.
@@ -217,9 +246,12 @@ impl std::ops::DerefMut for ExclusiveGuard<'_> {
 /// Reads pages of a [`Shared`] cache as of version `at` (`None` = the current state,
 /// including the open transaction's changes), holding the cache shared until dropped.
 ///
-/// A cache hit is read under the shared lock. A miss releases it, loads the page with
-/// the lock held exclusively, and goes back to shared by downgrading, so the page cannot
-/// be evicted before it is read. Reads made at a version stay consistent across the
+/// A cache hit is read under the shared lock. So is a miss: the page's data file holds
+/// its current image (a change not yet written to it keeps the page cached), and while
+/// the lock is held shared, nothing can cache the page or write to a data file. The page
+/// is read from the file and kept to be cached later, with other misses: caching needs
+/// the lock exclusively, which stalls every reader, so it is taken once per batch of
+/// misses rather than once per miss. Reads made at a version stay consistent across the
 /// release: a page a commit changes in between keeps its old image for registered
 /// snapshots, and the current state only changes under the store's writer, which is not
 /// reading at the same time.
@@ -247,12 +279,17 @@ impl PageRead for PageReader<'_> {
             self.guard = Some(guard);
             return Ok(r);
         }
+        let writes = guard.disk_writes();
+        let page = crate::accounting::exempt(|| guard.read_disk(key))?;
+        let r = f(&page);
+        if !shared.missed(key, page, writes, guard.capacity()) {
+            self.guard = Some(guard);
+            return Ok(r);
+        }
         drop(guard);
         let mut w = shared.waited(at, || shared.exclusive());
-        w.load(key)?;
-        let guard = w.downgrade();
-        let r = f(guard.cached(key, at).expect("loaded above, and not evicted since"));
-        self.guard = Some(guard);
+        shared.cache_missed(&mut w)?;
+        self.guard = Some(w.downgrade());
         Ok(r)
     }
 }
@@ -284,11 +321,8 @@ pub(super) fn record_scan(file: u8, size: usize, count: u64) -> impl FnMut(&mut 
 /// Nodes carrying a label, in id order, from the label index.
 pub(super) fn label_scan(root: u64, label: Token) -> impl FnMut(&mut PageReader, &mut Vec<u64>) -> Result<bool> {
     let mut cursor = btree::Cursor::new(root, &label.to_be_bytes());
-    let mut keys = Vec::new();
     move |p, out| {
-        keys.clear();
-        cursor.next_batch(p, SCAN_BATCH, &mut keys)?;
-        out.extend(keys.iter().map(|k| label_key_node(k)));
+        cursor.next_batch(p, SCAN_BATCH, |k| out.push(label_key_node(k)))?;
         Ok(!cursor.done())
     }
 }

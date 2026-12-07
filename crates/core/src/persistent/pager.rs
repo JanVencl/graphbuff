@@ -34,13 +34,15 @@
 //! moves its before-images into `history` while any snapshot is registered; they are
 //! dropped once no registered snapshot is old enough to need them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::codec::frame;
+use crate::codec::{FRAME_HEADER, frame_in_place};
+use crate::idhash::IdMap;
 use crate::{Error, Result};
 
 pub(crate) const PAGE_SIZE: usize = 8192;
@@ -56,7 +58,7 @@ pub(crate) struct PageKey {
     pub page: u64,
 }
 
-type Page = Box<[u8]>;
+pub(crate) type Page = Box<[u8]>;
 
 struct Frame {
     data: Page,
@@ -93,7 +95,7 @@ pub(crate) struct DataFile {
 
 pub(crate) struct Pager {
     files: Vec<DataFile>,
-    frames: HashMap<PageKey, Frame>,
+    frames: IdMap<PageKey, Frame>,
     /// Unpinned frames by their `lru_key`. The first entry whose frame was not used
     /// since it was put in the list is the next eviction victim.
     lru: BTreeMap<u64, PageKey>,
@@ -103,14 +105,15 @@ pub(crate) struct Pager {
     /// The most pages one transaction may change (at most [`MAX_LOGGED_PAGES`]).
     pub max_tx_pages: usize,
     /// Before-images (and dirty flags) of the pages the open transaction changed.
-    undo: Option<HashMap<PageKey, (Page, bool)>>,
+    undo: Option<IdMap<PageKey, (Page, bool)>>,
     /// Commits so far (in this process).
     version: u64,
     /// Older images of pages: `(until, image)` is the page as of every version below
     /// `until`, back to the previous entry's `until`. Entries are in `until` order.
-    history: HashMap<PageKey, Vec<(u64, Page)>>,
-    /// Registered snapshot versions, with the number of snapshots at each.
-    snapshots: BTreeMap<u64, usize>,
+    history: IdMap<PageKey, Vec<(u64, Page)>>,
+    /// Registered snapshot versions, with the number of snapshots at each. Behind its own
+    /// lock, so that snapshots begin and end holding the pager shared.
+    snapshots: Mutex<BTreeMap<u64, usize>>,
     wal: File,
     wal_path: PathBuf,
     wal_len: u64,
@@ -118,6 +121,9 @@ pub(crate) struct Pager {
     wal_unsynced: bool,
     /// Set when a failed log write could not be undone; the store then refuses writes.
     pub poisoned: Option<String>,
+    /// Pages written to data files so far: a page read from one while this was unchanged
+    /// is still its current image (see [`Pager::load_read`]).
+    disk_writes: u64,
 }
 
 /// The error for a transaction that wants to change more than `pages` pages.
@@ -128,6 +134,46 @@ fn too_large(pages: usize) -> Error {
          storage, its size cap; split the work into smaller transactions, or raise the \
          database's maxTransactionBytes"
     ))
+}
+
+/// Records a use of `f` on the cache's `clock`. A page used among the last eighth of the
+/// cache's accesses is recent enough: taking a new tick again would cost more than the
+/// order is worth.
+fn touch(clock: &AtomicU64, capacity: usize, f: &Frame) {
+    let now = clock.load(Ordering::Relaxed);
+    let used = f.used.load(Ordering::Relaxed);
+    if used == 0 || now.saturating_sub(used) >= (capacity / 8) as u64 {
+        f.used.fetch_max(clock.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+    }
+}
+
+/// Writes page `key` to its data file `df`.
+fn write_page(df: &mut DataFile, key: PageKey, data: &[u8]) -> Result<()> {
+    df.file
+        .seek(SeekFrom::Start(key.page * PAGE_SIZE as u64))
+        .and_then(|_| df.file.write_all(data))
+        .map_err(io(&df.path, "writing"))?;
+    df.unsynced = true;
+    Ok(())
+}
+
+/// Reads from `file` at `offset`, without using (or moving, on Unix) its position, so
+/// that threads can read the same file at once.
+#[cfg(unix)]
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(file, buf, offset)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_at(mut file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    // No positional reads here: platforms without them have no threads to race.
+    file.seek(SeekFrom::Start(offset))?;
+    std::io::Read::read(&mut file, buf)
 }
 
 fn io(path: &std::path::Path, what: &str) -> impl FnOnce(std::io::Error) -> Error {
@@ -146,20 +192,21 @@ impl Pager {
     ) -> Pager {
         Pager {
             files,
-            frames: HashMap::new(),
+            frames: IdMap::default(),
             lru: BTreeMap::new(),
             clock: AtomicU64::new(0),
             capacity: ((cache_bytes / PAGE_SIZE as u64) as usize).max(16),
             max_tx_pages: max_tx_pages.clamp(1, MAX_LOGGED_PAGES),
             undo: None,
             version: 0,
-            history: HashMap::new(),
-            snapshots: BTreeMap::new(),
+            history: IdMap::default(),
+            snapshots: Mutex::new(BTreeMap::new()),
             wal,
             wal_path,
             wal_len,
             wal_unsynced: false,
             poisoned: None,
+            disk_writes: 0,
         }
     }
 
@@ -177,15 +224,15 @@ impl Pager {
 
     // ---- disk -----------------------------------------------------------------------
 
-    fn read_disk(&mut self, key: PageKey) -> Result<Page> {
-        let df = &mut self.files[key.file as usize];
+    /// Reads page `key` from its data file. The read is positional, so readers holding
+    /// the cache shared can make it (see [`Pager::load_read`]).
+    pub fn read_disk(&self, key: PageKey) -> Result<Page> {
+        let df = &self.files[key.file as usize];
         let mut buf = vec![0u8; PAGE_SIZE].into_boxed_slice();
-        df.file
-            .seek(SeekFrom::Start(key.page * PAGE_SIZE as u64))
-            .map_err(io(&df.path, "seeking in"))?;
+        let start = key.page * PAGE_SIZE as u64;
         let mut filled = 0;
         while filled < PAGE_SIZE {
-            match df.file.read(&mut buf[filled..]) {
+            match read_at(&df.file, &mut buf[filled..], start + filled as u64) {
                 Ok(0) => break, // past the end of the file: the rest reads as zeros
                 Ok(n) => filled += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -195,20 +242,26 @@ impl Pager {
         Ok(buf)
     }
 
+    /// Pages written to data files so far.
+    pub fn disk_writes(&self) -> u64 {
+        self.disk_writes
+    }
+
     /// Writes a page straight to its data file. The log must already hold it.
     pub fn write_disk(&mut self, key: PageKey, data: &[u8]) -> Result<()> {
+        self.before_disk_write()?;
+        write_page(&mut self.files[key.file as usize], key, data)
+    }
+
+    /// Makes the log durable before a page reaches a data file, and counts the write.
+    fn before_disk_write(&mut self) -> Result<()> {
+        self.disk_writes += 1;
         if self.wal_unsynced {
             self.wal
                 .sync_data()
                 .map_err(io(&self.wal_path, "syncing"))?;
             self.wal_unsynced = false;
         }
-        let df = &mut self.files[key.file as usize];
-        df.file
-            .seek(SeekFrom::Start(key.page * PAGE_SIZE as u64))
-            .and_then(|_| df.file.write_all(data))
-            .map_err(io(&df.path, "writing"))?;
-        df.unsynced = true;
         Ok(())
     }
 
@@ -229,14 +282,9 @@ impl Pager {
         self.clock.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// Records a use of `f`. A page used among the last eighth of the cache's accesses is
-    /// recent enough: taking a new tick again would cost more than the order is worth.
+    /// Records a use of `f`.
     fn touch(&self, f: &Frame) {
-        let now = self.clock.load(Ordering::Relaxed);
-        let used = f.used.load(Ordering::Relaxed);
-        if used == 0 || now.saturating_sub(used) >= (self.capacity / 8) as u64 {
-            f.used.fetch_max(self.next_tick(), Ordering::Relaxed);
-        }
+        touch(&self.clock, self.capacity, f);
     }
 
     /// Evicts least recently used unpinned frames until at most `limit` remain.
@@ -258,8 +306,9 @@ impl Pager {
                 continue;
             }
             if frame.dirty {
-                let data = frame.data.clone();
-                self.write_disk(victim, &data)?;
+                self.before_disk_write()?;
+                let frame = &self.frames[&victim];
+                write_page(&mut self.files[victim.file as usize], victim, &frame.data)?;
             }
             self.lru.remove(&tick);
             self.frames.remove(&victim);
@@ -269,11 +318,31 @@ impl Pager {
 
     /// Brings page `key` into the cache (if it is not there) and records the use.
     pub fn load(&mut self, key: PageKey) -> Result<()> {
+        self.load_read(key, None)
+    }
+
+    /// [`load`](Self::load), given the page as read from its data file while
+    /// [`disk_writes`](Self::disk_writes) was `.1`, which is used unless a page has been
+    /// written to a data file since. Allocate the image with memory accounting exempted
+    /// (see [`crate::accounting::exempt`]), as the cache's pages are.
+    pub fn load_read(&mut self, key: PageKey, read: Option<(Page, u64)>) -> Result<()> {
+        self.load_frame(key, read).map(|_| ())
+    }
+
+    /// [`load_read`](Self::load_read), returning the page's frame.
+    fn load_frame(&mut self, key: PageKey, read: Option<(Page, u64)>) -> Result<&Frame> {
+        // The cache is shared by every query: not the memory of the one that fills it.
+        let read = crate::accounting::exempt(|| {
+            read.filter(|(_, writes)| *writes == self.disk_writes && !self.frames.contains_key(&key))
+                .map(|(page, _)| page)
+        });
         if !self.frames.contains_key(&key) {
-            // The cache is shared by every query: not the memory of the one that fills it.
             crate::accounting::exempt(|| -> Result<()> {
                 self.evict_to(self.capacity - 1)?;
-                let data = self.read_disk(key)?;
+                let data = match read {
+                    Some(page) => page,
+                    None => self.read_disk(key)?,
+                };
                 self.frames.insert(
                     key,
                     Frame {
@@ -287,8 +356,8 @@ impl Pager {
                 Ok(())
             })?;
         }
-        self.touch(&self.frames[&key]);
         let f = self.frames.get_mut(&key).expect("loaded above");
+        touch(&self.clock, self.capacity, f);
         let used = *f.used.get_mut();
         if !f.pinned && used != f.lru_key {
             if f.lru_key != 0 {
@@ -297,14 +366,13 @@ impl Pager {
             f.lru_key = used;
             self.lru.insert(used, key);
         }
-        Ok(())
+        Ok(f)
     }
 
     /// Runs `f` on the current contents of a page (including the open transaction's
     /// changes).
     pub fn read<R>(&mut self, key: PageKey, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
-        self.load(key)?;
-        Ok(f(&self.frames[&key].data))
+        Ok(f(&self.load_frame(key, None)?.data))
     }
 
     /// The image of page `key` as of version `at` that differs from the cached page: the
@@ -358,22 +426,32 @@ impl Pager {
 
     // ---- versions ---------------------------------------------------------------------
 
-    /// Registers a snapshot of the last committed state; returns its version.
-    pub fn register(&mut self) -> u64 {
-        *self.snapshots.entry(self.version).or_default() += 1;
+    /// Registers a snapshot of the last committed state; returns its version. Holding
+    /// the pager shared is enough: commits, which make versions, hold it exclusively.
+    pub fn register(&self) -> u64 {
+        *self.snapshots().entry(self.version).or_default() += 1;
         self.version
     }
 
-    /// Ends a snapshot taken with [`register`](Self::register), dropping the page images
-    /// no remaining snapshot needs.
-    pub fn unregister(&mut self, version: u64) {
-        if let Some(n) = self.snapshots.get_mut(&version) {
+    /// Ends a snapshot taken with [`register`](Self::register). Returns whether page
+    /// images may now be dropped, with [`prune_history`](Self::prune_history): only when
+    /// the oldest snapshot ended, as images are dropped once it no longer needs them.
+    pub fn unregister(&self, version: u64) -> bool {
+        let mut snapshots = self.snapshots();
+        let before = snapshots.keys().next().copied();
+        if let Some(n) = snapshots.get_mut(&version) {
             *n -= 1;
             if *n == 0 {
-                self.snapshots.remove(&version);
+                snapshots.remove(&version);
             }
         }
-        match self.snapshots.keys().next().copied() {
+        snapshots.keys().next().copied() != before && !self.history.is_empty()
+    }
+
+    /// Drops the page images no registered snapshot needs.
+    pub fn prune_history(&mut self) {
+        let oldest = self.snapshots().keys().next().copied();
+        match oldest {
             None => self.history.clear(),
             // A snapshot at `oldest` needs the entries with `until > oldest`.
             Some(oldest) => self.history.retain(|_, h| {
@@ -381,6 +459,10 @@ impl Pager {
                 !h.is_empty()
             }),
         }
+    }
+
+    fn snapshots(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, usize>> {
+        self.snapshots.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Page images kept for snapshots.
@@ -426,7 +508,7 @@ impl Pager {
     // ---- transactions -----------------------------------------------------------------
 
     pub fn begin(&mut self) {
-        self.undo = Some(HashMap::new());
+        self.undo = Some(IdMap::default());
     }
 
     pub fn rollback(&mut self) {
@@ -463,20 +545,22 @@ impl Pager {
             .unwrap_or_default();
         keys.sort_unstable();
 
-        let mut payload = Vec::with_capacity(header.len() + 8 + keys.len() * (9 + PAGE_SIZE));
-        payload.extend_from_slice(header);
-        payload.extend_from_slice(&(keys.len() as u64).to_le_bytes());
+        // The record is built behind room for its header, which is filled in last.
+        let mut frame = Vec::with_capacity(FRAME_HEADER + header.len() + 8 + keys.len() * (9 + PAGE_SIZE));
+        frame.resize(FRAME_HEADER, 0);
+        frame.extend_from_slice(header);
+        frame.extend_from_slice(&(keys.len() as u64).to_le_bytes());
         for k in &keys {
-            payload.push(k.file);
-            payload.extend_from_slice(&k.page.to_le_bytes());
-            payload.extend_from_slice(&self.frames[k].data);
+            frame.push(k.file);
+            frame.extend_from_slice(&k.page.to_le_bytes());
+            frame.extend_from_slice(&self.frames[k].data);
         }
-        let Some(frame) = frame(&payload) else {
+        if !frame_in_place(&mut frame) {
             self.rollback();
             return Err(Error::TransactionTooLarge(
                 "the transaction is too large for one log record; split the work into smaller transactions".into(),
             ));
-        };
+        }
 
         let start = self.wal_len;
         let written = self
@@ -490,7 +574,7 @@ impl Pager {
                 self.wal_unsynced |= !sync;
                 self.version += 1;
                 let undo = self.undo.take().unwrap_or_default();
-                if !self.snapshots.is_empty() {
+                if !self.snapshots().is_empty() {
                     // Registered snapshots still read the replaced images.
                     for (k, (img, _)) in undo {
                         self.history.entry(k).or_default().push((self.version, img));
@@ -526,9 +610,10 @@ impl Pager {
             .collect();
         dirty.sort_unstable();
         for k in dirty {
-            let data = self.frames[&k].data.clone();
-            self.write_disk(k, &data)?;
-            self.frames.get_mut(&k).expect("listed above").dirty = false;
+            self.before_disk_write()?;
+            let f = self.frames.get_mut(&k).expect("listed above");
+            write_page(&mut self.files[k.file as usize], k, &f.data)?;
+            f.dirty = false;
         }
         self.sync_files()
     }

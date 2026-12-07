@@ -190,9 +190,10 @@ impl<'a> Stream<'a> for DistinctStream<'a> {
                 return Ok(None);
             };
             let k = self.input.scope().len();
+            // A key is copied only when it is new: repeats are looked up in place.
             let out: Vec<Row> = batch
                 .into_iter()
-                .filter(|r| self.seen.insert(r[..k].to_vec()))
+                .filter(|r| !self.seen.contains(&r[..k]) && self.seen.insert(r[..k].to_vec()))
                 .collect();
             if !out.is_empty() {
                 return Ok(Some(out));

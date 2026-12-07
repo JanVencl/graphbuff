@@ -8,11 +8,12 @@ use super::*;
 pub(super) struct JoinCache(Rc<RefCell<HashMap<usize, Rc<Built>>>>);
 
 /// A materialized build side: its rows (full width, only its own columns set), each row's
-/// key values, and the rows by normalized key.
+/// key values, and the rows grouped by normalized key. Without keys, all rows are one group.
 pub(super) struct Built {
     rows: Vec<Row>,
     keys: Vec<Vec<Value>>,
-    index: HashMap<Vec<Value>, Vec<usize>>,
+    index: HashMap<Vec<Value>, usize>,
+    groups: Vec<Vec<usize>>,
 }
 
 /// A hash key under which Cypher-equal values meet: integral floats become integers
@@ -54,7 +55,10 @@ pub(super) struct JoinStep<'a> {
     pub(super) built: Option<Rc<Built>>,
     pub(super) row: Row,
     pub(super) left_keys: Vec<Value>,
-    pub(super) cands: Vec<usize>,
+    /// The relationships the current row holds (none may repeat on the build side).
+    pub(super) used: Vec<RelId>,
+    /// The group of build rows the current row may join, and the next one to try.
+    pub(super) group: Option<usize>,
     pub(super) pos: usize,
 }
 
@@ -74,7 +78,8 @@ impl<'a> JoinStep<'a> {
             rows.extend(batch);
         }
         let mut keys = Vec::with_capacity(rows.len());
-        let mut index: HashMap<Vec<Value>, Vec<usize>> = HashMap::new();
+        let mut index: HashMap<Vec<Value>, usize> = HashMap::new();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
         for (i, row) in rows.iter().enumerate() {
             let env = Env::new(&self.scope, row);
             let k = self
@@ -82,10 +87,14 @@ impl<'a> JoinStep<'a> {
                 .iter()
                 .map(|(_, r)| ex.eval(r, &env))
                 .collect::<Result<Vec<_>>>()?;
-            index.entry(k.iter().map(hash_key).collect()).or_default().push(i);
+            let g = *index.entry(k.iter().map(hash_key).collect()).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups[g].push(i);
             keys.push(k);
         }
-        let built = Rc::new(Built { rows, keys, index });
+        let built = Rc::new(Built { rows, keys, index, groups });
         self.cache.0.borrow_mut().insert(self.id, Rc::clone(&built));
         Ok(built)
     }
@@ -108,23 +117,28 @@ impl<'a> Expander<'a> for JoinStep<'a> {
             .iter()
             .map(|(l, _)| ex.eval(l, &env))
             .collect::<Result<Vec<_>>>()?;
-        self.cands = if self.keys.is_empty() {
-            (0..built.rows.len()).collect()
+        // Without keys every build row is in the one group, under the empty key.
+        self.group = if self.keys.is_empty() {
+            (!built.groups.is_empty()).then_some(0)
         } else {
             let k: Vec<Value> = self.left_keys.iter().map(hash_key).collect();
-            built.index.get(&k).cloned().unwrap_or_default()
+            built.index.get(&k).copied()
         };
         self.pos = 0;
+        self.used.clear();
+        self.used.extend(self.left_rels.iter().flat_map(|&i| rels_in(&row[i])));
         self.row = row;
         Ok(())
     }
 
     fn next_row(&mut self, ex: &'a Executor<'_>) -> Result<Option<Row>> {
         let built = self.built.as_ref().expect("built in begin");
-        let used: Vec<RelId> = self.left_rels.iter().flat_map(|&i| rels_in(&self.row[i])).collect();
-        while self.pos < self.cands.len() {
+        let Some(group) = self.group.map(|g| &built.groups[g]) else {
+            return Ok(None);
+        };
+        while self.pos < group.len() {
             ex.check_interrupt()?;
-            let i = self.cands[self.pos];
+            let i = group[self.pos];
             self.pos += 1;
             let equal = self
                 .left_keys
@@ -139,7 +153,7 @@ impl<'a> Expander<'a> for JoinStep<'a> {
                 .right_rels
                 .iter()
                 .flat_map(|&s| rels_in(&right[s]))
-                .any(|r| used.contains(&r))
+                .any(|r| self.used.contains(&r))
             {
                 continue; // a relationship may appear only once in a MATCH
             }

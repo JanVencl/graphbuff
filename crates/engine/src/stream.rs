@@ -445,6 +445,10 @@ fn bound_node(v: &Value, var: &str) -> Result<Option<NodeId>> {
 }
 
 /// Whether the property map `expected` (evaluated in the row) matches `get`.
+///
+/// This runs for every candidate entity. A pattern's `{key: value}` map is not built:
+/// literal values are compared where they stand, and only the others are evaluated
+/// (all of them, before any comparison, so an error is not hidden by a mismatch).
 fn props_ok(
     ex: &Executor<'_>,
     expected: &Option<Expr>,
@@ -455,10 +459,32 @@ fn props_ok(
     let Some(expr) = expected else {
         return Ok(true);
     };
-    let map = ex.eval_map(expr, &Env::new(scope, row))?;
-    for (k, v) in &map {
-        let actual = get(k)?.unwrap_or_default();
-        if cypher_eq(&actual, v) != Some(true) {
+    let Expr::Map(items) = expr else {
+        let map = ex.eval_map(expr, &Env::new(scope, row))?;
+        for (k, v) in &map {
+            if cypher_eq(&get(k)?.unwrap_or_default(), v) != Some(true) {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    };
+    let env = Env::new(scope, row);
+    let computed = items
+        .iter()
+        .filter(|(_, v)| !matches!(v, Expr::Literal(_)))
+        .map(|(_, v)| ex.eval(v, &env))
+        .collect::<Result<Vec<_>>>()?;
+    let mut computed = computed.iter();
+    for (i, (k, v)) in items.iter().enumerate() {
+        let expected = match v {
+            Expr::Literal(v) => v,
+            _ => computed.next().expect("evaluated above"),
+        };
+        // A key given twice takes its last value, as in a map.
+        if items[i + 1..].iter().any(|(later, _)| later == k) {
+            continue;
+        }
+        if cypher_eq(&get(k)?.unwrap_or_default(), expected) != Some(true) {
             return Ok(false);
         }
     }
@@ -476,6 +502,22 @@ fn node_ok(
     scope: &Scope,
     row: &[Value],
 ) -> Result<bool> {
+    node_ok_having(ex, id, np, var, bound, scope, row, None)
+}
+
+/// [`node_ok`] for a node known to have label `known` (it was found by it), which is
+/// then not checked again.
+#[allow(clippy::too_many_arguments)]
+fn node_ok_having(
+    ex: &Executor<'_>,
+    id: NodeId,
+    np: &NodePattern,
+    var: &str,
+    bound: Option<usize>,
+    scope: &Scope,
+    row: &[Value],
+    known: Option<&str>,
+) -> Result<bool> {
     if let Some(i) = bound
         && bound_node(&row[i], var)? != Some(id)
     {
@@ -483,7 +525,7 @@ fn node_ok(
     }
     let store = ex.store();
     for l in &np.labels {
-        if !store.node_has_label(id, l)? {
+        if known != Some(l.as_str()) && !store.node_has_label(id, l)? {
             return Ok(false);
         }
     }

@@ -21,7 +21,7 @@
 //! connection closes.
 
 use std::collections::BTreeMap;
-use std::io::{self, BufWriter, ErrorKind, Read, Write};
+use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::net::SocketAddr;
 
 use crate::net::Stream;

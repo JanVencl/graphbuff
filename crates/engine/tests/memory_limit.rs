@@ -56,7 +56,15 @@ fn counting_is_on() {
     // Exempt allocations are not counted.
     let kept = accounting::exempt(|| vec![0u8; 10 << 20]);
     assert!(accounting::thread_bytes() - before < 1 << 20);
-    drop(kept);
+    // Nested too: what an inner call frees (a cache evicting a page to load another)
+    // counts once, as exempt.
+    let other = accounting::exempt(|| {
+        accounting::exempt(|| drop(kept));
+        vec![0u8; 10 << 20]
+    });
+    assert!((accounting::thread_bytes() - before).abs() < 1 << 20);
+    accounting::exempt(|| drop(other));
+    assert!((accounting::thread_bytes() - before).abs() < 1 << 20);
 }
 
 #[test]

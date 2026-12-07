@@ -515,3 +515,72 @@ fn transaction_size_cap() {
     create_padded(&mut g, 5000).unwrap();
     assert_eq!(g.node_count(), 10_100);
 }
+
+#[test]
+fn labels_and_properties_read_from_small_and_large_blobs() {
+    let dir = Dir::new("blobs");
+    let mut g = PersistentGraph::open(PersistentOptions::new(&dir.0)).unwrap();
+    // One blob fits a block, the others span two and many.
+    let labels: Vec<String> = ["A", "B", "C"].map(String::from).to_vec();
+    let mut ids = Vec::new();
+    for len in [1, 150, 5000] {
+        let mut p = props("s", Value::string("x".repeat(len)));
+        p.insert("i".into(), Value::Int(len as i64));
+        ids.push(g.create_node(&labels, p.clone()).unwrap());
+        let r = g.create_relationship(ids[0], *ids.last().unwrap(), "T", p).unwrap();
+        assert_eq!(g.relationship_property(r, "s").unwrap(), Some(Value::string("x".repeat(len))));
+        assert_eq!(g.relationship_properties(r).unwrap().len(), 2);
+    }
+    let bare = g.create_node(&[], none()).unwrap();
+    for (&n, len) in ids.iter().zip([1, 150, 5000]) {
+        assert_eq!(g.node_labels(n).unwrap(), labels);
+        assert!(g.node_has_label(n, "B").unwrap());
+        assert!(!g.node_has_label(n, "Z").unwrap());
+        assert_eq!(g.node_property(n, "i").unwrap(), Some(Value::Int(len)));
+        assert_eq!(g.node_property(n, "s").unwrap(), Some(Value::string("x".repeat(len as usize))));
+        assert_eq!(g.node_property(n, "none").unwrap(), None);
+        assert_eq!(g.node_properties(n).unwrap().len(), 2);
+    }
+    assert!(g.node_labels(bare).unwrap().is_empty());
+    assert!(!g.node_has_label(bare, "A").unwrap());
+    assert_eq!(g.node_property(bare, "i").unwrap(), None);
+}
+
+#[test]
+fn a_page_read_on_a_miss_is_not_cached_after_a_newer_image_was_written() {
+    let dir = Dir::new("missed");
+    // 32 pages: a reader's miss waits beside the cache until 4 have been read.
+    let mut g = PersistentGraph::open(PersistentOptions::new(&dir.0).cache_bytes(32 * 8192)).unwrap();
+    g.begin().unwrap();
+    let mut ids = Vec::new();
+    for i in 0..3000 {
+        ids.push(g.create_node(&[], props("pad", Value::string(format!("{i:0>200}")))).unwrap());
+    }
+    g.commit().unwrap();
+    g.lock_pager().flush_all().unwrap();
+    let n = ids[0];
+    let (page, _) = locate(NODES, n.0, NODE_REC);
+    // Push the node's page out of the cache.
+    let blob_pages = (0..200u64).map(|p| PageKey { file: BLOBS, page: p });
+    for k in blob_pages.clone().take(64) {
+        g.lock_pager().read(k, |_| ()).unwrap();
+    }
+
+    // A snapshot reader misses the page and keeps its image to cache later.
+    let snap = g.persistent_snapshot();
+    PageReader::new(&g.pager, Some(snap.at)).read(page, |_| ()).unwrap();
+    assert!(!g.pager.missed.lock().unwrap().is_empty());
+
+    // The store changes the page, writes it to its file and evicts it.
+    let m = g.create_node(&[], none()).unwrap();
+    g.create_relationship(n, m, "R", none()).unwrap();
+    g.lock_pager().flush_all().unwrap();
+    for k in blob_pages.skip(64).take(64) {
+        g.lock_pager().read(k, |_| ()).unwrap();
+    }
+
+    // Caching the reader's older image now would bring back the page as it was.
+    g.pager.cache_missed(&mut g.lock_pager()).unwrap();
+    assert_eq!(g.degree(n, Direction::Outgoing, &[]).unwrap(), 1);
+    assert_eq!(snap.degree(n, Direction::Outgoing, &[]).unwrap(), 0);
+}

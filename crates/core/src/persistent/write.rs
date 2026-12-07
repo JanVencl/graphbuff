@@ -693,9 +693,8 @@ impl Tx<'_> {
         let mut batch = Vec::new();
         while !cursor.done() {
             batch.clear();
-            cursor.next_batch(self.p, SCAN_BATCH, &mut batch)?;
-            for k in &batch {
-                let id = label_key_node(k);
+            cursor.next_batch(self.p, SCAN_BATCH, |k| batch.push(label_key_node(k)))?;
+            for &id in &batch {
                 let Some(rec) = self.rd().node(NodeId(id))? else {
                     return Err(corrupt(format!("label index lists missing node {id}")));
                 };
@@ -708,33 +707,24 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Whether index `i` holds an entry whose key starts with `value_key`.
-    pub(super) fn index_has_value(&mut self, i: usize, value_key: &[u8]) -> Result<bool> {
-        let mut cursor = btree::Cursor::new(self.m.indexes[i].root, value_key);
-        let mut found = Vec::new();
-        cursor.next_batch(self.p, 1, &mut found)?;
-        Ok(!found.is_empty())
-    }
-
     /// Adds an entry key (value key + entity id) to index `i`, keeping its counts.
     pub(super) fn index_add(&mut self, i: usize, key: &[u8]) -> Result<()> {
-        let value = &key[..key.len() - 8];
-        let new_value = !self.index_has_value(i, value)?;
         let m = &mut *self.m;
-        if btree::insert(self.p, &mut m.index_pages, &mut m.indexes[i].root, key)? {
+        let change = btree::insert_sharing(self.p, &mut m.index_pages, &mut m.indexes[i].root, key, key.len() - 8)?;
+        if change.changed {
             m.indexes[i].entries += 1;
-            m.indexes[i].distinct += u64::from(new_value);
+            m.indexes[i].distinct += u64::from(!change.shared);
         }
         Ok(())
     }
 
     /// Removes an entry key from index `i`, keeping its counts.
     pub(super) fn index_remove(&mut self, i: usize, key: &[u8]) -> Result<()> {
-        if btree::remove(self.p, self.m.indexes[i].root, key)? {
+        let change = btree::remove_sharing(self.p, self.m.indexes[i].root, key, key.len() - 8)?;
+        if change.changed {
             let ix = &mut self.m.indexes[i];
             ix.entries = ix.entries.saturating_sub(1);
-            if !self.index_has_value(i, &key[..key.len() - 8])? {
-                let ix = &mut self.m.indexes[i];
+            if !change.shared {
                 ix.distinct = ix.distinct.saturating_sub(1);
             }
         }

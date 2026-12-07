@@ -407,6 +407,25 @@ impl Executor<'_> {
         Ok(())
     }
 
+    /// The number of rows a read-only subquery `plan` returns from the start row `row`
+    /// (scope `scope`), counted as they stream unless parts of a `UNION` must be merged.
+    pub(crate) fn count_subquery(&self, plan: &QueryPlan, scope: &Scope, row: &Row) -> Result<usize> {
+        if plan.parts.len() > 1 {
+            return Ok(self.stream_subquery(plan, scope, row, usize::MAX)?.1.len());
+        }
+        let mut count = 0;
+        for part in &plan.parts {
+            let PartPlan::Pipeline { root, returns: true } = part else {
+                continue;
+            };
+            let mut stream = crate::stream::build(self, root, Frame::new(scope.clone(), vec![row.clone()]))?;
+            while let Some(batch) = stream.next(self, crate::stream::BATCH)? {
+                count += batch.len();
+            }
+        }
+        Ok(count)
+    }
+
     /// Runs a read-only subquery `plan` from the start row `row` (scope `scope`), and
     /// returns its columns and at most about `cap` of its rows.
     pub(crate) fn stream_subquery(&self, plan: &QueryPlan, scope: &Scope, row: &Row, cap: usize) -> Result<(Vec<String>, Vec<Row>)> {

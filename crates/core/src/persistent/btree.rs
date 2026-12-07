@@ -15,6 +15,13 @@
 //! ```
 //!
 //! In an internal node, key `i` is the smallest key reachable through child `i + 1`.
+//!
+//! Lookups, scans, insertions and removals work on the page bytes in place
+//! ([`NodeRef`]): one pass over the entries' lengths finds where each entry starts, and
+//! keys are then binary-searched and handed out as slices of the page. Only splitting a
+//! full page and the consistency check decode a page into an owned [`Node`].
+
+use std::cell::Cell;
 
 use super::pager::{PAGE_SIZE, PageKey, PageRead, Pager};
 use crate::{Error, Result};
@@ -23,6 +30,9 @@ pub(crate) const INDEX_FILE: u8 = 3;
 /// Longest key the tree accepts. Callers shorten longer keys (see `value_key`).
 pub(crate) const MAX_KEY: usize = 1024;
 const HEADER: usize = 11;
+/// The most entries a page can hold: each takes at least the two bytes of its key length.
+/// More in a page's count is corruption.
+const MAX_ENTRIES: usize = (PAGE_SIZE - HEADER) / 2;
 
 /// Page allocator of the index file. Page 0 is never used, so `0` means "no page".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,43 +84,6 @@ impl Node {
 
     fn size(&self) -> usize {
         HEADER + self.keys.iter().map(|k| self.entry_size(k)).sum::<usize>()
-    }
-
-    fn decode(page: u64, b: &[u8]) -> Result<Node> {
-        let leaf = match b[0] {
-            1 => true,
-            2 => false,
-            _ => return Err(corrupt(page, "unknown node kind")),
-        };
-        let count = u16::from_le_bytes([b[1], b[2]]) as usize;
-        let first = u64::from_le_bytes(b[3..11].try_into().unwrap());
-        let mut n = Node {
-            leaf,
-            next: if leaf { first } else { 0 },
-            keys: Vec::with_capacity(count),
-            children: if leaf { Vec::new() } else { vec![first] },
-        };
-        let mut pos = HEADER;
-        for _ in 0..count {
-            let klen = b
-                .get(pos..pos + 2)
-                .map(|s| u16::from_le_bytes([s[0], s[1]]) as usize)
-                .ok_or_else(|| corrupt(page, "entry past the end"))?;
-            pos += 2;
-            let key = b
-                .get(pos..pos + klen)
-                .ok_or_else(|| corrupt(page, "key past the end"))?;
-            n.keys.push(key.to_vec());
-            pos += klen;
-            if !leaf {
-                let c = b
-                    .get(pos..pos + 8)
-                    .ok_or_else(|| corrupt(page, "child past the end"))?;
-                n.children.push(u64::from_le_bytes(c.try_into().unwrap()));
-                pos += 8;
-            }
-        }
-        Ok(n)
     }
 
     fn encode(&self, b: &mut [u8]) {
@@ -174,8 +147,160 @@ impl Node {
     }
 }
 
+/// A tree page read in place: its header and where each of its entries starts.
+struct NodeRef<'a> {
+    b: &'a [u8],
+    leaf: bool,
+    /// The next leaf (leaves) or the first child (internal nodes).
+    first: u64,
+    /// The offset of each entry in `b`, then the end of the last entry.
+    offs: &'a [u16],
+}
+
+impl<'a> NodeRef<'a> {
+    /// Checks the layout of page `page` (contents `b`) and finds its entries, keeping
+    /// their offsets in `offs`.
+    fn parse(page: u64, b: &'a [u8], offs: &'a mut Vec<u16>) -> Result<NodeRef<'a>> {
+        debug_assert!(b.len() <= u16::MAX as usize);
+        let leaf = match b.first() {
+            Some(1) => true,
+            Some(2) => false,
+            _ => return Err(corrupt(page, "unknown node kind")),
+        };
+        if b.len() < HEADER {
+            return Err(corrupt(page, "entry past the end"));
+        }
+        let count = u16::from_le_bytes([b[1], b[2]]) as usize;
+        let first = u64::from_le_bytes(b[3..HEADER].try_into().unwrap());
+        if count > MAX_ENTRIES {
+            return Err(corrupt(page, "entry past the end"));
+        }
+        let child = if leaf { 0 } else { 8 };
+        let mut pos = HEADER;
+        offs.clear();
+        offs.reserve(count + 1);
+        for _ in 0..count {
+            let klen = b
+                .get(pos..pos + 2)
+                .map(|s| u16::from_le_bytes([s[0], s[1]]) as usize)
+                .ok_or_else(|| corrupt(page, "entry past the end"))?;
+            offs.push(pos as u16);
+            pos += 2 + klen;
+            if pos > b.len() {
+                return Err(corrupt(page, "key past the end"));
+            }
+            pos += child;
+            if pos > b.len() {
+                return Err(corrupt(page, "child past the end"));
+            }
+        }
+        offs.push(pos as u16);
+        Ok(NodeRef { b, leaf, first, offs })
+    }
+
+    fn count(&self) -> usize {
+        self.offs.len() - 1
+    }
+
+    /// The bytes the header and the entries take.
+    fn used(&self) -> usize {
+        self.offs[self.count()] as usize
+    }
+
+    /// The offset of entry `i` (`count()`: the end of the entries).
+    fn offset(&self, i: usize) -> usize {
+        self.offs[i] as usize
+    }
+
+    /// The key of the entry at offset `off`.
+    fn key_at(&self, off: u16) -> &'a [u8] {
+        let o = off as usize;
+        let len = u16::from_le_bytes([self.b[o], self.b[o + 1]]) as usize;
+        &self.b[o + 2..o + 2 + len]
+    }
+
+    fn key(&self, i: usize) -> &'a [u8] {
+        self.key_at(self.offs[i])
+    }
+
+    /// Child `i` (`0..=count()`) of an internal node: the first, or the one after key
+    /// `i - 1`, whose entry ends where entry `i` starts.
+    fn child(&self, i: usize) -> u64 {
+        if i == 0 {
+            return self.first;
+        }
+        let end = self.offset(i);
+        u64::from_le_bytes(self.b[end - 8..end].try_into().unwrap())
+    }
+
+    /// The number of keys `< key`: where `key` is or would go.
+    fn lower_bound(&self, key: &[u8]) -> usize {
+        self.offs[..self.count()].partition_point(|&o| self.key_at(o) < key)
+    }
+
+    /// The number of keys `<= key`: the child to descend into.
+    fn upper_bound(&self, key: &[u8]) -> usize {
+        self.offs[..self.count()].partition_point(|&o| self.key_at(o) <= key)
+    }
+
+    /// The position of `key`, or where it would go.
+    fn search(&self, key: &[u8]) -> std::result::Result<usize, usize> {
+        self.offs[..self.count()].binary_search_by(|&o| self.key_at(o).cmp(key))
+    }
+
+    fn to_node(&self) -> Node {
+        let count = self.count();
+        Node {
+            leaf: self.leaf,
+            next: if self.leaf { self.first } else { 0 },
+            keys: (0..count).map(|i| self.key(i).to_vec()).collect(),
+            children: if self.leaf {
+                Vec::new()
+            } else {
+                (0..=count).map(|i| self.child(i)).collect()
+            },
+        }
+    }
+}
+
+thread_local! {
+    /// Kept between reads for the entry offsets of the page read (see [`read_node`]).
+    static OFFSETS: Cell<Vec<u16>> = const { Cell::new(Vec::new()) };
+}
+
+/// Runs `f` on page `page`, read in place.
+fn read_node<R>(p: &mut impl PageRead, page: u64, f: impl FnOnce(&NodeRef) -> R) -> Result<R> {
+    // A read made by `f` finds the buffer taken and uses a new one.
+    let mut offs = OFFSETS.take();
+    let r = p.read(pk(page), |b| NodeRef::parse(page, b, &mut offs).map(|n| f(&n)));
+    OFFSETS.set(offs);
+    r?
+}
+
+/// Inserts an entry (`key`, followed by `child` in an internal node) at byte `at` of
+/// page `b`, which holds `count` entries ending at byte `used`. The entry must fit.
+fn put_entry(b: &mut [u8], at: usize, used: usize, count: usize, key: &[u8], child: Option<u64>) {
+    let len = 2 + key.len() + if child.is_some() { 8 } else { 0 };
+    debug_assert!(used + len <= PAGE_SIZE);
+    b.copy_within(at..used, at + len);
+    b[at..at + 2].copy_from_slice(&(key.len() as u16).to_le_bytes());
+    b[at + 2..at + 2 + key.len()].copy_from_slice(key);
+    if let Some(c) = child {
+        b[at + 2 + key.len()..at + len].copy_from_slice(&c.to_le_bytes());
+    }
+    b[1..3].copy_from_slice(&((count + 1) as u16).to_le_bytes());
+}
+
+/// Removes the entry at bytes `start..end` of page `b`, which holds `count` entries
+/// ending at byte `used`; the bytes freed at the end are zeroed.
+fn cut_entry(b: &mut [u8], start: usize, end: usize, used: usize, count: usize) {
+    b.copy_within(end..used, start);
+    b[used - (end - start)..used].fill(0);
+    b[1..3].copy_from_slice(&((count - 1) as u16).to_le_bytes());
+}
+
 fn read(p: &mut impl PageRead, page: u64) -> Result<Node> {
-    p.read(pk(page), |b| Node::decode(page, b))?
+    read_node(p, page, |n| n.to_node())
 }
 
 fn write(p: &mut Pager, page: u64, n: &Node) -> Result<()> {
@@ -203,21 +328,127 @@ fn release(p: &mut Pager, a: &mut PageAlloc, page: u64) -> Result<()> {
     Ok(())
 }
 
-/// Number of keys `<= key`: the child to descend into.
-fn child_index(keys: &[Vec<u8>], key: &[u8]) -> usize {
-    keys.partition_point(|k| k.as_slice() <= key)
+/// What an insertion or a removal did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Change {
+    /// The key was inserted (it was not in the tree), or removed (it was).
+    pub changed: bool,
+    /// Only if `changed`: another key in the tree starts with the prefix asked about.
+    pub shared: bool,
+}
+
+/// What is known of the keys on one side of a key being inserted or removed: whether
+/// the nearest one starts with the prefix asked about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    No,
+    Yes,
+    Unknown,
+}
+
+/// The prefix asked about on the way down to a leaf, and what the separators passed tell
+/// of the keys before and after the subtree reached. Keys starting with the prefix are
+/// contiguous, and the key changed is among them, so another one exists exactly when one
+/// of its two neighbours starts with it.
+struct Ask<'k> {
+    prefix: &'k [u8],
+    below: Side,
+    above: Side,
+    /// Found at the leaf; `None` when the neighbours do not tell.
+    answer: Option<bool>,
+}
+
+impl<'k> Ask<'k> {
+    fn new(prefix: &'k [u8]) -> Ask<'k> {
+        // Nothing lies outside the root.
+        Ask {
+            prefix,
+            below: Side::No,
+            above: Side::No,
+            answer: None,
+        }
+    }
+
+    /// Narrows to child `i` of internal node `n`.
+    fn descend(&mut self, n: &NodeRef, i: usize) {
+        if i > 0 {
+            // Every key before the child is below separator `i - 1`, which is at most the
+            // key changed, so at least the prefix unless it is below it.
+            self.below = if n.key(i - 1) < self.prefix {
+                Side::No
+            } else {
+                Side::Unknown
+            };
+        }
+        if i < n.count() {
+            // Every key after the child is at least separator `i`, which is above the key
+            // changed: past every key with the prefix unless it starts with it.
+            self.above = if n.key(i).starts_with(self.prefix) {
+                Side::Unknown
+            } else {
+                Side::No
+            };
+        }
+    }
+
+    /// Answers from the neighbours of the key in its leaf (`None` past the leaf's ends).
+    fn at_leaf(&mut self, before: Option<&[u8]>, after: Option<&[u8]>) {
+        let side = |k: Option<&[u8]>, outside: Side| match k {
+            Some(k) if k.starts_with(self.prefix) => Side::Yes,
+            Some(_) => Side::No,
+            None => outside,
+        };
+        self.answer = match (side(before, self.below), side(after, self.above)) {
+            (Side::Yes, _) | (_, Side::Yes) => Some(true),
+            (Side::No, Side::No) => Some(false),
+            _ => None,
+        };
+    }
+}
+
+/// Whether a key other than `except` starts with `prefix`.
+fn has_other(p: &mut impl PageRead, root: u64, prefix: &[u8], except: &[u8]) -> Result<bool> {
+    let mut cursor = Cursor::new(root, prefix);
+    let mut found = false;
+    // Keys are unique: of any two, one is not `except`.
+    while !found && !cursor.done() {
+        cursor.next_batch(p, 2, |k| found |= k != except)?;
+    }
+    Ok(found)
+}
+
+/// The answer to `ask` for `key` once it was inserted or removed.
+fn answer(p: &mut Pager, root: u64, key: &[u8], ask: Option<Ask>) -> Result<bool> {
+    match ask {
+        None => Ok(false),
+        Some(Ask { answer: Some(a), .. }) => Ok(a),
+        Some(ask) => has_other(p, root, ask.prefix, key),
+    }
 }
 
 /// Inserts `key`. Returns `false` if it was already present.
 pub(crate) fn insert(p: &mut Pager, a: &mut PageAlloc, root: &mut u64, key: &[u8]) -> Result<bool> {
+    Ok(insert_asking(p, a, root, key, None)?.changed)
+}
+
+/// Inserts `key`, and tells whether another key starts with its first `prefix` bytes.
+pub(crate) fn insert_sharing(p: &mut Pager, a: &mut PageAlloc, root: &mut u64, key: &[u8], prefix: usize) -> Result<Change> {
+    insert_asking(p, a, root, key, Some(&key[..prefix]))
+}
+
+fn insert_asking(p: &mut Pager, a: &mut PageAlloc, root: &mut u64, key: &[u8], prefix: Option<&[u8]>) -> Result<Change> {
     assert!(key.len() <= MAX_KEY, "index key too long");
     if *root == 0 {
         let page = alloc(p, a)?;
         write(p, page, &Node::leaf(vec![key.to_vec()]))?;
         *root = page;
-        return Ok(true);
+        return Ok(Change {
+            changed: true,
+            shared: false,
+        });
     }
-    let (inserted, split) = insert_into(p, a, *root, key)?;
+    let mut ask = prefix.map(Ask::new);
+    let (inserted, split) = insert_into(p, a, *root, key, &mut ask)?;
     if let Some((sep, right)) = split {
         let page = alloc(p, a)?;
         let new_root = Node {
@@ -229,31 +460,98 @@ pub(crate) fn insert(p: &mut Pager, a: &mut PageAlloc, root: &mut u64, key: &[u8
         write(p, page, &new_root)?;
         *root = page;
     }
-    Ok(inserted)
+    if !inserted {
+        return Ok(Change {
+            changed: false,
+            shared: false,
+        });
+    }
+    Ok(Change {
+        changed: true,
+        shared: answer(p, *root, key, ask)?,
+    })
 }
 
 type Split = Option<(Vec<u8>, u64)>;
 
-fn insert_into(p: &mut Pager, a: &mut PageAlloc, page: u64, key: &[u8]) -> Result<(bool, Split)> {
-    let mut n = read(p, page)?;
-    if n.leaf {
-        match n.keys.binary_search_by(|k| k.as_slice().cmp(key)) {
-            Ok(_) => return Ok((false, None)),
-            Err(i) => n.keys.insert(i, key.to_vec()),
+/// Where an insertion or removal goes on in a page.
+enum Step {
+    /// Into child `.1`, child number `.0` of an internal node.
+    Child(usize, u64),
+    /// In this leaf: whether the key is there, and the bytes `start..end` of its entry
+    /// (`start == end` where it would go). The page holds `count` entries ending at byte
+    /// `used`.
+    Leaf {
+        found: bool,
+        start: usize,
+        end: usize,
+        used: usize,
+        count: usize,
+    },
+}
+
+/// Finds where `key` is or would go in page `page`, narrowing `ask` on the way.
+fn step(p: &mut impl PageRead, page: u64, key: &[u8], ask: &mut Option<Ask>, removing: bool) -> Result<Step> {
+    read_node(p, page, |n| {
+        if !n.leaf {
+            let i = n.upper_bound(key);
+            if let Some(ask) = ask {
+                ask.descend(n, i);
+            }
+            return Step::Child(i, n.child(i));
         }
-    } else {
-        let i = child_index(&n.keys, key);
-        let (inserted, split) = insert_into(p, a, n.children[i], key)?;
-        let Some((sep, right)) = split else {
-            return Ok((inserted, None));
+        let (found, i) = match n.search(key) {
+            Ok(i) => (true, i),
+            Err(i) => (false, i),
         };
-        n.keys.insert(i, sep);
-        n.children.insert(i + 1, right);
-    }
-    if n.size() <= PAGE_SIZE {
-        write(p, page, &n)?;
-        return Ok((true, None));
-    }
+        // The key's neighbours once it is inserted, or once it is removed.
+        if let Some(ask) = ask
+            && found == removing
+        {
+            let after = if found { i + 1 } else { i };
+            ask.at_leaf(i.checked_sub(1).map(|j| n.key(j)), (after < n.count()).then(|| n.key(after)));
+        }
+        Step::Leaf {
+            found,
+            start: n.offset(i),
+            end: if found { n.offset(i + 1) } else { n.offset(i) },
+            used: n.used(),
+            count: n.count(),
+        }
+    })
+}
+
+fn insert_into(p: &mut Pager, a: &mut PageAlloc, page: u64, key: &[u8], ask: &mut Option<Ask>) -> Result<(bool, Split)> {
+    let mut n = match step(p, page, key, ask, false)? {
+        Step::Leaf { found: true, .. } => return Ok((false, None)),
+        Step::Leaf {
+            start, used, count, ..
+        } => {
+            if used + 2 + key.len() <= PAGE_SIZE {
+                put_entry(p.write(pk(page))?, start, used, count, key, None);
+                return Ok((true, None));
+            }
+            let mut n = read(p, page)?;
+            let i = n.keys.partition_point(|k| k.as_slice() < key);
+            n.keys.insert(i, key.to_vec());
+            n
+        }
+        Step::Child(i, child) => {
+            let (inserted, split) = insert_into(p, a, child, key, ask)?;
+            let Some((sep, right)) = split else {
+                return Ok((inserted, None));
+            };
+            let (at, used, count) = read_node(p, page, |n| (n.offset(i), n.used(), n.count()))?;
+            if used + 2 + sep.len() + 8 <= PAGE_SIZE {
+                put_entry(p.write(pk(page))?, at, used, count, &sep, Some(right));
+                return Ok((true, None));
+            }
+            let mut n = read(p, page)?;
+            n.keys.insert(i, sep);
+            n.children.insert(i + 1, right);
+            n
+        }
+    };
     let (sep, mut right) = n.split();
     let right_page = alloc(p, a)?;
     if n.leaf {
@@ -344,24 +642,42 @@ pub(crate) fn build(p: &mut Pager, a: &mut PageAlloc, keys: impl IntoIterator<It
 
 /// Removes `key`. Returns `false` if it was not present.
 pub(crate) fn remove(p: &mut Pager, root: u64, key: &[u8]) -> Result<bool> {
+    Ok(remove_asking(p, root, key, None)?.changed)
+}
+
+/// Removes `key`, and tells whether another key starts with its first `prefix` bytes.
+pub(crate) fn remove_sharing(p: &mut Pager, root: u64, key: &[u8], prefix: usize) -> Result<Change> {
+    remove_asking(p, root, key, Some(&key[..prefix]))
+}
+
+fn remove_asking(p: &mut Pager, root: u64, key: &[u8], prefix: Option<&[u8]>) -> Result<Change> {
+    let unchanged = Change {
+        changed: false,
+        shared: false,
+    };
     let mut page = root;
     if page == 0 {
-        return Ok(false);
+        return Ok(unchanged);
     }
+    let mut ask = prefix.map(Ask::new);
     loop {
-        let mut n = read(p, page)?;
-        if !n.leaf {
-            page = n.children[child_index(&n.keys, key)];
-            continue;
-        }
-        return match n.keys.binary_search_by(|k| k.as_slice().cmp(key)) {
-            Ok(i) => {
-                n.keys.remove(i);
-                write(p, page, &n)?;
-                Ok(true)
+        match step(p, page, key, &mut ask, true)? {
+            Step::Child(_, child) => page = child,
+            Step::Leaf { found: false, .. } => return Ok(unchanged),
+            Step::Leaf {
+                start,
+                end,
+                used,
+                count,
+                ..
+            } => {
+                cut_entry(p.write(pk(page))?, start, end, used, count);
+                return Ok(Change {
+                    changed: true,
+                    shared: answer(p, root, key, ask)?,
+                });
             }
-            Err(_) => Ok(false),
-        };
+        }
     }
 }
 
@@ -420,48 +736,79 @@ impl Cursor {
         self.done
     }
 
-    /// Appends up to `max` further matching keys to `out`.
-    pub fn next_batch(&mut self, p: &mut impl PageRead, max: usize, out: &mut Vec<Vec<u8>>) -> Result<()> {
-        if self.done {
+    /// Calls `f` on up to `max` further matching keys.
+    pub fn next_batch(&mut self, p: &mut impl PageRead, max: usize, mut f: impl FnMut(&[u8])) -> Result<()> {
+        if self.done || max == 0 {
             return Ok(());
         }
         if self.leaf == 0 {
             let mut page = self.root;
+            let start = self.start.as_slice();
             loop {
-                let n = read(p, page)?;
-                if n.leaf {
-                    self.idx = n.keys.partition_point(|k| k.as_slice() < self.start.as_slice());
-                    break;
+                let down = read_node(p, page, |n| {
+                    if n.leaf {
+                        Err(n.lower_bound(start))
+                    } else {
+                        Ok(n.child(n.upper_bound(start)))
+                    }
+                })?;
+                match down {
+                    Ok(child) => page = child,
+                    Err(idx) => {
+                        self.idx = idx;
+                        break;
+                    }
                 }
-                page = n.children[child_index(&n.keys, &self.start)];
             }
             self.leaf = page;
         }
         let mut taken = 0;
         loop {
-            let n = read(p, self.leaf)?;
-            while let Some(k) = n.keys.get(self.idx) {
-                if self.end.as_deref().is_some_and(|e| k.as_slice() >= e) {
+            let (leaf, start, end) = (self.leaf, self.start.as_slice(), self.end.as_deref());
+            let idx = &mut self.idx;
+            let read = read_node(p, leaf, |n| {
+                if !n.leaf {
+                    return Err(corrupt(leaf, "a leaf link leads to an internal node"));
+                }
+                while *idx < n.count() {
+                    let k = n.key(*idx);
+                    if end.is_some_and(|e| k >= e) {
+                        return Ok(Batch::End);
+                    }
+                    *idx += 1;
+                    if k >= start {
+                        f(k);
+                        taken += 1;
+                        if taken == max {
+                            return Ok(Batch::Full);
+                        }
+                    }
+                }
+                Ok(Batch::Next(n.first))
+            })??;
+            match read {
+                Batch::Full => return Ok(()),
+                Batch::End | Batch::Next(0) => {
                     self.done = true;
                     return Ok(());
                 }
-                self.idx += 1;
-                if k.as_slice() >= self.start.as_slice() {
-                    out.push(k.clone());
-                    taken += 1;
-                    if taken == max {
-                        return Ok(());
-                    }
+                Batch::Next(next) => {
+                    self.leaf = next;
+                    self.idx = 0;
                 }
             }
-            if n.next == 0 {
-                self.done = true;
-                return Ok(());
-            }
-            self.leaf = n.next;
-            self.idx = 0;
         }
     }
+}
+
+/// How a batch of [`Cursor::next_batch`] stopped in a leaf.
+enum Batch {
+    /// At a key past the end of the range.
+    End,
+    /// With as many keys as asked for.
+    Full,
+    /// At the end of the leaf; the next leaf follows (`0`: none).
+    Next(u64),
 }
 
 /// Calls `f` for every key starting with `prefix`, in ascending order.
@@ -478,11 +825,8 @@ pub(crate) fn scan_range(
     mut f: impl FnMut(&[u8]),
 ) -> Result<()> {
     let mut cursor = Cursor::range(root, start.to_vec(), end.map(<[u8]>::to_vec));
-    let mut keys = Vec::new();
     while !cursor.done() {
-        keys.clear();
-        cursor.next_batch(p, 1024, &mut keys)?;
-        keys.iter().for_each(|k| f(k));
+        cursor.next_batch(p, usize::MAX, &mut f)?;
     }
     Ok(())
 }
@@ -518,11 +862,15 @@ pub(crate) fn destroy(p: &mut Pager, a: &mut PageAlloc, root: u64) -> Result<()>
     if root == 0 {
         return Ok(());
     }
-    let n = read(p, root)?;
-    if !n.leaf {
-        for c in n.children {
-            destroy(p, a, c)?;
+    let children: Vec<u64> = read_node(p, root, |n| {
+        if n.leaf {
+            Vec::new()
+        } else {
+            (0..=n.count()).map(|i| n.child(i)).collect()
         }
+    })?;
+    for c in children {
+        destroy(p, a, c)?;
     }
     release(p, a, root)
 }
@@ -534,5 +882,294 @@ pub(crate) fn fuzz_decode(bytes: &[u8]) {
     let mut page = vec![0; PAGE_SIZE];
     let n = bytes.len().min(PAGE_SIZE);
     page[..n].copy_from_slice(&bytes[..n]);
-    let _ = Node::decode(1, &page);
+    let mut offs = Vec::new();
+    let Ok(node) = NodeRef::parse(1, &page, &mut offs) else { return };
+    let owned = node.to_node();
+    let probes = owned.keys.iter().map(Vec::as_slice).chain([&[][..], &[0xFF; 4][..]]);
+    for k in probes {
+        let _ = (node.lower_bound(k), node.upper_bound(k), node.search(k));
+    }
+    if !node.leaf {
+        for i in 0..=node.count() {
+            node.child(i);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::pager::DataFile;
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::fs::{self, OpenOptions};
+    use std::path::PathBuf;
+
+    struct Dir(PathBuf);
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A pager over empty files in a fresh directory, with room for every page.
+    fn pager(name: &str) -> (Dir, Pager) {
+        let d = std::env::temp_dir().join(format!("graphbuff-btree-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let open = |path: PathBuf| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)
+                .unwrap()
+        };
+        let files = (0..=INDEX_FILE)
+            .map(|i| {
+                let path = d.join(format!("data{i}"));
+                DataFile {
+                    file: open(path.clone()),
+                    path,
+                    unsynced: false,
+                }
+            })
+            .collect();
+        let wal_path = d.join("wal");
+        let wal = open(wal_path.clone());
+        (Dir(d), Pager::new(files, wal, wal_path, 0, 1 << 30, 1 << 20))
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    /// A value part: short ones from a few bytes (so that some are prefixes of others,
+    /// and many are shared), now and then a long one, which splits pages sooner.
+    fn value(r: &mut Rng) -> Vec<u8> {
+        if r.below(8) == 0 {
+            let mut v = vec![b'L'; 300 + r.below((MAX_KEY - 300 - 8) as u64) as usize];
+            let last = v.len() - 1;
+            v[last] = r.below(4) as u8;
+            return v;
+        }
+        let len = r.below(4) as usize;
+        (0..len).map(|_| [0x00, 0x01, b'a', 0xFF][r.below(4) as usize]).collect()
+    }
+
+    fn entry(r: &mut Rng) -> Vec<u8> {
+        let mut k = value(r);
+        k.extend_from_slice(&r.below(40).to_be_bytes());
+        k
+    }
+
+    /// Whether `model` holds a key other than `key` starting with `prefix`.
+    fn shared(model: &BTreeSet<Vec<u8>>, prefix: &[u8], key: &[u8]) -> bool {
+        model
+            .range(prefix.to_vec()..)
+            .take_while(|k| k.starts_with(prefix))
+            .any(|k| k != key)
+    }
+
+    /// Checks the tree's structure against its rules, and its keys against `model`.
+    /// Returns the pages it uses.
+    fn check(p: &mut Pager, root: u64, model: &BTreeSet<Vec<u8>>) -> Vec<u64> {
+        fn walk(
+            p: &mut Pager,
+            page: u64,
+            lo: Option<&[u8]>,
+            hi: Option<&[u8]>,
+            depth: usize,
+            leaves: &mut Vec<(u64, usize)>,
+            pages: &mut Vec<u64>,
+        ) {
+            pages.push(page);
+            let v = view(p, page).unwrap();
+            assert!(v.keys.windows(2).all(|w| w[0] < w[1]), "page {page}: keys out of order");
+            for k in &v.keys {
+                assert!(lo.is_none_or(|lo| k.as_slice() >= lo), "page {page}: key below its range");
+                assert!(hi.is_none_or(|hi| k.as_slice() < hi), "page {page}: key above its range");
+            }
+            if v.leaf {
+                leaves.push((page, depth));
+                return;
+            }
+            assert_eq!(v.children.len(), v.keys.len() + 1);
+            for (i, &c) in v.children.iter().enumerate() {
+                let lo = if i == 0 { lo } else { Some(v.keys[i - 1].as_slice()) };
+                let hi = v.keys.get(i).map(Vec::as_slice).or(hi);
+                walk(p, c, lo, hi, depth + 1, leaves, pages);
+            }
+        }
+        let mut keys = Vec::new();
+        scan_prefix(p, root, &[], |k| keys.push(k.to_vec())).unwrap();
+        assert!(keys.iter().eq(model.iter()), "the tree's keys differ from the model's");
+        let mut pages = Vec::new();
+        if root == 0 {
+            return pages;
+        }
+        let mut leaves = Vec::new();
+        walk(p, root, None, None, 0, &mut leaves, &mut pages);
+        assert!(leaves.iter().all(|l| l.1 == leaves[0].1), "leaves at different depths");
+        let mut linked = vec![leaves[0].0];
+        loop {
+            let next = view(p, *linked.last().unwrap()).unwrap().next;
+            if next == 0 {
+                break;
+            }
+            linked.push(next);
+        }
+        assert!(linked.iter().eq(leaves.iter().map(|l| &l.0)), "the leaf links skip or repeat a leaf");
+        pages
+    }
+
+    /// Scans `start..end` with a cursor, in batches of random sizes.
+    fn cursor_scan(p: &mut Pager, r: &mut Rng, root: u64, start: &[u8], end: Option<&[u8]>) -> Vec<Vec<u8>> {
+        let mut c = Cursor::range(root, start.to_vec(), end.map(<[u8]>::to_vec));
+        let mut out = Vec::new();
+        while !c.done() {
+            let max = 1 + r.below(7) as usize;
+            let before = out.len();
+            c.next_batch(p, max, |k| out.push(k.to_vec())).unwrap();
+            assert!(out.len() - before == max || c.done(), "a short batch before the end");
+        }
+        out
+    }
+
+    /// Random insertions, removals and scans, against a `BTreeSet`.
+    fn run(name: &str, seed: u64, built: usize, ops: usize) {
+        let (_dir, mut p) = pager(name);
+        let mut r = Rng(seed);
+        let mut a = PageAlloc::default();
+        let mut model = BTreeSet::new();
+        while model.len() < built {
+            model.insert(entry(&mut r));
+        }
+        let mut root = build(&mut p, &mut a, model.iter().cloned()).unwrap();
+        check(&mut p, root, &model);
+        for op in 0..ops {
+            // Removals win now and then, so that leaves empty out and the tree shrinks.
+            let removing = r.below(100) < if (op / 2000) % 2 == 0 { 35 } else { 65 };
+            let key = if removing && !model.is_empty() && r.below(3) > 0 {
+                let i = r.below(model.len() as u64) as usize;
+                model.iter().nth(i).unwrap().clone()
+            } else {
+                entry(&mut r)
+            };
+            let prefix = key.len() - 8;
+            if removing {
+                let c = remove_sharing(&mut p, root, &key, prefix).unwrap();
+                assert_eq!(c.changed, model.remove(&key), "removing {key:?}");
+                if c.changed {
+                    assert_eq!(c.shared, shared(&model, &key[..prefix], &key), "removing {key:?}");
+                }
+            } else {
+                let c = insert_sharing(&mut p, &mut a, &mut root, &key, prefix).unwrap();
+                assert_eq!(c.changed, model.insert(key.clone()), "inserting {key:?}");
+                if c.changed {
+                    assert_eq!(c.shared, shared(&model, &key[..prefix], &key), "inserting {key:?}");
+                }
+            }
+            if op % 97 == 0 {
+                let prefix = value(&mut r);
+                let want: Vec<_> = model.iter().filter(|k| k.starts_with(&prefix)).cloned().collect();
+                let end = successor(&prefix);
+                assert_eq!(cursor_scan(&mut p, &mut r, root, &prefix, end.as_deref()), want);
+                let mut got = Vec::new();
+                scan_prefix(&mut p, root, &prefix, |k| got.push(k.to_vec())).unwrap();
+                assert_eq!(got, want);
+                let (x, y) = (entry(&mut r), entry(&mut r));
+                let (lo, hi) = if x <= y { (x, y) } else { (y, x) };
+                let want: Vec<_> = model.range(lo.clone()..hi.clone()).cloned().collect();
+                let mut got = Vec::new();
+                scan_range(&mut p, root, &lo, Some(&hi), |k| got.push(k.to_vec())).unwrap();
+                assert_eq!(got, want);
+                assert_eq!(cursor_scan(&mut p, &mut r, root, &lo, Some(&hi)), want);
+            }
+            if op % 1000 == 999 {
+                check(&mut p, root, &model);
+            }
+        }
+        let pages = check(&mut p, root, &model);
+
+        // Dropping the tree frees every page it used, and only those.
+        let mut free = Vec::new();
+        destroy(&mut p, &mut a, root).unwrap();
+        let mut page = a.free;
+        while page != 0 {
+            free.push(page);
+            page = free_next(&mut p, page).unwrap();
+        }
+        free.sort_unstable();
+        let mut used = pages;
+        used.sort_unstable();
+        assert_eq!(free, used);
+    }
+
+    #[test]
+    fn matches_a_model() {
+        run("model", 0x9E37_79B9_7F4A_7C15, 0, 12_000);
+    }
+
+    #[test]
+    fn matches_a_model_after_a_bulk_build() {
+        run("built", 0x2545_F491_4F6C_DD1D, 3_000, 8_000);
+    }
+
+    #[test]
+    fn plain_insert_and_remove() {
+        let (_dir, mut p) = pager("plain");
+        let mut a = PageAlloc::default();
+        let mut root = 0;
+        assert!(!remove(&mut p, root, b"a").unwrap());
+        // Ascending fixed-size keys, as the label index has: many full leaves.
+        let key = |i: u64| [7u32.to_be_bytes().as_slice(), &i.to_be_bytes()].concat();
+        for i in 0..20_000 {
+            assert!(insert(&mut p, &mut a, &mut root, &key(i)).unwrap());
+        }
+        assert!(!insert(&mut p, &mut a, &mut root, &key(5)).unwrap());
+        for i in (0..20_000).step_by(3) {
+            assert!(remove(&mut p, root, &key(i)).unwrap());
+        }
+        assert!(!remove(&mut p, root, &key(3)).unwrap());
+        let model: BTreeSet<_> = (0..20_000).filter(|i| i % 3 != 0).map(key).collect();
+        check(&mut p, root, &model);
+    }
+
+    #[test]
+    fn rejects_corrupt_pages() {
+        let parse = |b: &[u8]| {
+            let mut page = vec![0; PAGE_SIZE];
+            page[..b.len()].copy_from_slice(b);
+            let mut offs = Vec::new();
+            NodeRef::parse(9, &page, &mut offs).map(|n| n.to_node().keys).map_err(|e| e.to_string())
+        };
+        assert!(parse(&[3]).unwrap_err().contains("unknown node kind"));
+        // A leaf of two keys, "ab" and "c".
+        let leaf = [&[1u8, 2, 0][..], &[0; 8], &[2, 0, b'a', b'b', 1, 0, b'c']].concat();
+        assert_eq!(parse(&leaf).unwrap(), vec![b"ab".to_vec(), b"c".to_vec()]);
+        let mut long = leaf.clone();
+        long[HEADER] = 0xFF;
+        long[HEADER + 1] = 0xFF;
+        assert!(parse(&long).unwrap_err().contains("key past the end"));
+        let mut many = leaf.clone();
+        many[1] = 0xFF;
+        many[2] = 0xFF;
+        assert!(parse(&many).unwrap_err().contains("entry past the end"));
+        // An internal node whose last key runs to the end leaves no room for its child.
+        let mut internal = vec![2u8, 1, 0];
+        internal.extend_from_slice(&[0; 8]);
+        let klen = PAGE_SIZE - HEADER - 2;
+        internal.extend_from_slice(&(klen as u16).to_le_bytes());
+        internal.resize(PAGE_SIZE, 0);
+        assert!(parse(&internal).unwrap_err().contains("child past the end"));
+    }
 }

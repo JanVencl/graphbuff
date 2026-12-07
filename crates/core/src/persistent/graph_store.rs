@@ -19,8 +19,7 @@ macro_rules! persistent_reads {
             let Some(rec) = r.node(id)? else {
                 return Ok(Vec::new());
             };
-            Ok(r.node_data(&rec)?
-                .labels
+            Ok(r.node_labels(&rec)?
                 .iter()
                 .map(|l| r.m.labels.name(*l).to_string())
                 .collect())
@@ -32,7 +31,7 @@ macro_rules! persistent_reads {
             return Ok(false);
         };
         self.reader(|r| match r.node(id)? {
-            Some(rec) => Ok(r.node_data(&rec)?.labels.contains(&t)),
+            Some(rec) => r.node_has_label(&rec, t),
             None => Ok(false),
         })
     }

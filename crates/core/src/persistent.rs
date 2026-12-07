@@ -348,7 +348,7 @@ impl PersistentGraph {
     fn persistent_snapshot(&self) -> PersistentSnapshot {
         // Inside a transaction the committed state is the one saved at `begin`.
         let meta = self.saved.clone().unwrap_or_else(|| self.meta.clone());
-        let at = self.lock_pager().register();
+        let at = self.pager.shared().register();
         PersistentSnapshot {
             pager: self.pager.clone(),
             meta,
@@ -490,7 +490,9 @@ pub struct PersistentSnapshot {
 
 impl Drop for PersistentSnapshot {
     fn drop(&mut self) {
-        self.pager.exclusive().unregister(self.at);
+        if self.pager.shared().unregister(self.at) {
+            self.pager.exclusive().prune_history();
+        }
     }
 }
 

@@ -149,23 +149,46 @@ fn offset(text: &str, line: usize, column: usize) -> usize {
 // ---- writing ------------------------------------------------------------------------------
 
 /// Appends `s` as a JSON string literal.
+///
+/// Scans the bytes and copies the runs between escapes whole. The bytes escaped are all
+/// ASCII, which never occurs inside a multi-byte character, so every run is whole UTF-8.
 pub fn write_str(out: &mut String, s: &str) {
+    out.reserve(s.len() + 2);
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+    let mut run = 0;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        if !NEEDS_ESCAPE[b as usize] {
+            continue;
         }
+        out.push_str(&s[run..i]);
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => {
+                let _ = write!(out, "\\u{b:04x}");
+            }
+        }
+        run = i + 1;
     }
+    out.push_str(&s[run..]);
     out.push('"');
 }
+
+/// The bytes [`write_str`] escapes: `"`, `\` and the control characters.
+static NEEDS_ESCAPE: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut b = 0;
+    while b < 0x20 {
+        t[b] = true;
+        b += 1;
+    }
+    t[b'"' as usize] = true;
+    t[b'\\' as usize] = true;
+    t
+};
 
 /// Appends a float. Integral values keep a `.0` so that readers see a floating-point
 /// number. JSON has no NaN or infinities; they are written as the strings `"NaN"`,
@@ -560,6 +583,35 @@ mod tests {
         let mut s = String::new();
         write_str(&mut s, "a\"b\\c\n\u{1}é");
         assert_eq!(s, r#""a\"b\\c\n\u0001é""#);
+        // Escapes at the ends, side by side and between multi-byte characters, against a
+        // character-by-character escaper.
+        let reference = |s: &str| {
+            let mut out = String::from('"');
+            for c in s.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out + "\""
+        };
+        let parts = ["", "\"", "\\", "\n", "\r", "\t", "\u{0}", "\u{1f}", " ", "~", "\u{7f}", "é", "€", "😀", "ab"];
+        for a in parts {
+            for b in parts {
+                for c in parts {
+                    let text = format!("{a}{b}{c}");
+                    let mut out = String::new();
+                    write_str(&mut out, &text);
+                    assert_eq!(out, reference(&text), "{text:?}");
+                    assert_eq!(parse(&out).unwrap(), Json::String(text));
+                }
+            }
+        }
         let mut s = String::new();
         for f in [1.0, -0.5, 1e300, f64::NAN, f64::NEG_INFINITY] {
             write_float(&mut s, f);

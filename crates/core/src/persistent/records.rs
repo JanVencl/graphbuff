@@ -237,6 +237,12 @@ pub(super) fn decode_token(d: &mut Decoder, table: &Interner) -> Result<Token> {
     }
 }
 
+/// The labels at the start of a node blob.
+pub(super) fn decode_labels(d: &mut Decoder, labels: &Interner) -> Result<Vec<Token>> {
+    let n = d.len(4)?;
+    (0..n).map(|_| decode_token(d, labels)).collect()
+}
+
 pub(super) fn decode_props(d: &mut Decoder, keys: &Interner) -> Result<Props> {
     let n = d.len(5)?;
     let mut props = Props::new();

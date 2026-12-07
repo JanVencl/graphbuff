@@ -28,6 +28,7 @@ use crate::store::{
     Snapshot, ValueRange,
 };
 use cow::{CowVec, PMap, PSet, PVec};
+use crate::idhash::IdMap;
 use crate::{Error, NodeId, RelId, Result, Value};
 
 pub(crate) type Token = u32;
@@ -649,9 +650,9 @@ pub struct MemoryGraph {
     labels: Arc<Interner>,
     rel_types: Arc<Interner>,
     keys: Arc<Interner>,
-    label_index: HashMap<Token, PSet<NodeId>>,
+    label_index: IdMap<Token, PSet<NodeId>>,
     /// Live relationships per type token.
-    type_counts: HashMap<Token, usize>,
+    type_counts: IdMap<Token, usize>,
     indexes: Vec<PropIndex>,
     /// Vector and full-text index definitions (the engine keeps their contents).
     engine_indexes: Vec<IndexDef>,
