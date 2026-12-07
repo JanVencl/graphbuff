@@ -1,14 +1,14 @@
-//! GPU kernel benchmark: the same kernels and Cypher queries on [`CpuKernels`]
-//! (every core) and on [`WgpuKernels`], with results checked equal.
+//! GPU kernel benchmark: the same kernels and Cypher queries on [`CpuKernels`] (every core)
+//! and on [`WgpuKernels`], with results checked equal.
+//!
+//! * Graph (in memory): `--people` `(:P {id})` nodes, each with 10 `:FOLLOWS` skewed
+//!   towards low ids and 3 `:LIKES` to uniformly chosen people, as in `csrbench`.
+//! * The default of one million people makes 13 million relationships.
 //!
 //! ```text
 //! cargo run --release -p graphbuff --features gpu --example gpubench
 //! cargo run --release -p graphbuff --features gpu --example gpubench -- --people 200000 --reps 5
 //! ```
-//!
-//! The graph (in memory): `--people` `(:P {id})` nodes, each with 10 `:FOLLOWS`
-//! relationships skewed towards low ids and 3 `:LIKES` to uniformly chosen people, as in
-//! `csrbench`; the default million people make 13 million relationships.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

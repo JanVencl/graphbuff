@@ -1,12 +1,14 @@
-//! Text indexes: the string values of one property of the nodes with a label (or the
-//! relationships of a type), kept in memory per committed state like the point,
-//! full-text and vector indexes (see [`IndexCache`]), and used by index seeks for
-//! `n.p STARTS WITH s`, `n.p ENDS WITH s` and `n.p CONTAINS s`.
+//! Text indexes: the string values of one property of a label's nodes (or a type's
+//! relationships), used by index seeks for `n.p STARTS WITH s`, `n.p ENDS WITH s` and
+//! `n.p CONTAINS s`.
 //!
-//! Each value is posted under its trigrams (three consecutive characters). A seek for a
-//! string of three or more characters takes the entities posted under its rarest
-//! trigram; a shorter one takes every indexed entity. Either way the candidates are then
-//! checked against their stored values, so a seek returns exactly the matches.
+//! * Held in memory per committed state, like the point, full-text and vector indexes (see
+//!   [`IndexCache`]).
+//! * Each value is posted under its trigrams (three consecutive characters).
+//! * A seek for three or more characters takes the entities under its rarest trigram; a
+//!   shorter one takes every indexed entity.
+//! * Candidates are checked against their stored values, so a seek returns exactly the
+//!   matches.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 

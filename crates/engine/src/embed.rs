@@ -1,21 +1,21 @@
-//! Text embeddings: `vector.embed(text, model?, options?)`, `CALL vector.embedBatch(texts,
-//! model?, options?)`, `CALL vector.chunk(text, model?, options?)`, `CALL
-//! vector.embedChunks(text, model?, options?)` and `CALL vector.models()`.
+//! Text embeddings: `vector.embed`, `vector.embedBatch`, `vector.chunk`,
+//! `vector.embedChunks` and `vector.models`.
 //!
-//! Models with more outputs than one vector (bge-m3) also give lexical weights,
-//! `vector.embedSparse(text, model?, options?)` (a map of token to weight), and one vector
-//! per token, `vector.embedMulti(text, model?, options?)` (ColBERT). `vector.sparseScore`
-//! and `vector.maxSim` score them; there is no index for them.
-//!
-//! The engine does not run models itself. An [`Embedder`] does, set with
-//! [`crate::Database::set_embedder`] or [`crate::DatabaseManager::set_embedder`], much
-//! like the kernel backend. Without one, the functions and procedures fail with
-//! `Unsupported`. [`HashEmbedder`] is a model-free embedder for tests.
-//!
-//! The result of an embedding is a plain `LIST<FLOAT>`. It can be stored as a property and
-//! indexed by a vector index whose `vector.dimensions` equal the model's. A Matryoshka
-//! model (one trained so that the start of its vector is a good vector too) also makes
-//! shorter vectors on request: `{dimensions: n}` in the options.
+//! * `vector.embed(text, model?, options?)` is a function; `vector.embedBatch(texts, …)`,
+//!   `vector.chunk(text, …)`, `vector.embedChunks(text, …)` and `vector.models()` are
+//!   procedures.
+//! * Models with more than one output (bge-m3) also give lexical weights,
+//!   `vector.embedSparse(text, model?, options?)` (a map of token to weight), and one
+//!   vector per token, `vector.embedMulti(text, model?, options?)` (ColBERT).
+//!   `vector.sparseScore` and `vector.maxSim` score them.
+//! * The engine does not run models. An [`Embedder`] does, set with
+//!   [`crate::Database::set_embedder`] or [`crate::DatabaseManager::set_embedder`]. Without
+//!   one, these functions and procedures fail with `Unsupported`.
+//! * [`HashEmbedder`] is a model-free embedder for tests.
+//! * An embedding is a plain `LIST<FLOAT>`: it can be stored as a property and indexed by a
+//!   vector index whose `vector.dimensions` equal the model's.
+//! * A Matryoshka model (trained so a prefix of its vector is a good vector too) makes
+//!   shorter vectors on request: `{dimensions: n}` in the options.
 //!
 //! ```
 //! use std::sync::Arc;

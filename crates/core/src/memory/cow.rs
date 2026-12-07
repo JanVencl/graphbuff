@@ -1,13 +1,11 @@
 //! Copy-on-write containers for [`MemoryGraph`](super::MemoryGraph).
 //!
-//! Cloning one of these shares its whole contents in O(1) (or O(log n)): nodes are
-//! reference-counted, and a write copies only the nodes on its path that are still
-//! shared with a clone ([`Arc::make_mut`]). A snapshot of the graph is therefore a
-//! cheap clone that later writes do not disturb, and a write that follows costs about
-//! what it costs without the snapshot.
-//!
-//! * [`PVec`]: a vector (radix trie, 32 entries per node) for the record slabs and for
-//!   adjacency lists,
+//! * A clone shares the whole contents in O(1) or O(log n); tree nodes are
+//!   reference-counted.
+//! * A write copies only the nodes on its path still shared with a clone
+//!   ([`Arc::make_mut`]), so snapshots are cheap and later writes cost about the same.
+//! * [`PVec`]: a vector (radix trie, 32 entries per node) for the record slabs and
+//!   adjacency lists.
 //! * [`PMap`] / [`PSet`]: ordered maps and sets (B-trees) for the label and property
 //!   indexes.
 

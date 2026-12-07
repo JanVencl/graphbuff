@@ -1,9 +1,11 @@
-//! Stop requests from the operating system: SIGTERM and SIGINT (Ctrl-C) on Unix
-//! (`docker stop`, `systemctl stop`, `kill`), Ctrl-C, Ctrl-Break and closing the console
-//! window on Windows.
+//! Stop requests from the operating system.
 //!
-//! The first request sets a flag that [`requested`] reports; the server then shuts down
-//! cleanly. A second one ends the process at once.
+//! * Unix: SIGTERM and SIGINT (Ctrl-C), as sent by `docker stop`, `systemctl stop` and
+//!   `kill`.
+//! * Windows: Ctrl-C, Ctrl-Break and closing the console window.
+//! * The first request sets a flag that [`requested`] reports, and the server shuts down
+//!   cleanly.
+//! * A second request ends the process at once.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

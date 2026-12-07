@@ -1,13 +1,15 @@
 //! Compressed token vectors of a multi-vector index, as PLAID (ColBERTv2's residual
-//! compression) keeps them: the direction (unit length) of each token vector is the
-//! nearest of a set of centroids (spherical k-means over the directions) plus its
-//! difference from that centroid (its residual), each dimension of which is one of
-//! `2^bits` values (the quantiles of all residual values). A token vector takes a 16-bit
-//! centroid, a 32-bit norm and `bits` per dimension: 262 bytes for bge-m3's 1024
-//! dimensions at 2 bits (and 12 of bookkeeping), against 4096 for its f32 vector.
+//! compression) stores them.
 //!
-//! The centroids also give the candidates of a search: those with a token vector in the
-//! cells of the centroids nearest to a query vector.
+//! * A token vector's direction (unit length) is stored as its nearest centroid plus a
+//!   residual (the difference from that centroid).
+//! * Centroids come from spherical k-means over the directions.
+//! * Each residual dimension is one of `2^bits` values, the quantiles of all residual
+//!   values.
+//! * A token vector takes a 16-bit centroid, a 32-bit norm and `bits` per dimension: 262
+//!   bytes for 1024 dimensions at 2 bits (plus 12 of bookkeeping), against 4096 as `f32`.
+//! * Search candidates are the token vectors in the cells of the centroids nearest to a
+//!   query vector.
 
 use graphbuff_core::Result;
 

@@ -1,13 +1,11 @@
-//! A fast hasher for keys the store makes itself: page numbers, node and
-//! relationship ids, tokens.
+//! A fast hasher for keys the store assigns: page numbers, node and relationship ids,
+//! tokens.
 //!
-//! The standard `HashMap` hashes with SipHash, which keeps a map fast when a
-//! client chooses its keys (a client could otherwise pick keys that all fall
-//! in one bucket). Ids are handed out by the store, not chosen by a client, so
-//! maps keyed by them do not need that. For them SipHash is most of the cost
-//! of a lookup: hashing a page key took more instructions than finding the
-//! page. [`IdHasher`] takes a multiply per word. Keep maps keyed by strings or
-//! by query values on the standard hasher.
+//! * [`IdHasher`] costs one multiply per word.
+//! * The standard SipHash guards against keys chosen to collide, which store-assigned ids
+//!   don't need.
+//! * Use [`IdMap`] and [`IdSet`] only for store-assigned keys; strings and query values
+//!   stay on the standard hasher.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};

@@ -1,22 +1,30 @@
 //! Regular expressions for Cypher's `=~`: Java's syntax, matched with the `regex` crate.
 //!
-//! The syntax is the common subset of Java's (which Cypher uses): literals, `.`, classes
-//! `[a-z]` / `[^…]`, `\d \w \s` and their negations, escapes, groups `(…)`, `(?:…)`,
-//! `(?<name>…)`, alternation `|`, quantifiers `* + ? {n} {n,} {n,m}` (lazy forms too),
-//! anchors `^ $ \A \z \Z`, word boundaries `\b \B`, quoting `\Q…\E`, and the flags `i`,
-//! `s`, `m` (`(?i)`, `(?i:…)`, `(?-i)`). Lookaround, backreferences and possessive
-//! quantifiers are rejected.
+//! * A pattern is parsed here, so syntax and error messages are Java's, then written out in
+//!   the `regex` crate's syntax, which matches in linear time.
+//! * `=~` asks whether the whole string matches.
 //!
-//! A pattern is parsed here (so the syntax and the error messages are Java's), then written
-//! out in the `regex` crate's syntax, which matches in time linear in the input, whatever
-//! the pattern. `=~` asks whether the *whole* string matches.
+//! ## Syntax
 //!
-//! Where the two differ, the translation keeps Java's meaning: `\d \w \s` and `\b` are
-//! ASCII, `.` leaves out all of Java's line terminators. Two assertions need a look ahead
-//! that the `regex` crate does not have, and are close but not the same: without `m`, `$`
-//! and `\Z` match only at the end (Java also allows a final line break after them, which
-//! a whole-string match can only use if the pattern goes on to read it); with `m`, `^`
-//! also matches at the very end after a line break, and `$` not between `\r` and `\n`.
+//! * Supported: literals, `.`, classes `[a-z]` / `[^…]`, `\d \w \s` and their negations,
+//!   escapes, groups `(…)`, `(?:…)`, `(?<name>…)`, alternation `|`, quantifiers
+//!   `* + ? {n} {n,} {n,m}` (lazy forms too), anchors `^ $ \A \z \Z`, word boundaries
+//!   `\b \B`, quoting `\Q…\E`, flags `i`, `s`, `m` (`(?i)`, `(?i:…)`, `(?-i)`).
+//! * Rejected: lookaround, backreferences, possessive quantifiers.
+//!
+//! ## Differences from the `regex` crate
+//!
+//! The translation keeps Java's meaning:
+//!
+//! * `\d \w \s` and `\b` are ASCII.
+//! * `.` excludes all of Java's line terminators.
+//!
+//! Two assertions need lookahead the `regex` crate lacks, and are close but not exact:
+//!
+//! * Without `m`, `$` and `\Z` match only at the end. Java also allows a final line break
+//!   after them, which a whole-string match can use only if the pattern goes on to read it.
+//! * With `m`, `^` also matches at the very end after a line break, and `$` does not match
+//!   between `\r` and `\n`.
 
 use graphbuff_core::{Error, Result};
 

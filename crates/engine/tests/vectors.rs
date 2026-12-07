@@ -1,6 +1,8 @@
-//! Vectors, end to end: `vector.similarity.cosine` / `euclidean`, vector indexes
-//! (`CREATE VECTOR INDEX`, `db.index.vector.queryNodes` / `queryRelationships`) on every
-//! store, and their agreement with `ORDER BY similarity LIMIT k`.
+//! Vectors end to end.
+//!
+//! Covers `vector.similarity.cosine` / `euclidean`, vector indexes (`CREATE VECTOR INDEX`,
+//! `db.index.vector.queryNodes` / `queryRelationships`) on every store, and agreement with
+//! `ORDER BY similarity LIMIT k`.
 
 use std::fs;
 use std::path::PathBuf;

@@ -1,20 +1,20 @@
-//! Adjacency benchmark: times traversal-heavy queries on each storage backend.
+//! Adjacency benchmark: traversal-heavy queries on each storage backend.
 //!
 //! ```text
 //! cargo run --release -p graphbuff --example adjbench
 //! cargo run --release -p graphbuff --example adjbench -- --likes 1000000 --people 100000 --reps 7
 //! ```
 //!
-//! The graph has two parts:
-//! * a supernode `(:Hub)` with `--likes` outgoing `:LIKES` relationships to `(:Leaf)` nodes,
-//!   followed by 10 `:KNOWS` relationships (created last, so they sit at the end of its
-//!   adjacency list),
-//! * `--people` `(:P {id})` nodes, each with 10 outgoing `:FOLLOWS` relationships whose
-//!   targets are skewed towards low ids, so a few people are followed by many.
+//! The graph:
 //!
-//! Each read query runs `--reps` times; the median is reported. `DETACH DELETE` of the hub
-//! runs once at the end. Hybrid storage is not measured separately: it reads from the same
-//! `MemoryGraph` as the in-memory store.
+//! * A supernode `(:Hub)` with `--likes` outgoing `:LIKES` to `(:Leaf)` nodes, then 10
+//!   `:KNOWS` created last, so they sit at the end of its adjacency list.
+//! * `--people` `(:P {id})` nodes, each with 10 outgoing `:FOLLOWS` skewed towards low ids,
+//!   so a few people have many followers.
+//!
+//! Each read query runs `--reps` times and the median is reported; `DETACH DELETE` of the
+//! hub runs once at the end. Hybrid storage is not measured separately: it reads from the
+//! same `MemoryGraph` as the in-memory store.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

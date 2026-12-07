@@ -1,9 +1,10 @@
-//! The shape of a graph, learnt from a sample: the properties of each label and
-//! relationship type, with their types, and the label–type–label patterns. Counts are
-//! exact; properties and patterns come from up to `sample` nodes per label and
-//! relationships per type. Behind `db.schema.nodeTypeProperties()`,
-//! `db.schema.relTypeProperties()`, `db.schema.visualization()` and
-//! [`crate::Database::schema`].
+//! The shape of a graph, learnt from a sample: each label's and relationship type's
+//! properties with their types, and the label–type–label patterns.
+//!
+//! * Counts are exact; properties and patterns come from up to `sample` nodes per label and
+//!   relationships per type.
+//! * Used by `db.schema.nodeTypeProperties()`, `db.schema.relTypeProperties()`,
+//!   `db.schema.visualization()` and [`crate::Database::schema`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 

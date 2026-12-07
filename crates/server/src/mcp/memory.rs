@@ -1,10 +1,10 @@
-//! A memory that agents share: `remember`, `recall` and `forget` keep entities, facts
-//! about them (observations) and relations between them in one database
-//! (`mcp.memory_database`), created on first use.
+//! Shared agent memory: `remember`, `recall` and `forget` keep entities, observations about
+//! them and relations between them in one database (`mcp.memory_database`), created on
+//! first use.
 //!
-//! Everyone who may read that database sees every memory and may add to it, also with a
-//! read-only token: these tools are the one way such a token writes, and only there.
-//! Every entity, observation and relation records who wrote it, and `recall` shows it.
+//! * Everyone who may read that database sees every memory and may add to it, even with a
+//!   read-only token; these tools are the only way such a token writes.
+//! * Every entity, observation and relation records its writer, and `recall` shows it.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};

@@ -1,7 +1,7 @@
-//! Persistent storage: the graph lives in paged files on disk, and only a bounded page
-//! cache is held in memory, so graphs larger than RAM work.
+//! Persistent storage: the graph lives in paged files on disk, with a bounded page cache in
+//! memory, so graphs larger than RAM work.
 //!
-//! Directory layout:
+//! ## Layout
 //!
 //! ```text
 //! <dir>/LOCK       held for as long as the store is open (one process at a time)
@@ -14,49 +14,50 @@
 //! <dir>/graph.wal  "GBPWAL12", then records: len u32 | crc u32 | metadata, page images
 //! ```
 //!
-//! The metadata is small and kept in memory: id counters, entity counts, the token tables
-//! for labels, relationship types and property keys, per-label and per-type counts,
-//! free-space lists, the index definitions with their B+tree roots, and the constraint
-//! definitions.
+//! * The metadata is small and held in memory: id counters, entity counts, token tables
+//!   (labels, relationship types, property keys), per-label and per-type counts, free-space
+//!   lists, index definitions with their B+tree roots, constraint definitions.
+//! * Only format version 12 (`GBMETA12`, `GBPWAL12`) is read; older stores are rejected on
+//!   open.
 //!
 //! ## Records
-//! A node record holds a pointer to its blob (labels and properties) and the heads and
-//! tails of two doubly linked lists threaded through the relationship records: its
-//! outgoing and its incoming relationships, kept in creation order. Each relationship
-//! record holds its type, its endpoints, its previous and next relationship in both
-//! lists, and its own property blob. Deleting a relationship unlinks it in O(1).
+//!
+//! * A node record points to its blob (labels and properties) and holds the heads and tails
+//!   of its outgoing and incoming relationship lists.
+//! * The lists are doubly linked through the relationship records, in creation order.
+//! * A relationship record holds its type, endpoints, previous and next relationship in
+//!   both lists, and its property blob.
+//! * Deleting a relationship unlinks it in O(1).
 //!
 //! ## Dense nodes
-//! Once a node has more than [`PersistentOptions::dense_threshold`] relationships it
-//! becomes *dense*: its relationships are regrouped by type, and the node record points to
-//! a chain of group records (in type order) instead of to two lists. Each group holds the
-//! two lists of one type (threaded through the relationship records exactly as a sparse
-//! node's are) and their degrees, including self-loops. A typed expansion of a dense node
-//! then walks only the matching groups, and every degree is read from group records.
-//! A node never becomes sparse again.
 //!
-//! ## Format version
-//! Only the current storage format (12: `GBMETA12` and `GBPWAL12`) is read: a store
-//! written by an older version is rejected on open.
+//! * A node with more than [`PersistentOptions::dense_threshold`] relationships becomes
+//!   dense, and never sparse again.
+//! * Its relationships are regrouped by type: the node record points to a chain of group
+//!   records in type order.
+//! * Each group holds the two lists of one type (linked as a sparse node's are) and their
+//!   degrees, including self-loops.
+//! * A typed expansion walks only the matching groups, and degrees are read from group
+//!   records.
 //!
 //! ## Index keys
-//! A single-property index entry is the value's sort key, its exact encoding (or a lossy
-//! prefix and checksum for a long value), then the entity id; equality seeks scan a
-//! prefix and range seeks scan between sort keys. A composite entry is the exact (or
-//! lossy) encoding of each value in turn, then the id; it only answers equality seeks
-//! on all of its properties.
 //!
-//! ## Bulk import
-//! [`BulkLoader`] fills a new store without the log: see [`bulk`].
+//! * Single-property entry: the value's sort key, its exact encoding (or a lossy prefix and
+//!   checksum for long values), then the entity id. Equality seeks scan a prefix; range
+//!   seeks scan between sort keys.
+//! * Composite entry: the exact (or lossy) encoding of each value in turn, then the id. It
+//!   answers only equality seeks on all its properties.
 //!
 //! ## Durability
-//! Writes go through the page cache ([`pager`]). A commit appends the metadata and the
-//! after-image of every changed page to the redo log as one checksummed record; with
-//! [`SyncPolicy::EveryCommit`] the log is fsynced before `commit` returns. A checkpoint
-//! (explicit, automatic once the log passes `checkpoint_after_bytes`, and on close)
-//! writes the dirty pages to the data files, fsyncs them, replaces `meta`, and empties
-//! the log. On open, log records newer than `meta` are re-applied, and a torn last
-//! record is ignored.
+//!
+//! * Writes go through the page cache ([`pager`]).
+//! * A commit appends the metadata and the after-image of each changed page to the redo log
+//!   as one checksummed record. With [`SyncPolicy::EveryCommit`] the log is fsynced before
+//!   `commit` returns.
+//! * A checkpoint (explicit, automatic past `checkpoint_after_bytes`, and on close) writes
+//!   dirty pages to the data files, fsyncs them, replaces `meta` and empties the log.
+//! * On open, log records newer than `meta` are re-applied; a torn last record is ignored.
+//! * [`BulkLoader`] fills a new store without the log; see [`bulk`].
 
 mod btree;
 mod bulk;

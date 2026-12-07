@@ -1,6 +1,8 @@
-//! Reading a new password for `graphbuff-server users` and the first administrator: on a
-//! terminal without echo and twice (the two must match); otherwise the first line of
-//! standard input. The terminal input itself is in `graphbuff-term`.
+//! New password input for `graphbuff-server users` and the first administrator.
+//!
+//! * On a terminal: read twice without echo; the two must match.
+//! * Otherwise: the first line of standard input.
+//! * Terminal input itself is in `graphbuff-term`.
 
 use std::io::{self, IsTerminal};
 

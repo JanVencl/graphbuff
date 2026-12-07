@@ -1,6 +1,8 @@
-//! The real binary with `[embedding]`: models found in the `model` folder next to the
-//! config file, `vector.embed()` over HTTP, the log lines and the `graphbuff_embed_*`
-//! metrics. Without the `embed` feature, `vector.embed()` fails clearly.
+//! Tests of the real binary with `[embedding]`.
+//!
+//! * Models found in the `model` folder next to the config file.
+//! * `vector.embed()` over HTTP, the log lines and the `graphbuff_embed_*` metrics.
+//! * Without the `embed` feature, `vector.embed()` fails clearly.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;

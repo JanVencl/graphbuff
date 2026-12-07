@@ -1,16 +1,13 @@
-//! Memory accounting for query limits.
+//! Per-thread memory accounting for query memory limits.
 //!
-//! [`CountingAllocator`], installed as a program's global allocator, counts the bytes
-//! each thread allocates and frees. A query runs on one thread, so the bytes its thread
-//! holds now minus what it held when the query started is what the query holds: the
-//! engine compares that with the query's memory limit while it runs.
-//!
-//! Shared caches that a query fills on the way (the persistent store's page cache, the
-//! engine's kernel and vector caches) outlive it and are not its memory: their builders
-//! run inside [`exempt`], whose net allocations are not counted.
-//!
-//! Without the allocator nothing is counted ([`is_counting`] is `false`) and memory
-//! limits are not enforced.
+//! * [`CountingAllocator`], installed as the global allocator, counts the bytes each thread
+//!   allocates and frees.
+//! * A query runs on one thread, so its memory is what its thread holds now minus what it
+//!   held when the query started.
+//! * Shared caches filled during a query (page cache, kernel and vector caches) are built
+//!   inside [`exempt`], whose net allocations are not counted.
+//! * Without the allocator nothing is counted, [`is_counting`] is `false` and memory limits
+//!   are not enforced.
 
 // The thread locals below are `const`-initialized; this lint misreads the macro.
 #![allow(clippy::missing_const_for_thread_local)]

@@ -1,6 +1,7 @@
-//! Saved HNSW graphs (and the centroids of compressed multi-vector indexes), end to end on
-//! durable stores: they spare the build after a restart, whatever happened to the store
-//! since they were saved.
+//! Saved HNSW graphs and multi-vector centroids end to end on durable stores.
+//!
+//! They spare the build after a restart, whatever happened to the store since they were
+//! saved.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;

@@ -1,8 +1,9 @@
-//! The clause-by-clause executor that query plans replaced, kept for differential
-//! testing: random queries must give the same rows (or the same error), the same update
-//! statistics and the same graph through both. Updates call the same per-row code as
-//! the planner's update operators, but here every clause materializes all of its rows
-//! before the next one starts.
+//! The clause-by-clause executor that query plans replaced, kept for differential testing.
+//!
+//! * Random queries must give the same rows (or error), update statistics and graph through
+//!   both.
+//! * Updates call the same per-row code as the planner's update operators.
+//! * Every clause materializes all its rows before the next starts.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;

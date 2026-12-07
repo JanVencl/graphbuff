@@ -1,15 +1,12 @@
 //! Pull-based execution of read operators.
 //!
-//! A read-only chain of the plan (everything between two updates) becomes a chain of
-//! [`Stream`]s. A stream hands out rows in batches: [`Stream::next`] asks for *at most*
-//! `max` rows, and every stream asks its own input for no more than it can use. A
-//! `LIMIT 10` therefore asks for 10 rows, which asks the expansion below it for 10, which
-//! reads only as much of the adjacency list as it needs. Operators that need all of their
-//! input (aggregation, sorting) pull it in batches of [`BATCH`]; aggregation keeps only
-//! its groups, not the rows.
-//!
-//! Streams borrow the store immutably for `'a`; updates run outside of them (see
-//! `Executor::run_op`).
+//! * Each read-only stretch of a plan (between two updates) runs as a chain of [`Stream`]s.
+//! * [`Stream::next`] returns at most `max` rows, and no stream asks its input for more
+//!   rows than it can use, so `LIMIT` stops scans and expansions early.
+//! * Aggregation and sorting pull their whole input in batches of [`BATCH`]; aggregation
+//!   keeps only its groups.
+//! * Streams borrow the store immutably for `'a`; updates run outside them (see
+//!   `Executor::run_op`).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};

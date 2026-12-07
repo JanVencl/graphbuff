@@ -1,10 +1,11 @@
-//! The clocks the engine reads.
+//! Wall and monotonic clocks for the engine.
 //!
-//! Natively these are the ones of `std::time`. In a browser (`wasm32-unknown-unknown`)
-//! `std` has no clock, so the page that instantiates the module supplies two functions in
-//! its `env` imports: `graphbuff_unix_ms` (milliseconds since the Unix epoch, `Date.now()`)
-//! and `graphbuff_monotonic_ms` (milliseconds on a clock that never goes back,
-//! `performance.now()`).
+//! * Natively: the clocks of `std::time`.
+//! * In a browser (`wasm32-unknown-unknown`), where `std` has no clock, the page supplies
+//!   two `env` imports:
+//!   * `graphbuff_unix_ms`: milliseconds since the Unix epoch (`Date.now()`);
+//!   * `graphbuff_monotonic_ms`: milliseconds on a clock that never goes back
+//!     (`performance.now()`).
 
 use std::time::Duration;
 

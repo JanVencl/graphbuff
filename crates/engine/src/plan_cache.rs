@@ -1,23 +1,29 @@
 //! Statements kept parsed and planned for reuse.
 //!
-//! A statement run again by its text skips parsing, and planning while its plan still
-//! fits. Each [`Database`](crate::Database) keeps the statements run on it by their
-//! text; a [`DatabaseManager`](crate::DatabaseManager) keeps those its sessions and
-//! [`DatabaseManager::prepare`](crate::DatabaseManager::prepare) parse, with a plan for
-//! each database they run on. A plan depends on more than the text, so it is kept with
-//! what it was made from and checked against that before each reuse:
+//! * A statement run again by its text skips parsing, and planning while its plan still
+//!   fits.
+//! * Each [`Database`](crate::Database) keeps the statements run on it, by text.
+//! * A [`DatabaseManager`](crate::DatabaseManager) keeps the statements its sessions and
+//!   [`DatabaseManager::prepare`](crate::DatabaseManager::prepare) parse, with a plan per
+//!   database they run on.
+//! * Only graph queries are kept, not commands (some hold passwords).
+//!
+//! ## Reuse checks
+//!
+//! A plan is kept with what it was made from and checked against it before each reuse:
 //!
 //! * the database it was made for;
-//! * the index definitions (a fingerprint of them): seeks need their index;
-//! * the procedures `CALL` resolves against (the same registry);
+//! * a fingerprint of the index definitions (seeks need their index);
+//! * the procedure registry `CALL` resolves against;
 //! * whether, and how, read queries may run as kernels (part of the key);
 //! * the statistics the planner read (node, label, type and index counts): the plan is
-//!   made again once one of them has more than doubled or halved since.
+//!   rebuilt once one has more than doubled or halved.
 //!
-//! Plans whose making read anything else are not kept: those that read parameter values
-//! (a property map given as a parameter, procedure arguments defaulted when a parameter
-//! is missing) and those that weighed running as kernels (which depends on what the
-//! kernel cache holds; such queries run long enough that planning does not matter).
+//! Plans whose making read anything else are not kept:
+//!
+//! * plans that read parameter values (a property map given as a parameter, procedure
+//!   arguments defaulted for a missing parameter);
+//! * plans that weighed running as kernels, which depends on the kernel cache's contents.
 
 use std::collections::HashMap;
 use std::ops::Deref;

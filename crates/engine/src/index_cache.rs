@@ -1,8 +1,10 @@
-//! Caches of index contents the engine keeps in memory (vector matrices, full-text
-//! postings) for one committed state, kept up to date with later commits:
-//! [`Database`](crate::Database) reports each commit's changes ([`IndexCache::published`]),
-//! and the first query on a later state applies them instead of building the contents
-//! again. Contents that take long to build are also kept in files, next to the store's.
+//! In-memory caches of index contents (vector matrices, full-text postings) for one
+//! committed state, kept current with later commits.
+//!
+//! * [`Database`](crate::Database) reports each commit's changes
+//!   ([`IndexCache::published`]); the first query on a later state applies them instead of
+//!   rebuilding.
+//! * Contents that are slow to build are also saved in files next to the store's.
 
 use std::collections::HashMap;
 use std::io;

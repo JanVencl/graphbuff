@@ -1,8 +1,16 @@
-//! Query plans: a tree of operators built from the AST, run by the executor.
+//! Query plans: trees of operators built from the AST and run by the executor.
 //!
-//! Each query part (the pieces of a `UNION`) becomes one operator tree. Leaves are
-//! [`Operator::Start`], which yields one empty row; every other operator has exactly one
-//! input. `RETURN` and `WITH` are split into their steps:
+//! * Each query part (each side of a `UNION`) becomes one operator tree.
+//! * Leaves are [`Operator::Start`], which yields one empty row; every other operator has
+//!   exactly one input.
+//! * Read operators run as pull-based streams ([`crate::stream`]); each asks its input for
+//!   no more rows than it can use, so `LIMIT` stops scans and expansions early.
+//! * Updates are eager: everything below an update runs to completion first, so it applies
+//!   to every row.
+//!
+//! ## `RETURN` and `WITH`
+//!
+//! They are split into steps:
 //!
 //! ```text
 //! Filter (WITH … WHERE)
@@ -13,20 +21,23 @@
 //!           Project | Aggregate    outputs = projected columns, then the source row
 //! ```
 //!
-//! A projection keeps its input row behind its output columns (the frame's `hidden`
-//! scope) until `Select`, so that `ORDER BY` can use variables that are not returned.
+//! A projection keeps its input row behind its output columns (the frame's `hidden` scope)
+//! until `Select`, so `ORDER BY` can use variables that are not returned.
 //!
-//! `MATCH` is planned into steps ([`MatchPlan`]): one start step per pattern part (the
-//! part's cheaper end: an already bound node, an index seek, the smallest label scan, or
-//! all nodes; or a relationship found by a relationship index seek), then one expansion
-//! per relationship, a path projection for `p = (…)`, and the `WHERE` filter. Anonymous nodes and relationships get hidden columns, dropped after
-//! the match. Relationship uniqueness is checked against the relationships bound earlier
-//! in the same `MATCH`.
+//! ## `MATCH`
 //!
-//! Read operators run as pull-based streams ([`crate::stream`]): each asks its input for
-//! at most as many rows as it can still use, so `LIMIT` stops scans and expansions early.
-//! Updates are eager: everything below an update is run to completion first, so an
-//! update always applies to every row.
+//! Planned into steps ([`MatchPlan`]):
+//!
+//! 1. One start step per pattern part, at its cheaper end: an already bound node, an index
+//!    seek, the smallest label scan, or all nodes; or a relationship from a relationship
+//!    index seek.
+//! 2. One expansion per relationship.
+//! 3. A path projection for `p = (…)`.
+//! 4. The `WHERE` filter.
+//!
+//! * Anonymous nodes and relationships get hidden columns, dropped after the match.
+//! * Relationship uniqueness is checked against relationships bound earlier in the same
+//!   `MATCH`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

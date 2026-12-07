@@ -1,38 +1,48 @@
-//! The encoder models in Burn, with weights read straight from a Hugging Face
-//! `model.safetensors` (F32, F16 or BF16; one tensor at a time, so that the whole file is
-//! never in memory):
+//! Encoder models in Burn, with weights read from a Hugging Face `model.safetensors` (F32,
+//! F16 or BF16), one tensor at a time so the whole file is never in memory.
 //!
-//! - BERT (`BertModel` key names, with or without a `bert.` prefix) and XLM-RoBERTa (the
-//!   same names, perhaps with a `roberta.` prefix; positions start after the padding id);
-//! - nomic-bert (`NomicBertModel`: one `Wqkv` projection, rotary positions, SwiGLU, no
-//!   biases).
+//! ## Architectures
 //!
-//! embeddings (word + token type [+ position], gathered on the host; LayerNorm) → N ×
-//! (self-attention [rotary on queries and keys], add & norm, feed-forward [GELU or
-//! SwiGLU], add & norm) → pooling (mean over the mask, or the first token) → optional L2
-//! normalization. Matches `transformers` to about 1e-6 (tests/golden.rs).
+//! * BERT: `BertModel` key names, with or without a `bert.` prefix.
+//! * XLM-RoBERTa: the same names, possibly with a `roberta.` prefix; positions start after
+//!   the padding id.
+//! * nomic-bert (`NomicBertModel`): one `Wqkv` projection, rotary positions, SwiGLU, no
+//!   biases.
 //!
-//! In f32 (the default) every weight is an f32 tensor. The reduced precisions
-//! ([`Precision`]) change only the large products and the word embeddings:
+//! ## Forward pass
 //!
-//! - on the CPU, the projections (attention and feed-forward) are [`Packed`] as int8 or
-//!   f16 and run on the host by [`crate::kernels`], with the bias and the GELU or SwiGLU
-//!   applied as each tile is computed. The whole encoder stack then runs on the host
-//!   (layer norms, rotary positions and attention in f32, each text only as long as its own
-//!   tokens); pooling and the optional heads stay f32 tensors. For int8, the inputs of the
-//!   projections behind a layer norm are smoothed with that norm's weights (no calibration
-//!   data). The word embeddings are kept as int8 rows (with a scale each) or f16;
-//! - on a GPU with f16 shaders (`f16` only), the projection weights are f16 tensors and
-//!   their products run in f16; the rest stays f32.
+//! 1. Embeddings: word + token type [+ position], gathered on the host, then LayerNorm.
+//! 2. N layers of: self-attention (rotary on queries and keys), add & norm, feed-forward
+//!    (GELU or SwiGLU), add & norm.
+//! 3. Pooling: mean over the mask, or the first token.
+//! 4. Optional L2 normalization.
 //!
-//! Optional heads on the last hidden states (bge-m3): `sparse_linear` (hidden → 1), whose
-//! ReLU is each token's lexical weight, and `colbert_linear` (hidden → n), a vector per
-//! token after the first.
+//! Results match `transformers` to about 1e-6 (`tests/golden.rs`).
 //!
-//! With rotary scaling (nomic-bert's dynamic NTK), a text longer than the model was
-//! trained on gets a larger rotary base, from its own length: Nomic's code takes the
-//! padded batch's, which would make a vector depend on the texts batched with it. A text
-//! embedded alone gets the same vector either way.
+//! ## Precision
+//!
+//! In f32 (the default) every weight is an f32 tensor. Reduced precisions ([`Precision`])
+//! change only the large products and the word embeddings:
+//!
+//! * CPU: the attention and feed-forward projections are [`Packed`] as int8 or f16 and run
+//!   on the host by [`crate::kernels`], with bias and GELU or SwiGLU applied per tile.
+//!   * The whole encoder stack then runs on the host: layer norms, rotary positions and
+//!     attention in f32, each text only as long as its own tokens.
+//!   * Pooling and the optional heads stay f32 tensors.
+//!   * For int8, inputs of projections behind a layer norm are smoothed with that norm's
+//!     weights (no calibration data).
+//!   * Word embeddings are kept as int8 rows (one scale each) or f16.
+//! * GPU with f16 shaders (`f16` only): projection weights are f16 tensors and their
+//!   products run in f16; the rest stays f32.
+//!
+//! ## Heads and rotary scaling
+//!
+//! * Optional heads on the last hidden states (bge-m3): `sparse_linear` (hidden → 1), whose
+//!   ReLU is each token's lexical weight; `colbert_linear` (hidden → n), a vector per token
+//!   after the first.
+//! * With rotary scaling (nomic-bert's dynamic NTK), a text longer than the trained length
+//!   gets a larger rotary base computed from its own length, not the padded batch's, so a
+//!   vector never depends on the texts batched with it.
 
 use std::path::Path;
 

@@ -1,6 +1,8 @@
-//! Loaded models, shared by concurrent queries: each is loaded on first use, once, and
-//! the least recently used ones are dropped beyond a limit. A query that still uses a
-//! dropped model keeps its copy until it finishes.
+//! Cache of loaded models, shared by concurrent queries.
+//!
+//! * Each model is loaded once, on first use.
+//! * Beyond a limit, the least recently used models are dropped.
+//! * A query still using a dropped model keeps its copy until it finishes.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

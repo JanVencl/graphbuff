@@ -1,14 +1,13 @@
 //! graphbuff in the browser: an in-memory database behind a small C interface, built for
 //! `wasm32-unknown-unknown` and driven from JavaScript (see `www/graphbuff.js`).
 //!
-//! A query answers with the JSON the HTTP API of `graphbuff-server` sends:
-//! `{"columns": [...], "rows": [[...]], "stats": {...}}`, or
-//! `{"error": {"code": "...", "message": "..."}}` (with `"offset"` for a syntax error).
-//!
-//! The interface is plain exported functions over the module's memory, without a binding
-//! generator, so the crate has no dependency besides the engine. Text crosses as UTF-8:
-//! JavaScript writes it into a buffer from [`gb_alloc`], and reads the answer of
-//! [`gb_run`] from [`gb_result`].
+//! * A query answers with the JSON of `graphbuff-server`'s HTTP API:
+//!   `{"columns": [...], "rows": [[...]], "stats": {...}}`, or
+//!   `{"error": {"code": "...", "message": "..."}}` (with `"offset"` for a syntax error).
+//! * The interface is plain exported functions over the module's memory, with no binding
+//!   generator, so the only dependency is the engine.
+//! * Text crosses as UTF-8: JavaScript writes it into a buffer from [`gb_alloc`] and reads
+//!   the answer of [`gb_run`] from [`gb_result`].
 
 use graphbuff::json::{self, Json};
 use graphbuff::{DatabaseManager, Error};

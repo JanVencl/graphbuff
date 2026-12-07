@@ -1,6 +1,8 @@
-//! Text and lookup indexes, end to end: `CREATE TEXT INDEX` and `CREATE LOOKUP INDEX` on
-//! every store, index seeks for `STARTS WITH`, `ENDS WITH` and `CONTAINS` on nodes and
-//! relationships (the same rows as without the index), updates, and transactions.
+//! Text and lookup indexes end to end on every store.
+//!
+//! Covers `CREATE TEXT INDEX` and `CREATE LOOKUP INDEX`, index seeks for `STARTS WITH`,
+//! `ENDS WITH` and `CONTAINS` on nodes and relationships (same rows as without the index),
+//! updates and transactions.
 
 use std::fs;
 use std::path::PathBuf;

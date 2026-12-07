@@ -1,6 +1,10 @@
-//! One model, one process: load time, texts/s at batch sizes 1, 32 and 128, and memory
-//! (the resident set after loading, and the process's peak, which includes the largest
-//! batch's activations). Run once per model and precision.
+//! Per-model benchmark: load time, texts/s at batch sizes 1, 32 and 128, and memory. Run
+//! once per model and precision.
+//!
+//! * Memory is the resident set after loading and the process's peak, which includes the
+//!   largest batch's activations.
+//! * Input: 256 sentences of 8 to 40 words (about 10 to 50 tokens), embedded as documents;
+//!   a batch of 1 is one text per call.
 //!
 //! ```text
 //! cargo run --release -p graphbuff-embed --example precisionbench -- --model path/to/model/minilm
@@ -8,12 +12,14 @@
 //! cargo run --release -p graphbuff-embed --example precisionbench --features gpu -- --model ... --device gpu
 //! ```
 //!
-//! Options: `--model DIR` (default: the tiny test fixture), `--precision f32|f16|int8`
-//! (default: as the model's model.toml says), `--device cpu|gpu`, `--threads N` (0: half
-//! the cores), `--seconds S` (time per batch size, default 3), `--batches 1,32,128`.
+//! Options:
 //!
-//! The texts are 256 sentences of 8 to 40 words (about 10 to 50 tokens), embedded as
-//! documents, in batches of the given size; a batch of 1 is one text per call.
+//! * `--model DIR`: default is the tiny test fixture.
+//! * `--precision f32|f16|int8`: default is the model's `model.toml`.
+//! * `--device cpu|gpu`
+//! * `--threads N`: 0 means half the cores.
+//! * `--seconds S`: time per batch size, default 3.
+//! * `--batches 1,32,128`
 
 use std::path::PathBuf;
 use std::time::Instant;

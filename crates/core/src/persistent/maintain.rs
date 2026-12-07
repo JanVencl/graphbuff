@@ -1,6 +1,7 @@
-//! Online backup and the consistency check of a persistent store, both made on a
-//! [`PersistentSnapshot`]: they lock the page cache a page (or a node) at a time, so
-//! writers keep committing while they run.
+//! Online backup and consistency check of a persistent store.
+//!
+//! Both run on a [`PersistentSnapshot`] and lock the page cache one page (or node) at a
+//! time, so writers keep committing.
 
 use std::collections::BTreeMap;
 use std::fs::File;

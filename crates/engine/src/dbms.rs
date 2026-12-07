@@ -1,8 +1,8 @@
 //! Several named databases in one place: a catalog, database commands and sessions.
 //!
-//! A [`DatabaseManager`] owns a set of databases, each with its own [`StorageKind`].
-//! Clients talk to it through a [`Session`], which has a current database (switched
-//! with `USE name`) and also runs the database commands:
+//! * A [`DatabaseManager`] owns a set of databases, each with its own [`StorageKind`].
+//! * Clients use it through a [`Session`], which has a current database (switched with
+//!   `USE name`) and runs the database commands:
 //!
 //! ```text
 //! CREATE [OR REPLACE] DATABASE name [IF NOT EXISTS] [OPTIONS {storage: 'hybrid', …}]
@@ -17,22 +17,28 @@
 //! USE name MATCH … RETURN …     -- run one query against another database
 //! ```
 //!
-//! An alias is another name for a database: everywhere a database name goes (`USE`,
-//! the driver's database), the alias reaches its target. `DUMP DATA` writes a backup of
-//! the database to `dumps/<name>-<unix seconds>/` in the data directory before it is
-//! dropped.
+//! * An alias is another name for a database; wherever a database name goes (`USE`, the
+//!   driver's database), the alias reaches its target.
+//! * `DUMP DATA` writes a backup to `dumps/<name>-<unix seconds>/` in the data directory
+//!   before dropping the database.
 //!
-//! A manager opened on a directory keeps a `catalog` file there (the list of databases,
-//! their storage settings and access, and the aliases) and stores each hybrid database under
-//! `databases/<name>/`. Databases with `memory` storage stay in the catalog across
-//! restarts but come back empty.
+//! ## Storage
 //!
-//! The name `system` ([`SYSTEM_DATABASE`]) is reserved. With the `system-db` feature
-//! every manager also has a system database, for the server's user accounts and roles
-//! ([`DatabaseManager::system_database`]). It is not in the catalog: it lives in
-//! `system/` of the data directory (hybrid storage, synced on every commit), or in
-//! memory for an in-memory manager. It cannot be created, dropped, replaced, restored,
-//! listed by `SHOW DATABASES` or queried with `USE`.
+//! * A manager opened on a directory keeps a `catalog` file there: the databases, their
+//!   storage settings and access, and the aliases.
+//! * Each hybrid database is stored under `databases/<name>/`.
+//! * Databases with `memory` storage stay in the catalog across restarts but come back
+//!   empty.
+//!
+//! ## The system database
+//!
+//! * The name `system` ([`SYSTEM_DATABASE`]) is reserved.
+//! * With the `system-db` feature, every manager has a system database for the server's
+//!   user accounts and roles ([`DatabaseManager::system_database`]).
+//! * It is not in the catalog: it lives in `system/` of the data directory (hybrid storage,
+//!   synced on every commit), or in memory for an in-memory manager.
+//! * It cannot be created, dropped, replaced, restored, listed by `SHOW DATABASES` or
+//!   queried with `USE`.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};

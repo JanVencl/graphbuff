@@ -1,10 +1,13 @@
-//! The server's log: `graphbuff.log` (start-up, settings, connections, failed logins,
-//! errors), `query.log` (queries slower than [`LogConfig::slow_query`]) and `security.log`
-//! (who changed users, roles and databases, terminated transactions, backed up or restored,
-//! and failed logins), one line per event, each starting with a UTC timestamp. Files rotate by size: `graphbuff.log`
-//! becomes `graphbuff.log.1`, and so on, keeping [`LogConfig::keep`] old files.
+//! The server's logs: one line per event, each starting with a UTC timestamp.
 //!
-//! Without a directory both go to standard error, which suits containers.
+//! * `graphbuff.log`: start-up, settings, connections, failed logins, errors.
+//! * `query.log`: queries slower than [`LogConfig::slow_query`].
+//! * `security.log`: changes to users, roles and databases, terminated transactions,
+//!   backups and restores, failed logins.
+//! * Files rotate by size (`graphbuff.log` becomes `graphbuff.log.1`, and so on), keeping
+//!   [`LogConfig::keep`] old files.
+//! * Without a directory, logs go to standard error, which suits containers.
+//! * Query parameters and passwords are never logged.
 //!
 //! ```text
 //! 2026-11-15T18:00:00.123Z INFO  graphbuff-server 0.3.0 listening on http://127.0.0.1:7475
@@ -12,8 +15,6 @@
 //! 2026-11-15T18:00:09.871Z SLOW  1532 ms bolt neo4j alice MATCH (a)-[*..6]->(b) RETURN count(b)
 //! 2026-11-15T18:01:00.000Z AUDIT bolt 10.0.0.7:51234 admin GRANT ROLE editor TO alice: ok
 //! ```
-//!
-//! Query parameters and passwords are never logged.
 
 use std::fmt::Display;
 use std::fs::{self, File, OpenOptions};

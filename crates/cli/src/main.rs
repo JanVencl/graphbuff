@@ -1,7 +1,7 @@
 //! `graphbuff-cli`: a command-line client for graphbuff-server's HTTP/JSON API.
 //!
-//! Runs Cypher given on the command line, in files or on standard input, or at an
-//! interactive prompt when standard input is a terminal.
+//! Runs Cypher from the command line, files or standard input, or at an interactive prompt
+//! when standard input is a terminal.
 
 mod client;
 mod editor;

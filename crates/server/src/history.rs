@@ -1,16 +1,16 @@
-//! The connections that have closed, for `SHOW CONNECTION HISTORY`: who connected from
-//! where, when, for how long, how many statements they ran, and who terminated the
-//! connection if an administrator did.
+//! Closed connections, for `SHOW CONNECTION HISTORY`: who connected from where, when, for
+//! how long, how many statements they ran, and which administrator terminated the
+//! connection, if any.
 //!
-//! The newest records are kept, up to a limit (`connection_history` in `[server]`, 10000
-//! by default; 0 keeps none). With a system database ([`graphbuff::DatabaseManager::system_database`])
-//! they are stored there too, as `(:Connection)` nodes numbered by `seq`, so they
-//! survive restarts: the server loads the newest at start, and drops the oldest past the
-//! limit as it adds new ones.
-//!
-//! A connection's record is written by the thread that served it, after the client has
-//! gone. Records that close while another thread writes are written by that thread
-//! before it lets go, so connections closing together make one write.
+//! * The newest records are kept, up to `connection_history` in `[server]` (default 10000;
+//!   0 keeps none).
+//! * With a system database ([`graphbuff::DatabaseManager::system_database`]) they are also
+//!   stored there as `(:Connection)` nodes numbered by `seq`, so they survive restarts: the
+//!   server loads the newest at start and drops the oldest past the limit.
+//! * A record is written by the thread that served the connection, after the client has
+//!   gone.
+//! * Records of connections that close while another thread writes are written by that
+//!   thread, so connections closing together make one write.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};

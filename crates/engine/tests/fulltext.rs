@@ -1,6 +1,7 @@
-//! Full-text indexes, end to end: `CREATE FULLTEXT INDEX` on every store,
-//! `db.index.fulltext.queryNodes` / `queryRelationships` (query syntax, scoring order,
-//! options), analyzers, and transactions.
+//! Full-text indexes end to end on every store.
+//!
+//! Covers `CREATE FULLTEXT INDEX`, `db.index.fulltext.queryNodes` / `queryRelationships`
+//! (query syntax, scoring order, options), analyzers and transactions.
 
 use std::fs;
 use std::path::PathBuf;

@@ -1,8 +1,7 @@
-//! TLS 1.3 and 1.2 with rustls, and the ring or RustCrypto crypto provider.
+//! TLS 1.3 and 1.2 with rustls, on the ring or RustCrypto crypto provider.
 //!
-//! A [`TlsStream`] may be cloned into a reader and a writer on different threads: the
-//! clones share the TLS session behind a mutex, which is never held while waiting for
-//! the client to send something.
+//! A [`TlsStream`] may be cloned into a reader and a writer on different threads. The
+//! clones share the TLS session behind a mutex, never held while waiting for the client.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;

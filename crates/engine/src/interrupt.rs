@@ -1,14 +1,16 @@
 //! Query timeouts, cancellation and memory limits.
 //!
-//! A query runs with [`QueryOptions`]: an optional time limit and an optional
-//! [`CancelHandle`]. The executor checks them while it works (once per row produced or
-//! candidate looked at, reading the clock every few hundred checks), so a long query
-//! stops soon after its limit passes or it is cancelled, and fails with
-//! [`Error::Timeout`] or [`Error::Cancelled`]. A memory limit is checked at the same
-//! times, against the memory the query's thread took since the query started (see
-//! [`graphbuff_core::accounting`]), and fails with [`Error::MemoryLimit`]. A writing query
-//! that stops is rolled back like any failed query; in an explicit transaction the whole
-//! transaction rolls back.
+//! * A query runs with [`QueryOptions`]: an optional time limit and an optional
+//!   [`CancelHandle`].
+//! * The executor checks them once per row produced or candidate examined, reading the
+//!   clock every few hundred checks, so a query stops soon after its limit passes or it is
+//!   cancelled.
+//! * It then fails with [`Error::Timeout`] or [`Error::Cancelled`].
+//! * A memory limit is checked at the same points, against the memory the query's thread
+//!   took since the query started (see [`graphbuff_core::accounting`]), and fails with
+//!   [`Error::MemoryLimit`].
+//! * A stopped writing query rolls back like any failed query; in an explicit transaction,
+//!   the whole transaction rolls back.
 
 use std::cell::Cell;
 use std::sync::Arc;

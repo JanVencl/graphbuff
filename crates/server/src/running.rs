@@ -1,12 +1,12 @@
-//! The transactions open on a server and the statements they run, for
-//! `SHOW TRANSACTIONS` and `TERMINATE TRANSACTIONS`.
+//! Open transactions and their running statements, for `SHOW TRANSACTIONS` and
+//! `TERMINATE TRANSACTIONS`.
 //!
-//! Every query run on its own (over HTTP or Bolt) is a transaction for as long as it
-//! runs; an explicit transaction is one from its begin to its commit or rollback, and
-//! shows the statement it is running, if any. Each gets an id `DATABASE-transaction-N`.
-//!
-//! Terminating one stops it: a query run on its own is cancelled (and rolled back); an
-//! explicit transaction is rolled back, cancelling its statement if it runs one.
+//! * A query run on its own (over HTTP or Bolt) is a transaction while it runs.
+//! * An explicit transaction lasts from begin to commit or rollback, and shows its running
+//!   statement, if any.
+//! * Each gets an id `DATABASE-transaction-N`.
+//! * Terminating a query run on its own cancels and rolls it back; terminating an explicit
+//!   transaction rolls it back, cancelling any running statement.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};

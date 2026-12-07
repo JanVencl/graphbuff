@@ -14,14 +14,18 @@
 //! ```
 //!
 //! ## Architecture
-//! * `graphbuff-cypher` parses query text into an AST,
-//! * this crate executes the AST clause by clause against a [`GraphStore`],
-//! * `graphbuff-core` defines the storage trait and the in-memory [`MemoryGraph`].
 //!
-//! Every query runs in its own transaction: if any part of a writing query fails,
-//! all of its changes are rolled back. Read queries run on a snapshot of the last
-//! commit, so they neither wait for a writing query nor see its changes before it
-//! commits (see [`Database`]).
+//! * `graphbuff-cypher` parses query text into an AST.
+//! * This crate plans the AST (`plan`) and runs the plan against a [`GraphStore`].
+//! * `graphbuff-core` defines the storage trait and the stores, such as the in-memory
+//!   [`MemoryGraph`].
+//!
+//! ## Transactions
+//!
+//! * Every query runs in its own transaction: if any part of a writing query fails, all its
+//!   changes are rolled back.
+//! * Read queries run on a snapshot of the last commit, so they neither wait for a writing
+//!   query nor see its changes before it commits (see [`Database`]).
 
 // Used as `crate::hnsw`, `crate::csv`, … as when they were modules of this crate.
 use graphbuff_ann::{hnsw, plaid};

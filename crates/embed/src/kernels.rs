@@ -1,19 +1,16 @@
-//! Matrix products for the reduced precisions on the CPU: `y = act(x · Wᵀ + b)` with `W`
-//! kept as int8 (one scale per output row) or as f16, and the bias and activation applied
-//! to each tile as it is computed.
+//! CPU matrix products for reduced precisions: `y = act(x · Wᵀ + b)`, with `W` as int8 (one
+//! scale per output row) or f16, and bias and activation applied per tile.
 //!
-//! - int8: `x` is quantized per row (per token) to int8 with a symmetric scale, and the
-//!   products are summed in i32: with AVX-512 VNNI (`vpdpbusd`, 64 products per
-//!   instruction) or AVX2 (`vpmaddubsw` on the magnitudes, then `vpmaddwd`). The sums are
-//!   exact; the error is the rounding of `x` and `W` to 8 bits.
-//! - f16: the weights are widened to f32 as they are read (F16C) and multiplied in f32
-//!   (FMA); the error is the rounding of `W` to f16.
-//!
-//! The weights are packed in panels of `P` output columns (the vector width) so that the
-//! inner loop reads them in order, and each task computes `MR` rows × one panel. Without
-//! the instructions there is a portable version, which the tests compare against; the
-//! embedder does not use it (it runs such a model in f32 instead, see
-//! [`Isa::for_int8`]).
+//! * int8: `x` is quantized per row (per token) to int8 with a symmetric scale, and
+//!   products are summed exactly in i32, with AVX-512 VNNI (`vpdpbusd`) or AVX2
+//!   (`vpmaddubsw` on magnitudes, then `vpmaddwd`). The only error is rounding `x` and `W`
+//!   to 8 bits.
+//! * f16: weights are widened to f32 as read (F16C) and multiplied in f32 (FMA). The only
+//!   error is rounding `W` to f16.
+//! * Weights are packed in panels of `P` output columns (the vector width) so the inner
+//!   loop reads them in order; each task computes `MR` rows × one panel.
+//! * A portable version exists for the tests to compare against. The embedder does not use
+//!   it; without the instructions it runs the model in f32 (see [`Isa::for_int8`]).
 
 use burn::tensor::f16;
 use rayon::prelude::*;

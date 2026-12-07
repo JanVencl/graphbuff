@@ -1,38 +1,40 @@
 //! Page cache and redo log for persistent storage.
 //!
-//! Every data file is an array of [`PAGE_SIZE`] pages. The [`Pager`] keeps a bounded
-//! set of them in memory and evicts the least recently used clean-or-committed page
-//! when it needs room.
+//! Every data file is an array of [`PAGE_SIZE`] pages. The [`Pager`] keeps a bounded set in
+//! memory and evicts the least recently used page that is clean or committed.
 //!
 //! ## Concurrent reads
-//! The pager lives behind a striped reader-writer lock (see `scan::Shared`). A cache hit
-//! needs only a shared lock ([`Pager::cached`]): it records the use in the frame's atomic
-//! `used` stamp instead of moving the frame in the LRU list, and eviction moves frames
-//! whose stamp is newer than their place in the list before choosing a victim, so the
-//! victim is still the least recently used page. Misses ([`Pager::load`]), eviction,
-//! writes, commits and checkpoints take the lock exclusively.
+//!
+//! * The pager sits behind a striped reader-writer lock (see `scan::Shared`).
+//! * A cache hit ([`Pager::cached`]) takes only a shared lock and records the use in the
+//!   frame's atomic `used` stamp instead of moving it in the LRU list.
+//! * Before choosing a victim, eviction moves frames whose stamp is newer than their list
+//!   position, so the victim is still the least recently used.
+//! * Misses ([`Pager::load`]), eviction, writes, commits and checkpoints take the lock
+//!   exclusively.
 //!
 //! ## Transactions
-//! While a transaction is open, the first write to a page saves its before-image and
-//! pins the page, so uncommitted changes never reach a data file ("no steal"). Rollback
-//! copies the before-images back. Commit appends the after-image of every changed page
-//! to the redo log in one checksummed record, after which the pages are unpinned and may
-//! be written to their data files at any time. A transaction larger than the cache
-//! temporarily grows the cache beyond its capacity, up to its size cap
-//! ([`Pager::max_tx_pages`]): changing one page more fails with
-//! [`Error::TransactionTooLarge`], and the caller rolls back.
 //!
-//! A dirty page is never written to its data file before the log record that produced it
-//! is on stable storage, so recovery (re-applying every logged page image since the last
-//! checkpoint) also repairs data pages that were torn by a crash.
+//! * The first write to a page in a transaction saves its before-image and pins the page,
+//!   so uncommitted changes never reach a data file (no steal).
+//! * Rollback copies the before-images back.
+//! * Commit appends the after-image of every changed page to the redo log as one
+//!   checksummed record, then unpins the pages.
+//! * A transaction may grow the cache past its capacity up to [`Pager::max_tx_pages`]; one
+//!   page more fails with [`Error::TransactionTooLarge`], and the caller rolls back.
+//! * A dirty page is written to its data file only after its log record is on stable
+//!   storage, so recovery (re-applying every page image logged since the last checkpoint)
+//!   also repairs data pages torn by a crash.
 //!
 //! ## Versions
-//! Every commit makes a new version. A snapshot reader registers the version it reads
-//! ([`Pager::register`]) and passes it to [`Pager::cached`]. It then reads a page as of
-//! its version: the before-image of a page the open transaction changed, or the image
-//! saved in `history` when a later commit changed the page. Commit
-//! moves its before-images into `history` while any snapshot is registered; they are
-//! dropped once no registered snapshot is old enough to need them.
+//!
+//! * Every commit makes a new version.
+//! * A snapshot reader registers its version ([`Pager::register`]) and passes it to
+//!   [`Pager::cached`].
+//! * It reads each page as of that version: the before-image if the open transaction
+//!   changed the page, or the image in `history` if a later commit did.
+//! * While any snapshot is registered, commit moves its before-images into `history`; they
+//!   are dropped once no registered snapshot needs them.
 
 use std::collections::BTreeMap;
 use std::fs::File;

@@ -1,14 +1,16 @@
-//! Keeping the centroids of a compressed multi-vector index in a file, so that they need
-//! not be trained again, nor every token vector assigned to its nearest, when the
-//! database is opened.
+//! Saved centroids of a compressed multi-vector index, so they need not be retrained, nor
+//! every token vector reassigned, when the database opens.
 //!
-//! The file holds the centroids and residual values, and per token vector the centroid it
-//! was assigned and a hash of what it was kept as (its norm and residual codes), but not the
-//! codes: those are made again from the vectors read from the store, against the centroid
-//! the file gives. A vector whose codes then hash the same is kept exactly as it was;
-//! another, or one the file does not have, is assigned its nearest centroid again. Any
-//! centroid gives correct results (the error of each vector is worked out from the vector
-//! itself), so a file of another state can only make the cells of a few vectors worse.
+//! * The file holds the centroids, the residual values and, per token vector, its centroid
+//!   and a hash of its norm and residual codes.
+//! * Codes are not stored: they are recomputed from the store's vectors against the
+//!   centroid the file gives.
+//! * A vector whose codes hash the same is kept as it was; any other vector is reassigned
+//!   to its nearest centroid.
+//! * Any centroid gives correct results (each vector's error is computed from the vector
+//!   itself), so a stale file only makes a few vectors' cells worse.
+//! * The hash, checksum and writing are shared with saved HNSW graphs (`hnsw/file.rs`).
+//! * A file that is not exactly as expected is ignored.
 //!
 //! ```text
 //! "GBPLAID1" | key | dims u32, bits u8, centroids u32, trained u64
@@ -16,9 +18,6 @@
 //! rows u64 | per row: token key u64, centroid u16, hash u64
 //! checksum u64
 //! ```
-//!
-//! The hash, the checksum and the writing are those of saved HNSW graphs (`hnsw/file.rs`).
-//! A file that is not exactly as expected is ignored.
 
 use std::collections::HashMap;
 use std::io;

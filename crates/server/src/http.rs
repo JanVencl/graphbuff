@@ -1,6 +1,7 @@
-//! Minimal HTTP/1.1: reading requests (with keep-alive, `Content-Length` or chunked
-//! bodies, and `Expect: 100-continue`; the request head and chunk sizes are parsed with
-//! `httparse`) and writing responses.
+//! Minimal HTTP/1.1: reading requests and writing responses.
+//!
+//! * Keep-alive, `Content-Length` or chunked bodies, and `Expect: 100-continue`.
+//! * Request heads and chunk sizes are parsed with `httparse`.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use crate::net::Stream;

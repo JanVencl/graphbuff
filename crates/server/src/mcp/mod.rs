@@ -1,14 +1,14 @@
-//! The Model Context Protocol (MCP) endpoint, for AI agents: `POST /mcp` on a port of its
-//! own ([`McpConfig::bind`]).
+//! The Model Context Protocol (MCP) endpoint for AI agents: `POST /mcp` on its own port
+//! ([`McpConfig::bind`]).
 //!
-//! It speaks both protocol eras: 2026-07-28, where every request carries its version (and
-//! needs no session), and the `initialize`-based 2025-06-18 and 2025-11-25, served
-//! without a session too (no `Mcp-Session-Id` is issued). Responses are single JSON
-//! objects, never SSE streams; `GET` and `DELETE` answer `405`.
-//!
-//! Clients log in with a bearer token only, an API token (`CREATE TOKEN`) or the server
-//! token, never a password. Over MCP nobody is more than an editor: administrative
-//! statements cannot be run here, whatever the role.
+//! * Protocol 2026-07-28, where every request carries its version.
+//! * The `initialize`-based 2025-06-18 and 2025-11-25, served without a session (no
+//!   `Mcp-Session-Id` is issued).
+//! * Responses are single JSON objects, never SSE streams; `GET` and `DELETE` answer `405`.
+//! * Clients authenticate with a bearer token only, an API token (`CREATE TOKEN`) or the
+//!   server token, never a password.
+//! * Nobody is more than an editor over MCP: administrative statements are refused whatever
+//!   the role.
 
 mod bridge;
 mod cypher;

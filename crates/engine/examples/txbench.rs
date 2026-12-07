@@ -1,5 +1,5 @@
-//! Write transaction benchmark: the cost of writing queries, and read latency while a
-//! large write runs.
+//! Write transaction benchmark: the cost of writing queries, and read latency during a
+//! large write.
 //!
 //! ```text
 //! cargo run --release -p graphbuff --example txbench [rows]

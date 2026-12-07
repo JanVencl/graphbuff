@@ -1,6 +1,8 @@
-//! The real binary and its config file: the data folder and logs it names, what the logs
-//! record (start-up, failed logins, slow queries, administrative actions), where the file is looked for and
-//! created, and its errors.
+//! Tests of the real binary and its config file.
+//!
+//! * The data folder and logs it names.
+//! * What the logs record: start-up, failed logins, slow queries, administrative actions.
+//! * Where the file is looked for and created, and its errors.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;

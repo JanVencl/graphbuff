@@ -1,15 +1,15 @@
-//! CSR export benchmark: how long `Database::csr` takes to build and how
-//! much memory it holds, and queries run through Cypher and through the CPU kernels
-//! ([`CpuKernels`]): a whole-graph two-hop count (also as a plain loop over the CSR
-//! arrays), a two-hop aggregate, a filtered aggregate and an `ORDER BY … LIMIT`.
+//! CSR export benchmark: build time and memory of `Database::csr`, and queries through
+//! Cypher and through [`CpuKernels`].
+//!
+//! * Queries: a whole-graph two-hop count (also as a plain loop over the CSR arrays), a
+//!   two-hop aggregate, a filtered aggregate, and an `ORDER BY … LIMIT`.
+//! * Graph: `--people` `(:P {id})` nodes, each with 10 `:FOLLOWS` skewed towards low ids
+//!   (as in `adjbench`) and 3 `:LIKES` to uniformly chosen people.
 //!
 //! ```text
 //! cargo run --release -p graphbuff --example csrbench
 //! cargo run --release -p graphbuff --example csrbench -- --people 1000000 --reps 3
 //! ```
-//!
-//! The graph: `--people` `(:P {id})` nodes, each with 10 `:FOLLOWS` relationships skewed
-//! towards low ids (as in `adjbench`) and 3 `:LIKES` to uniformly chosen people.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

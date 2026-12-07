@@ -1,6 +1,9 @@
-//! A small HTTP/1.1 client, over TLS when the build has it: `GET` for `LOAD CSV` from the
-//! web (`storage.load_csv_urls`), following redirects only to allowed URLs, and `POST`
-//! for the MCP bridge. Status lines, headers and chunk sizes are parsed with `httparse`.
+//! A small HTTP/1.1 client, over TLS when the build has it.
+//!
+//! * `GET` for `LOAD CSV` from the web (`storage.load_csv_urls`), following redirects only
+//!   to allowed URLs.
+//! * `POST` for the MCP bridge.
+//! * Status lines, headers and chunk sizes are parsed with `httparse`.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};

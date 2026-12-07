@@ -1,6 +1,7 @@
-//! Composite and relationship property indexes (`CREATE INDEX … ON (n.a, n.b)`,
-//! `CREATE INDEX … FOR ()-[r:T]-() ON (r.p)`), end to end on every store: seeks, plans,
-//! index upkeep on writes and rollback, schema commands and durability.
+//! Composite and relationship property indexes end to end on every store.
+//!
+//! Covers `CREATE INDEX … ON (n.a, n.b)` and `CREATE INDEX … FOR ()-[r:T]-() ON (r.p)`:
+//! seeks, plans, index upkeep on writes and rollback, schema commands and durability.
 
 use std::fs;
 use std::path::PathBuf;

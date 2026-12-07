@@ -1,25 +1,24 @@
 //! Batched kernels over a [`Csr`] export.
 //!
-//! The kernels work on dense node indexes (`u32`, as in [`Csr`]) and flat arrays, the form
-//! a GPU backend takes. [`Kernels`] is the interface a backend implements; [`CpuKernels`]
-//! is the reference implementation (and the fallback when no GPU is present), splitting
-//! independent work over threads.
+//! Kernels work on dense `u32` node indexes and flat arrays, the form a GPU backend takes.
+//! [`Kernels`] is the backend interface; [`CpuKernels`] is the reference implementation and
+//! the fallback without a GPU, splitting independent work over threads.
 //!
-//! * [`Kernels::expand`]: a batch of rows (one source node each) to the rows of their
-//!   relationships, in the order [`Csr::expand`] gives.
-//! * [`Kernels::propagate`]: one hop of walk counts (how many walks end at each node), the
-//!   whole-graph form of a multi-hop `count(*)`. Walks may use a relationship twice;
-//!   Cypher paths may not, so the planner may use it only where the two agree.
+//! * [`Kernels::expand`]: rows (one source node each) to the rows of their relationships,
+//!   in [`Csr::expand`] order.
+//! * [`Kernels::propagate`]: one hop of walk counts per node, the whole-graph form of a
+//!   multi-hop `count(*)`. Walks may reuse a relationship and Cypher paths may not, so the
+//!   planner uses it only where they agree.
 //! * [`Kernels::bfs`]: hop distances from a set of sources, up to a depth.
-//! * [`Kernels::filter`]: a comparison of a numeric property [`Column`] with a constant,
-//!   with Cypher's three-valued result (a [`Mask`]); masks combine with `AND`, `OR`, `NOT`.
-//! * [`Kernels::aggregate`]: `count`, `sum`, `min`, `max`, `avg` of a column over rows,
-//!   equal to the engine's aggregate functions value for value (rows are taken in order).
+//! * [`Kernels::filter`]: a numeric property [`Column`] compared with a constant, with
+//!   Cypher's three-valued result (a [`Mask`]); masks combine with `AND`, `OR`, `NOT`.
+//! * [`Kernels::aggregate`]: `count`, `sum`, `min`, `max`, `avg` of a column over rows, in
+//!   row order, equal to the engine's aggregates value for value.
 //!   [`Kernels::aggregate_counts`] does the same over walk counts.
 //! * [`Kernels::top_n`]: `ORDER BY column [DESC] LIMIT n` over rows.
 //!
-//! Columns hold integers and floats only: building one over a property that has other
-//! values is `Unsupported`, and the caller runs the query on the row engine instead.
+//! Columns hold integers and floats only. A property with other values is `Unsupported`,
+//! and the caller runs the query on the row engine.
 
 use std::cmp::Ordering;
 use std::ops::Range;

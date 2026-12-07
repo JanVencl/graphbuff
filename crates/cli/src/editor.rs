@@ -1,9 +1,10 @@
-//! The line editor of the interactive prompt: Cypher highlighted as it is typed, cursor
-//! keys, and a history (Up/Down) kept in `~/.graphbuff_history`.
+//! Line editor of the interactive prompt.
 //!
-//! The terminal is in raw mode only while a line is read; statements run with it as it
-//! was, so Ctrl-C then stops the program as usual. A line longer than the terminal is
-//! wide scrolls sideways.
+//! * Cypher is highlighted as it is typed; cursor keys move and edit.
+//! * History (Up/Down) is kept in `~/.graphbuff_history`.
+//! * The terminal is in raw mode only while a line is read, so Ctrl-C stops a running
+//!   statement as usual.
+//! * A line wider than the terminal scrolls sideways.
 
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, Write};

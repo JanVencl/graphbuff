@@ -1,13 +1,17 @@
-//! A disk B+tree of byte-string keys (a sorted set), stored in pages of the index file.
+//! A disk B+tree of unique byte-string keys (a sorted set), stored in pages of the index
+//! file.
 //!
-//! Used for the label index and the property indexes. Keys are unique; the entity id is
-//! part of the key. Leaves are linked left to right for prefix scans.
+//! * Holds the label index and the property indexes; the entity id is part of the key.
+//! * Leaves are linked left to right for prefix scans.
+//! * Deletion does not rebalance, so leaves may become sparse or empty. Scans skip empty
+//!   leaves; the space is reused by later inserts into the same range and released when the
+//!   index is dropped.
+//! * Lookups, scans, insertions and removals work on page bytes in place ([`NodeRef`]): one
+//!   pass over the entry lengths finds the entries, then keys are binary-searched and
+//!   returned as page slices. Only page splits and the consistency check decode a page into
+//!   an owned [`Node`].
 //!
-//! Deletion removes the key from its leaf without rebalancing, so leaves may become
-//! sparse or empty. Scans skip empty leaves; the space is reused once keys are inserted
-//! into the same range again, and released when the index is dropped.
-//!
-//! Page layout:
+//! ## Page layout
 //!
 //! ```text
 //! leaf:     1 u8 | count u16 | next leaf u64 | (key len u16, key)*
@@ -15,11 +19,6 @@
 //! ```
 //!
 //! In an internal node, key `i` is the smallest key reachable through child `i + 1`.
-//!
-//! Lookups, scans, insertions and removals work on the page bytes in place
-//! ([`NodeRef`]): one pass over the entries' lengths finds where each entry starts, and
-//! keys are then binary-searched and handed out as slices of the page. Only splitting a
-//! full page and the consistency check decode a page into an owned [`Node`].
 
 use std::cell::Cell;
 

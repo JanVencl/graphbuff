@@ -1,16 +1,18 @@
-//! OAuth 2.1 for hosted MCP clients (claude.ai, ChatGPT): `graphbuff-server` is its own
-//! authorization server, on the MCP port, when `mcp.public_url` is set.
+//! OAuth 2.1 for hosted MCP clients (claude.ai, ChatGPT): with `mcp.public_url` set,
+//! `graphbuff-server` is its own authorization server on the MCP port.
 //!
-//! - Discovery: protected resource metadata (RFC 9728) and authorization server metadata
-//!   (RFC 8414, and the OpenID path), `WWW-Authenticate` with `resource_metadata` on 401.
-//! - `/oauth/authorize`: a login and consent page; the code flow with PKCE (S256 only),
+//! * Discovery: protected resource metadata (RFC 9728) and authorization server metadata
+//!   (RFC 8414, and the OpenID path); `WWW-Authenticate` with `resource_metadata` on 401.
+//! * `/oauth/authorize`: a login and consent page; the code flow with PKCE (S256 only),
 //!   `iss` in the answer (RFC 9207), `resource` checked when sent (RFC 8707).
-//! - `/oauth/token`: codes (once, within a minute) and rotating refresh tokens (one used
-//!   twice ends its grant). Access tokens are API tokens that work for an hour, only here.
-//! - `/oauth/revoke` (RFC 7009).
-//! - Clients: client ID metadata documents (an `https://` URL as `client_id`, fetched
-//!   with care: public addresses only, no redirects, 64 KiB, 5 s), and clients listed in
-//!   `mcp.oauth_clients`. All are public clients (`none`): PKCE stands in for a secret.
+//! * `/oauth/token`: codes (single use, within a minute) and rotating refresh tokens
+//!   (reusing one ends its grant). Access tokens are API tokens valid for an hour, only on
+//!   this endpoint.
+//! * `/oauth/revoke` (RFC 7009).
+//! * Clients: client ID metadata documents (an `https://` URL as `client_id`, fetched from
+//!   public addresses only, without redirects, up to 64 KiB, within 5 s), and clients
+//!   listed in `mcp.oauth_clients`.
+//! * All clients are public (`none`); PKCE stands in for a secret.
 
 use std::collections::HashMap;
 use std::sync::Mutex;

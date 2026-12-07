@@ -1,8 +1,8 @@
 //! Tokenizer for Cypher.
 //!
-//! Keywords are not distinguished from identifiers here: Cypher keywords are
-//! case-insensitive and context dependent, so the parser checks identifier text.
-//! Arrows (`->`, `<-`) are left as separate `<`, `-`, `>` tokens for the same reason.
+//! * Keywords are returned as identifiers: Cypher keywords are case-insensitive and context
+//!   dependent, so the parser checks identifier text.
+//! * For the same reason arrows (`->`, `<-`) are separate `<`, `-`, `>` tokens.
 
 use graphbuff_core::{Error, Result};
 
