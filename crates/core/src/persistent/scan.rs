@@ -284,11 +284,8 @@ pub(super) fn record_scan(file: u8, size: usize, count: u64) -> impl FnMut(&mut 
 /// Nodes carrying a label, in id order, from the label index.
 pub(super) fn label_scan(root: u64, label: Token) -> impl FnMut(&mut PageReader, &mut Vec<u64>) -> Result<bool> {
     let mut cursor = btree::Cursor::new(root, &label.to_be_bytes());
-    let mut keys = Vec::new();
     move |p, out| {
-        keys.clear();
-        cursor.next_batch(p, SCAN_BATCH, &mut keys)?;
-        out.extend(keys.iter().map(|k| label_key_node(k)));
+        cursor.next_batch(p, SCAN_BATCH, |k| out.push(label_key_node(k)))?;
         Ok(!cursor.done())
     }
 }
