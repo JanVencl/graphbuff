@@ -76,7 +76,17 @@ const RESERVED_NAMESPACES: &[&str] = &["apoc.", "point.", "vector."];
 /// Functions the parser makes for syntax rather than for users to call (`x IS NORMALIZED`
 /// becomes `is normalized`). [`crate::catalog::FUNCTIONS`] lists only what users can call,
 /// so these are kept out of it and `SHOW FUNCTIONS`.
-const INTERNAL_FUNCTIONS: &[&str] = &[IS_NORMALIZED];
+const INTERNAL_FUNCTIONS: &[&str] = &[IS_NORMALIZED, GET_DEGREE, NODE_COUNT, RELATIONSHIP_COUNT];
+
+/// Internal: `get degree(node, direction, types)`, the planner's rewrite of a pattern that
+/// only counts or tests a node's relationships (`'OUTGOING'`, `'INCOMING'` or `'BOTH'`;
+/// no types for any type). `0` for `null`.
+pub(crate) const GET_DEGREE: &str = "get degree";
+/// Internal: `node count([label])`, the store's count of nodes (with the label).
+pub(crate) const NODE_COUNT: &str = "node count";
+/// Internal: `relationship count([types])`, the store's count of relationships (of the
+/// types).
+pub(crate) const RELATIONSHIP_COUNT: &str = "relationship count";
 
 /// Whether `name` (lower-cased, as the parser gives it) is a scalar function that
 /// [`Executor::call_function`] takes: a user-callable built-in in

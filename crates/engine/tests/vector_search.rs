@@ -279,7 +279,8 @@ fn kernels_leave_searches_alone() {
     docs(&db, false);
     db.set_kernel_mode(KernelMode::Always);
     for (search, want) in [("", "90"), ("SEARCH d IN (VECTOR INDEX docs FOR [1, 0] LIMIT 10) ", "10")] {
-        for returns in ["count(*)", "count(d)"] {
+        // (`count(*)` alone would read the stored label count, with no kernel.)
+        for returns in ["count(d.k)", "count(d.year)"] {
             let q = format!("MATCH (d:Doc) {search}RETURN {returns}");
             assert_eq!(rows(&db, &q), [want], "{q}");
             assert_eq!(db.explain(&q).unwrap().contains("Kernel"), search.is_empty(), "{q}");

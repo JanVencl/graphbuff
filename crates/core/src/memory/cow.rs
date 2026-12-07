@@ -468,6 +468,59 @@ impl<K: Ord + Clone, V: Clone> PMap<K, V> {
             }
         }
     }
+
+    /// The entries in descending order.
+    pub(crate) fn iter_rev(&self) -> PMapRevIter<'_, K, V> {
+        let mut it = PMapRevIter { stack: Vec::new(), leaf: &[] };
+        it.descend(&self.root);
+        it
+    }
+}
+
+/// Descending iteration over a [`PMap`].
+pub(crate) struct PMapRevIter<'a, K, V> {
+    /// Branches above the current leaf, with how many children are still to visit.
+    stack: Vec<Level<'a, K, V>>,
+    leaf: &'a [(K, V)],
+}
+
+impl<'a, K, V> PMapRevIter<'a, K, V> {
+    /// Goes down the last children from `node` to a leaf.
+    fn descend(&mut self, mut node: &'a MNode<K, V>) {
+        loop {
+            match node {
+                MNode::Leaf(entries) => {
+                    self.leaf = entries;
+                    return;
+                }
+                MNode::Branch { children, .. } => {
+                    let last = children.len() - 1;
+                    self.stack.push((&children[..], last));
+                    node = &children[last];
+                }
+            }
+        }
+    }
+}
+
+impl<'a, K, V> Iterator for PMapRevIter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    fn next(&mut self) -> Option<(&'a K, &'a V)> {
+        while self.leaf.is_empty() {
+            let (children, i) = self.stack.last_mut()?;
+            if *i == 0 {
+                self.stack.pop();
+                continue;
+            }
+            *i -= 1;
+            let node = &*children[*i];
+            self.descend(node);
+        }
+        let ((k, v), rest) = self.leaf.split_last()?;
+        self.leaf = rest;
+        Some((k, v))
+    }
 }
 
 pub(crate) struct PMapIter<'a, K, V> {
@@ -543,6 +596,10 @@ impl<K: Ord + Clone> PSet<K> {
     pub(crate) fn range(&self, lower: Bound<&K>) -> impl Iterator<Item = &K> + '_ {
         self.0.range(lower).map(|(k, _)| k)
     }
+
+    pub(crate) fn iter_rev(&self) -> impl Iterator<Item = &K> + '_ {
+        self.0.iter_rev().map(|(k, _)| k)
+    }
 }
 
 #[cfg(test)]
@@ -606,6 +663,8 @@ mod tests {
         assert_eq!(m.len(), model.len());
         let all: Vec<(u64, u64)> = m.iter().map(|(k, v)| (*k, *v)).collect();
         assert_eq!(all, model.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>());
+        let rev: Vec<(u64, u64)> = m.iter_rev().map(|(k, v)| (*k, *v)).collect();
+        assert_eq!(rev, model.iter().rev().map(|(k, v)| (*k, *v)).collect::<Vec<_>>());
         for lower in [0u64, 1, 1500, 2999, 5000] {
             for b in [Bound::Included(&lower), Bound::Excluded(&lower)] {
                 let got: Vec<u64> = m.range(b).map(|(k, _)| *k).collect();
@@ -622,6 +681,7 @@ mod tests {
             m.remove(&k);
         }
         assert!(m.is_empty() && m.iter().next().is_none());
+        assert!(m.iter_rev().next().is_none());
     }
 }
 

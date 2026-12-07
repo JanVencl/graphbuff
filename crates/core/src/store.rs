@@ -232,6 +232,25 @@ pub trait GraphStore {
         Ok(None)
     }
 
+    /// The entities of the single-property index on `property` of `label` in the order
+    /// of their values, for `ORDER BY` read from an index; `None` if there is no such index
+    /// or the store cannot read it in order. Only entries whose value is a number or a
+    /// string are yielded: all numbers, then all strings (the reverse with `descending`).
+    /// Numbers come in order of their `f64` approximation ([`f64::total_cmp`]), so values
+    /// that approximate alike (large integers, an integer and an equal float) may come in
+    /// any order among themselves; strings come in byte order. Entries with equal values
+    /// come in any order. [`IndexOrder::skipped`] counts the entries not yielded.
+    fn schema_index_ordered(
+        &self,
+        entity: IndexEntity,
+        label: &str,
+        property: &str,
+        descending: bool,
+    ) -> Result<Option<IndexOrder<'_>>> {
+        let _ = (entity, label, property, descending);
+        Ok(None)
+    }
+
     /// Whether there is a single-property node index on `(:label).property`.
     fn has_index(&self, label: &str, property: &str) -> bool {
         self.index_stats(label, property).is_some()
@@ -378,6 +397,15 @@ pub type BoxedStore = Box<dyn GraphStore + Send + Sync>;
 /// A read-only view of a store's committed state ([`GraphStore::snapshot`]).
 pub type Snapshot = std::sync::Arc<dyn GraphStore + Send + Sync>;
 
+/// The entries of an index in value order ([`GraphStore::schema_index_ordered`]).
+pub struct IndexOrder<'a> {
+    /// Entity ids (a `NodeId` or `RelId` by the index's entity).
+    pub ids: Box<dyn Iterator<Item = u64> + 'a>,
+    /// Entries of the index whose value is neither a number nor a string, which `ids`
+    /// leaves out.
+    pub skipped: usize,
+}
+
 /// Forwards every method (including the ones with defaults) to the boxed store.
 impl<T: GraphStore + ?Sized> GraphStore for Box<T> {
     fn create_node(&mut self, labels: &[String], props: BTreeMap<String, Value>) -> Result<NodeId> {
@@ -508,6 +536,15 @@ impl<T: GraphStore + ?Sized> GraphStore for Box<T> {
         range: &ValueRange,
     ) -> Result<Option<Vec<u64>>> {
         (**self).schema_index_range(entity, label, property, range)
+    }
+    fn schema_index_ordered(
+        &self,
+        entity: IndexEntity,
+        label: &str,
+        property: &str,
+        descending: bool,
+    ) -> Result<Option<IndexOrder<'_>>> {
+        (**self).schema_index_ordered(entity, label, property, descending)
     }
     fn create_constraint(&mut self, def: ConstraintDef) -> Result<()> {
         (**self).create_constraint(def)

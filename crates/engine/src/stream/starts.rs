@@ -93,6 +93,7 @@ impl<'a> NodeStartStep<'a> {
             },
             Start::LabelScan(l) => store.nodes_with_label(l),
             Start::AllNodes => store.all_nodes(),
+            Start::IndexOrdered { label, key, descending } => super::ordered::ordered_nodes(ex, label, key, *descending)?,
             Start::Seek {
                 sources,
                 composite,

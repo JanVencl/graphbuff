@@ -864,8 +864,10 @@ fn corrupt_index_page_fails_a_label_scan() {
     fs::write(&path, bytes).unwrap();
 
     let db = dir.open();
-    let r = db.execute("MATCH (n:A) RETURN count(n)");
+    // (A count alone reads the stored label count, not the index.)
+    let r = db.execute("MATCH (n:A) RETURN n");
     assert!(matches!(r, Err(Error::Storage(_))), "{r:?}");
+    assert_eq!(run(&db, "MATCH (n:A) RETURN count(n)"), vec!["2"]);
     let scan: Vec<_> = db.read(|s| s.nodes_with_label("A").collect());
     assert!(matches!(scan.as_slice(), [Err(Error::Storage(_))]), "{scan:?}");
     // A full scan does not use the index and still works.

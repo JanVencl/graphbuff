@@ -109,6 +109,7 @@ pub(super) fn build_steps<'a>(
                 to_bound,
                 used,
                 reversed,
+                distinct,
             } => {
                 let common = ExpandCommon {
                     scope: scope.clone(),
@@ -125,6 +126,17 @@ pub(super) fn build_steps<'a>(
                     used: used.iter().map(|u| slot(u)).collect(),
                 };
                 match pattern.length {
+                    Some(VarLength { min, max }) if *distinct => Box::new(Expanding::new(
+                        s,
+                        scope.clone(),
+                        PruneExpandStep {
+                            c: common,
+                            min,
+                            max,
+                            row: Vec::new(),
+                            found: Vec::new().into_iter(),
+                        },
+                    )),
                     None => Box::new(Expanding::new(
                         s,
                         scope.clone(),

@@ -50,15 +50,19 @@ mod estimate;
 mod explain;
 mod matching;
 mod part;
+mod rewrite;
 
 use check::*;
 use estimate::*;
 use explain::*;
 use matching::*;
 use part::*;
+use rewrite::*;
 
 pub(crate) use explain::{expr_text, pattern_text};
 pub(crate) use matching::expr_vars;
+#[cfg(test)]
+pub(crate) use rewrite::DISABLED as REWRITES_DISABLED;
 
 /// The plan of a whole query.
 #[derive(Debug, Clone)]
@@ -431,6 +435,13 @@ pub(crate) enum Start {
     },
     LabelScan(String),
     AllNodes,
+    /// The nodes with `label` in the order of `key` (as `ORDER BY`: nulls last ascending,
+    /// first descending; ties in id order), read from an index on it ([`rewrite`]).
+    IndexOrdered {
+        label: String,
+        key: String,
+        descending: bool,
+    },
 }
 
 /// One index-usable constraint: `(:label {key: expr})` or a `WHERE` conjunct. For a
@@ -504,6 +515,10 @@ pub(crate) enum Step {
         to_bound: bool,
         used: Vec<String>,
         reversed: bool,
+        /// Variable length only: each end node is needed once (the rows are only used
+        /// as distinct bindings and the relationships are not used), so the expansion
+        /// finds the reachable nodes instead of every path ([`rewrite`]).
+        distinct: bool,
     },
     /// Binds `var` to the path through `nodes` and `rels` (pattern order; `true` marks a
     /// variable-length relationship, whose column holds a list).
