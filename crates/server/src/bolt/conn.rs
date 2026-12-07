@@ -74,9 +74,14 @@ pub(super) struct Conn<'s> {
     pub(super) stashed: Option<(u8, Fields)>,
     /// The connection as `SHOW CONNECTIONS` lists it.
     pub(super) listed: Option<std::sync::Arc<crate::connections::Entry>>,
+    /// The message being sent, encoded (kept between messages for its capacity).
+    pub(super) message: Vec<u8>,
 }
 
 pub(super) type Fields = Vec<PackValue>;
+
+/// The most message buffer a connection keeps between messages.
+const MESSAGE_KEPT: usize = 64 * 1024;
 pub(super) type Params = BTreeMap<String, Value>;
 pub(super) type Extra = BTreeMap<String, PackValue>;
 
@@ -88,13 +93,41 @@ impl Conn<'_> {
     // ---- writing ----
 
     pub(super) fn send(&mut self, tag: u8, fields: Fields) -> io::Result<()> {
-        let mut buf = Vec::new();
-        packstream::encode(&mut buf, &PackValue::Struct { tag, fields });
-        for chunk in buf.chunks(u16::MAX as usize) {
-            self.out.write_all(&(chunk.len() as u16).to_be_bytes())?;
-            self.out.write_all(chunk)?;
+        self.send_with(|buf| packstream::encode(buf, &PackValue::Struct { tag, fields }))
+    }
+
+    /// Sends a `RECORD` of `row`, encoded straight into the message.
+    pub(super) fn send_record(&mut self, row: &[ResultValue]) -> io::Result<()> {
+        let enc = Encoder {
+            element_ids: self.version.0 >= 5,
+            utc: self.utc,
+        };
+        self.send_with(|buf| {
+            packstream::encode_struct_header(buf, RECORD, 1);
+            packstream::encode_list_header(buf, row.len());
+            for v in row {
+                enc.write_result(buf, v);
+            }
+        })
+    }
+
+    /// Sends the message `encode` writes, in chunks.
+    fn send_with(&mut self, encode: impl FnOnce(&mut Vec<u8>)) -> io::Result<()> {
+        let mut buf = std::mem::take(&mut self.message);
+        buf.clear();
+        encode(&mut buf);
+        let sent = (|| {
+            for chunk in buf.chunks(u16::MAX as usize) {
+                self.out.write_all(&(chunk.len() as u16).to_be_bytes())?;
+                self.out.write_all(chunk)?;
+            }
+            self.out.write_all(&[0, 0])
+        })();
+        // A large result's last row should not stay held: keep a modest buffer only.
+        if buf.capacity() <= MESSAGE_KEPT {
+            self.message = buf;
         }
-        self.out.write_all(&[0, 0])
+        sent
     }
 
     pub(super) fn success(&mut self, meta: BTreeMap<String, PackValue>) -> io::Result<()> {

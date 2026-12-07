@@ -31,14 +31,14 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use graphbuff::cypher::ast::{Query, Statement, UserCommand};
+use graphbuff::cypher::ast::{Statement, UserCommand};
 
 use crate::users::{Access, Principal};
 use crate::running::{Guard, Info, Stop};
 use graphbuff::temporal::{self, NANOS_PER_DAY, NANOS_PER_SECOND};
 use graphbuff::{
-    BoxedStore, CancelHandle, Crs, Error, NodeData, PathData, PlanDescription, Point, QueryOptions, QueryResult,
-    QueryStats, RelData, ResultValue, RowSink, Temporal, Transaction, Value,
+    BoxedStore, CancelHandle, Crs, Error, NodeData, PathData, PlanDescription, Point, PreparedStatement, QueryOptions,
+    QueryResult, QueryStats, RelData, ResultValue, RowSink, Temporal, Transaction, Value,
 };
 
 use crate::packstream::{self, PackValue};
@@ -198,6 +198,7 @@ pub(crate) fn serve(mut stream: Stream, shared: &Shared) {
             tx_stop: None,
             stashed: None,
             listed: crate::connections::current(),
+            message: Vec::new(),
         };
         let _ = conn.run();
         let _ = conn.out.flush();

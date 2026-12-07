@@ -22,7 +22,7 @@ pub(crate) struct Estimator<'e, 's> {
 
 impl Estimator<'_, '_> {
     pub(super) fn nodes(&self) -> f64 {
-        self.ex.store().node_count().max(1) as f64
+        self.ex.node_count_stat().max(1) as f64
     }
 
     /// Share of all nodes that carry every one of `labels`.
@@ -30,22 +30,21 @@ impl Estimator<'_, '_> {
         let n = self.nodes();
         labels
             .iter()
-            .map(|l| self.ex.store().label_count(l) as f64 / n)
+            .map(|l| self.ex.label_count_stat(l) as f64 / n)
             .product()
     }
 
     /// Entities with `label` (a label, or a relationship type).
     pub(super) fn population(&self, entity: IndexEntity, label: &str) -> f64 {
-        let store = self.ex.store();
         match entity {
-            IndexEntity::Node => store.label_count(label) as f64,
-            IndexEntity::Relationship => store.relationship_type_count(label) as f64,
+            IndexEntity::Node => self.ex.label_count_stat(label) as f64,
+            IndexEntity::Relationship => self.ex.type_count_stat(label) as f64,
         }
     }
 
     /// Entities a composite index seek is expected to find.
     pub(super) fn composite_seek(&self, entity: IndexEntity, s: &CompositeSeek) -> f64 {
-        match self.ex.store().schema_index_stats(entity, &s.label, &s.keys) {
+        match self.ex.index_stats_stat(entity, &s.label, &s.keys) {
             Some(st) => st.entries as f64 / st.distinct.max(1) as f64,
             None => self.population(entity, &s.label),
         }
@@ -64,8 +63,7 @@ impl Estimator<'_, '_> {
             // A point index keeps no statistics: a range's share of the entities.
             return self.population(entity, &s.label) * RANGE_SELECTIVITY;
         }
-        let store = self.ex.store();
-        let Some(st) = store.schema_index_stats(entity, &s.label, std::slice::from_ref(&s.key)) else {
+        let Some(st) = self.ex.index_stats_stat(entity, &s.label, std::slice::from_ref(&s.key)) else {
             // A text index keeps no statistics either.
             if s.kind.is_textual() {
                 return self.population(entity, &s.label) * PREFIX_SELECTIVITY;
@@ -89,7 +87,7 @@ impl Estimator<'_, '_> {
             Start::AllNodes => self.nodes(),
             Start::LabelScan(l) | Start::IndexOrdered { label: l, .. } => {
                 let others: Vec<String> = node.labels.iter().filter(|x| *x != l).cloned().collect();
-                self.ex.store().label_count(l) as f64 * self.label_share(&others)
+                self.ex.label_count_stat(l) as f64 * self.label_share(&others)
             }
             Start::Seek { sources, composite, .. } => self.seeks(IndexEntity::Node, sources, composite),
         }
@@ -97,11 +95,10 @@ impl Estimator<'_, '_> {
 
     /// Average relationships per node of `types` (any type if empty) in `dir`.
     pub(super) fn degree(&self, types: &[String], dir: Direction) -> f64 {
-        let store = self.ex.store();
         let rels = if types.is_empty() {
-            store.relationship_count()
+            self.ex.relationship_count_stat()
         } else {
-            types.iter().map(|t| store.relationship_type_count(t)).sum()
+            types.iter().map(|t| self.ex.type_count_stat(t)).sum()
         };
         let d = rels as f64 / self.nodes();
         if dir == Direction::Both { 2.0 * d } else { d }

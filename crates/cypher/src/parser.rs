@@ -26,25 +26,39 @@ mod tests;
 /// switch databases. Use [`parse_statement`] to accept them.
 pub fn parse(src: &str) -> Result<Query> {
     match parse_statement(src)? {
-        Statement::Query {
-            use_db: None,
-            query,
-        } => Ok(query),
-        Statement::Query { .. } | Statement::Use(_) => Err(Error::Unsupported(
-            "USE needs a DatabaseManager session; a single Database has no other databases".into(),
-        )),
-        Statement::Database(cmd) => Err(Error::Unsupported(format!(
-            "{} needs a DatabaseManager session; a single Database cannot manage databases",
-            cmd.name()
-        ))),
-        Statement::User(cmd) => Err(Error::Unsupported(format!(
-            "{} needs graphbuff-server with user accounts",
-            cmd.name()
-        ))),
-        Statement::Transaction(cmd) => Err(Error::Unsupported(format!("{} needs graphbuff-server", cmd.name()))),
-        Statement::Settings(_) => Err(Error::Unsupported("SHOW SETTINGS needs graphbuff-server".into())),
-        Statement::Connection(cmd) => Err(Error::Unsupported(format!("{} needs graphbuff-server", cmd.name()))),
-        Statement::Locks(_) => Err(Error::Unsupported("SHOW LOCKS needs graphbuff-server".into())),
+        Statement::Query { use_db: None, query } => Ok(query),
+        other => Err(other.not_a_plain_query()),
+    }
+}
+
+impl Statement {
+    /// The graph query this statement is, when it is one [`parse`] accepts (no `USE`);
+    /// otherwise the error [`parse`] gives for it.
+    pub fn plain_query(&self) -> Result<&Query> {
+        match self {
+            Statement::Query { use_db: None, query } => Ok(query),
+            other => Err(other.not_a_plain_query()),
+        }
+    }
+
+    fn not_a_plain_query(&self) -> Error {
+        match self {
+            Statement::Query { .. } | Statement::Use(_) => Error::Unsupported(
+                "USE needs a DatabaseManager session; a single Database has no other databases".into(),
+            ),
+            Statement::Database(cmd) => Error::Unsupported(format!(
+                "{} needs a DatabaseManager session; a single Database cannot manage databases",
+                cmd.name()
+            )),
+            Statement::User(cmd) => Error::Unsupported(format!(
+                "{} needs graphbuff-server with user accounts",
+                cmd.name()
+            )),
+            Statement::Transaction(cmd) => Error::Unsupported(format!("{} needs graphbuff-server", cmd.name())),
+            Statement::Settings(_) => Error::Unsupported("SHOW SETTINGS needs graphbuff-server".into()),
+            Statement::Connection(cmd) => Error::Unsupported(format!("{} needs graphbuff-server", cmd.name())),
+            Statement::Locks(_) => Error::Unsupported("SHOW LOCKS needs graphbuff-server".into()),
+        }
     }
 }
 

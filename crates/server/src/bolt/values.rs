@@ -189,6 +189,103 @@ impl Encoder {
     }
 }
 
+/// Writing values straight into a message, without making their [`PackValue`] first: the
+/// same bytes as encoding what [`Encoder::result`] and [`Encoder::value`] make.
+impl Encoder {
+    pub(super) fn write_result(&self, out: &mut Vec<u8>, v: &ResultValue) {
+        match v {
+            ResultValue::Null => packstream::encode(out, &PackValue::Null),
+            ResultValue::Bool(b) => packstream::encode(out, &PackValue::Bool(*b)),
+            ResultValue::Int(i) => packstream::encode_int(out, *i),
+            ResultValue::Float(f) => packstream::encode_float(out, *f),
+            ResultValue::String(s) => packstream::encode_str(out, s),
+            ResultValue::List(items) => {
+                packstream::encode_list_header(out, items.len());
+                for x in items {
+                    self.write_result(out, x);
+                }
+            }
+            ResultValue::Map(m) => {
+                packstream::encode_map_header(out, m.len());
+                for (k, x) in m {
+                    packstream::encode_str(out, k);
+                    self.write_result(out, x);
+                }
+            }
+            ResultValue::Node(n) => self.write_node(out, n),
+            ResultValue::Relationship(r) => self.write_relationship(out, r),
+            // Rare, or small.
+            ResultValue::Path(_) | ResultValue::Temporal(_) | ResultValue::Point(_) => {
+                packstream::encode(out, &self.result(v))
+            }
+        }
+    }
+
+    fn write_value(&self, out: &mut Vec<u8>, v: &Value) {
+        match v {
+            Value::Int(i) => packstream::encode_int(out, *i),
+            Value::Float(f) => packstream::encode_float(out, *f),
+            Value::String(s) => packstream::encode_str(out, s),
+            Value::List(items) => {
+                packstream::encode_list_header(out, items.len());
+                for x in items.iter() {
+                    self.write_value(out, x);
+                }
+            }
+            Value::Map(m) => self.write_props(out, m),
+            _ => packstream::encode(out, &self.value(v)),
+        }
+    }
+
+    fn write_props(&self, out: &mut Vec<u8>, m: &BTreeMap<String, Value>) {
+        packstream::encode_map_header(out, m.len());
+        for (k, x) in m {
+            packstream::encode_str(out, k);
+            self.write_value(out, x);
+        }
+    }
+
+    fn write_node(&self, out: &mut Vec<u8>, n: &NodeData) {
+        packstream::encode_struct_header(out, NODE, if self.element_ids { 4 } else { 3 });
+        packstream::encode_int(out, n.id.0 as i64);
+        packstream::encode_list_header(out, n.labels.len());
+        for l in &n.labels {
+            packstream::encode_str(out, l);
+        }
+        self.write_props(out, &n.properties);
+        if self.element_ids {
+            write_element_id(out, 'n', n.id.0);
+        }
+    }
+
+    fn write_relationship(&self, out: &mut Vec<u8>, r: &RelData) {
+        packstream::encode_struct_header(out, RELATIONSHIP, if self.element_ids { 8 } else { 5 });
+        packstream::encode_int(out, r.id.0 as i64);
+        packstream::encode_int(out, r.start.0 as i64);
+        packstream::encode_int(out, r.end.0 as i64);
+        packstream::encode_str(out, &r.rel_type);
+        self.write_props(out, &r.properties);
+        if self.element_ids {
+            write_element_id(out, 'r', r.id.0);
+            write_element_id(out, 'n', r.start.0);
+            write_element_id(out, 'n', r.end.0);
+        }
+    }
+}
+
+/// [`node_element_id`] (`kind` `n`) or [`rel_element_id`] (`r`), written without
+/// allocating.
+fn write_element_id(out: &mut Vec<u8>, kind: char, id: u64) {
+    use std::io::Write as _;
+    let mut buf = [0u8; 24];
+    let len = {
+        let mut rest = &mut buf[..];
+        write!(rest, "{kind}:{id}").expect("24 bytes hold a u64");
+        24 - rest.len()
+    };
+    packstream::encode_str(out, std::str::from_utf8(&buf[..len]).expect("ASCII"));
+}
+
 pub(super) fn point(p: &Point) -> PackValue {
     let mut fields = vec![PackValue::Int(p.crs().srid())];
     fields.extend(p.coords().iter().map(|c| PackValue::Float(*c)));

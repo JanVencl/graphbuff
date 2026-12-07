@@ -296,6 +296,8 @@ pub(crate) fn accelerate(q: &SingleQuery, ex: &Executor, imported: &[String], mu
     }
     let Some(kop) = recognize(q, &op) else { return op };
     let Some(mplan) = find_match(&op) else { return op };
+    // The choice depends on what the kernel cache holds now.
+    ex.plan_not_reusable();
     // Row cost: the rows of every match step, plus the work above the match.
     let row_cost: f64 = mplan.estimates.iter().sum::<f64>() + mplan.estimates.last().copied().unwrap_or(0.0);
     let Some(kernel_cost) = kernel_cost(accel, ex.store(), &kop) else { return op };

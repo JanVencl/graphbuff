@@ -6,6 +6,12 @@
 //! labels …`, `set property …`). A checkpoint writes the full graph to a snapshot file
 //! and empties the log. On open, the snapshot is loaded and the log is replayed on top.
 //!
+//! Automatic checkpoints (see [`HybridOptions::checkpoint_after_bytes`]) write their
+//! snapshot on a thread of their own, from a copy of the graph as of the commit that
+//! started them (copies share their data), while later commits go on. Once it is
+//! written, the records it covers are dropped from the log: the next commit writes the
+//! later records to a new log, which replaces the old one.
+//!
 //! Directory layout:
 //!
 //! ```text
@@ -21,6 +27,8 @@
 //! checksum check and is cut off on the next open, so the store always recovers to the
 //! last fully committed transaction. Records whose sequence number is already covered by
 //! the snapshot (a crash between writing the snapshot and emptying the log) are skipped.
+//! A new log (`graph.wal.tmp`) or snapshot (`graph.snapshot.tmp`) not yet renamed into
+//! place is from a checkpoint that never finished, and is removed.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -37,6 +45,7 @@ const WAL_MAGIC: &[u8; 8] = b"GBWAL_v9";
 const SNAPSHOT_FILE: &str = "graph.snapshot";
 const SNAPSHOT_TMP: &str = "graph.snapshot.tmp";
 const WAL_FILE: &str = "graph.wal";
+const WAL_TMP: &str = "graph.wal.tmp";
 const LOCK_FILE: &str = "LOCK";
 
 /// When committed data is forced to stable storage.
@@ -57,8 +66,9 @@ pub struct HybridOptions {
     /// Directory holding the snapshot and the log. Created if missing.
     pub dir: PathBuf,
     pub sync: SyncPolicy,
-    /// Take a checkpoint automatically once the log grows beyond this many bytes.
-    /// `0` disables automatic checkpoints.
+    /// Take a checkpoint automatically once the log grows beyond this many bytes (it
+    /// runs beside later commits, see the [module docs](self)). `0` disables automatic
+    /// checkpoints.
     pub checkpoint_after_bytes: u64,
 }
 
@@ -321,7 +331,17 @@ pub struct HybridGraph {
     /// Set when a log write failed and could not be undone. The in-memory state may then
     /// differ from what is on disk, so further writes are refused until the store is reopened.
     poisoned: Option<String>,
+    /// The automatic checkpoint writing its snapshot, if one is.
+    checkpointing: Option<Checkpointing>,
     _lock: File,
+}
+
+/// A checkpoint writing its snapshot on a thread of its own.
+#[derive(Debug)]
+struct Checkpointing {
+    thread: std::thread::JoinHandle<Result<()>>,
+    /// Where the log ended when it started: the snapshot covers the records before.
+    wal_len: u64,
 }
 
 fn io(path: &Path, what: &str) -> impl FnOnce(std::io::Error) -> Error {
@@ -356,10 +376,11 @@ impl HybridGraph {
 
         crate::maintenance::refuse_incomplete_backup(&dir)?;
 
-        // A leftover temporary snapshot is from a checkpoint that never finished.
-        let tmp = dir.join(SNAPSHOT_TMP);
-        if tmp.exists() {
-            fs::remove_file(&tmp).map_err(io(&tmp, "removing"))?;
+        // A leftover temporary snapshot or log is from a checkpoint that never finished.
+        for tmp in [dir.join(SNAPSHOT_TMP), dir.join(WAL_TMP)] {
+            if tmp.exists() {
+                fs::remove_file(&tmp).map_err(io(&tmp, "removing"))?;
+            }
         }
 
         let (mut mem, mut seq) = Self::load_snapshot(&dir.join(SNAPSHOT_FILE))?;
@@ -412,6 +433,7 @@ impl HybridGraph {
             wal_len,
             seq,
             poisoned: None,
+            checkpointing: None,
             _lock: lock,
         })
     }
@@ -572,25 +594,98 @@ impl HybridGraph {
         }
     }
 
-    fn write_snapshot(&self) -> Result<()> {
-        let mut e = Encoder::new();
-        e.buf.extend_from_slice(SNAPSHOT_MAGIC);
-        e.u64(self.seq);
-        self.mem.encode_snapshot(&mut e);
-        let crc = crc32(&e.buf);
-        e.u32(crc);
-
-        let dir = &self.opts.dir;
-        let tmp = dir.join(SNAPSHOT_TMP);
-        let mut f = File::create(&tmp).map_err(io(&tmp, "creating"))?;
-        f.write_all(&e.buf)
-            .and_then(|_| f.sync_all())
-            .map_err(io(&tmp, "writing"))?;
-        drop(f);
-        let dst = dir.join(SNAPSHOT_FILE);
-        fs::rename(&tmp, &dst).map_err(io(&dst, "replacing"))?;
-        sync_dir(dir)
+    /// Starts writing a snapshot of the committed state on a thread of its own.
+    fn start_checkpoint(&mut self) {
+        if self.poisoned.is_some() || self.checkpointing.is_some() {
+            return;
+        }
+        let (dir, mem, seq) = (self.opts.dir.clone(), self.mem.clone(), self.seq);
+        let thread = std::thread::Builder::new()
+            .name("graphbuff-checkpoint".into())
+            .spawn(move || write_snapshot(&dir, &mem, seq));
+        // Without a thread, the next commit tries again.
+        if let Ok(thread) = thread {
+            self.checkpointing = Some(Checkpointing { thread, wal_len: self.wal_len });
+        }
     }
+
+    /// Waits for the checkpoint writing its snapshot, if one is, then drops the records
+    /// its snapshot covers from the log.
+    fn finish_checkpoint(&mut self) -> Result<()> {
+        let Some(c) = self.checkpointing.take() else {
+            return Ok(());
+        };
+        c.thread
+            .join()
+            .unwrap_or_else(|_| Err(Error::Storage("the checkpoint's thread panicked".into())))?;
+        self.drop_log_before(c.wal_len)
+    }
+
+    /// Drops the log's records before byte `end`, which the snapshot covers. The records
+    /// after it (committed while the snapshot was written) go to a new log, which
+    /// replaces this one.
+    fn drop_log_before(&mut self, end: u64) -> Result<()> {
+        let header = WAL_MAGIC.len() as u64;
+        let wal_path = self.opts.dir.join(WAL_FILE);
+        if end == self.wal_len {
+            self.wal.set_len(header).map_err(io(&wal_path, "truncating"))?;
+            self.wal_len = header;
+            return self.wal.sync_all().map_err(io(&wal_path, "syncing"));
+        }
+        let tmp = self.opts.dir.join(WAL_TMP);
+        let rest = self.wal_len - end;
+        let written = (|| {
+            let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&tmp)?;
+            f.write_all(WAL_MAGIC)?;
+            self.wal.seek(SeekFrom::Start(end))?;
+            let copied = std::io::copy(&mut (&mut self.wal).take(rest), &mut f)?;
+            if copied != rest {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the log is shorter than written"));
+            }
+            f.sync_all()?;
+            Ok(f)
+        })();
+        // Until the rename, the old log stays in use: its covered records are skipped
+        // on recovery.
+        let renamed = written.and_then(|f| fs::rename(&tmp, &wal_path).map(|()| f));
+        let f = match renamed {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(io(&wal_path, "replacing")(e));
+            }
+        };
+        self.wal = f;
+        self.wal_len = header + rest;
+        if let Err(e) = sync_dir(&self.opts.dir) {
+            // After a power loss the old log may be found again, without the commits
+            // that follow: refuse them.
+            self.poisoned = Some(e.to_string());
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+/// Writes the snapshot of `mem`, which covers the log up to transaction `seq`, into `dir`.
+fn write_snapshot(dir: &Path, mem: &MemoryGraph, seq: u64) -> Result<()> {
+    let mut e = Encoder::new();
+    e.buf.extend_from_slice(SNAPSHOT_MAGIC);
+    e.u64(seq);
+    mem.encode_snapshot(&mut e);
+    let crc = crc32(&e.buf);
+    e.u32(crc);
+
+    let tmp = dir.join(SNAPSHOT_TMP);
+    let written = File::create(&tmp).and_then(|mut f| f.write_all(&e.buf).and_then(|_| f.sync_all()));
+    drop(e);
+    if let Err(err) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(io(&tmp, "writing")(err));
+    }
+    let dst = dir.join(SNAPSHOT_FILE);
+    fs::rename(&tmp, &dst).map_err(io(&dst, "replacing"))?;
+    sync_dir(dir)
 }
 
 /// Writes `mem` into the backup directory `dest` as a hybrid store: a snapshot file
@@ -618,6 +713,8 @@ pub(crate) fn backup_memory(mem: &MemoryGraph, seq: u64, dest: &Path) -> Result<
 
 impl Drop for HybridGraph {
     fn drop(&mut self) {
+        // While its snapshot is written, the directory is still this store's.
+        let _ = self.finish_checkpoint();
         if self.opts.sync == SyncPolicy::OsBuffered {
             let _ = self.wal.sync_data();
         }
@@ -806,6 +903,9 @@ impl GraphStore for HybridGraph {
     fn indexes(&self) -> Vec<IndexDef> {
         self.mem.indexes()
     }
+    fn index_fingerprint(&self) -> u64 {
+        self.mem.index_fingerprint()
+    }
     fn create_constraint(&mut self, def: ConstraintDef) -> Result<()> {
         let logged = def.clone();
         self.logged(|g| g.create_constraint(def), |_| Some(Op::CreateConstraint(logged)))
@@ -893,11 +993,14 @@ impl GraphStore for HybridGraph {
             self.seq += 1;
         }
         self.mem.commit()?;
+        // The commit itself is durable already; a failed checkpoint only leaves a longer
+        // log, and another starts after a later commit.
+        if self.checkpointing.as_ref().is_some_and(|c| c.thread.is_finished()) {
+            let _ = self.finish_checkpoint();
+        }
         let limit = self.opts.checkpoint_after_bytes;
         if limit > 0 && self.wal_len > limit {
-            // The commit itself is durable already; a failed checkpoint only leaves a
-            // longer log, and is retried after the next commit.
-            let _ = self.checkpoint();
+            self.start_checkpoint();
         }
         Ok(())
     }
@@ -922,16 +1025,14 @@ impl GraphStore for HybridGraph {
             ));
         }
         self.writable()?;
-        self.write_snapshot()?;
+        // An automatic checkpoint still running covers less than this one: it finishes
+        // first (if it fails, this one covers what it would have).
+        let _ = self.finish_checkpoint();
+        self.writable()?;
+        write_snapshot(&self.opts.dir, &self.mem, self.seq)?;
         // The snapshot now covers every logged transaction; empty the log. If this fails
         // the old records stay, and are skipped on recovery by their sequence numbers.
-        let header = WAL_MAGIC.len() as u64;
-        let wal_path = self.opts.dir.join(WAL_FILE);
-        self.wal
-            .set_len(header)
-            .map_err(io(&wal_path, "truncating"))?;
-        self.wal_len = header;
-        self.wal.sync_all().map_err(io(&wal_path, "syncing"))
+        self.drop_log_before(self.wal_len)
     }
 
     fn data_dir(&self) -> Option<&Path> {
@@ -1001,6 +1102,110 @@ mod tests {
         let g = HybridGraph::open(HybridOptions::new(&dir.0)).unwrap();
         let names: Vec<String> = g.constraints().into_iter().map(|c| c.name).collect();
         assert_eq!(names, ["k1", "k3"]);
+    }
+
+    fn node(g: &mut HybridGraph, i: i64) {
+        g.create_node(&["N".into()], BTreeMap::from([("i".to_string(), Value::Int(i))])).unwrap();
+    }
+
+    /// The sequence numbers of the records in the log.
+    fn logged(dir: &Dir) -> Vec<u64> {
+        let bytes = fs::read(dir.0.join(WAL_FILE)).unwrap();
+        assert_eq!(&bytes[..WAL_MAGIC.len()], WAL_MAGIC);
+        Records::new(&bytes, WAL_MAGIC.len()).map(|(_, record)| Decoder::new(record, "record").u64().unwrap()).collect()
+    }
+
+    fn reopen(dir: &Dir) -> HybridGraph {
+        HybridGraph::open(HybridOptions::new(&dir.0).checkpoint_after_bytes(0)).unwrap()
+    }
+
+    #[test]
+    fn commits_go_on_while_a_checkpoint_writes_its_snapshot() {
+        let dir = Dir::new("beside");
+        let mut g = reopen(&dir);
+        for i in 0..3 {
+            node(&mut g, i);
+        }
+        g.start_checkpoint();
+        assert_eq!(g.checkpointing.as_ref().expect("started").wal_len, g.wal_size());
+        // A commit that finds the snapshot written replaces the log; else
+        // `finish_checkpoint` does.
+        for i in 3..5 {
+            node(&mut g, i);
+        }
+        g.finish_checkpoint().unwrap();
+        // The snapshot is of the state when the checkpoint started; the log keeps the
+        // commits made since.
+        let (snapshot, seq) = HybridGraph::load_snapshot(&dir.0.join(SNAPSHOT_FILE)).unwrap();
+        assert_eq!((snapshot.node_count(), seq), (3, 3));
+        assert_eq!(logged(&dir), [4, 5]);
+        assert_eq!(fs::metadata(dir.0.join(WAL_FILE)).unwrap().len(), g.wal_size());
+        assert!(!dir.0.join(WAL_TMP).exists());
+        // Commits go to the new log.
+        node(&mut g, 5);
+        drop(g);
+        let mut g = reopen(&dir);
+        assert_eq!((g.node_count(), g.last_sequence()), (6, 6));
+        // With no commit beside it, the log is emptied.
+        g.start_checkpoint();
+        g.finish_checkpoint().unwrap();
+        assert_eq!(g.wal_size(), WAL_MAGIC.len() as u64);
+        assert_eq!(logged(&dir), [0u64; 0]);
+        // A commit that finds the snapshot written replaces the log.
+        g.start_checkpoint();
+        while !g.checkpointing.as_ref().expect("started").thread.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        node(&mut g, 6);
+        assert!(g.checkpointing.is_none());
+        assert_eq!(logged(&dir), [7]);
+        drop(g);
+        assert_eq!(reopen(&dir).node_count(), 7);
+    }
+
+    #[test]
+    fn automatic_checkpoints_lose_no_commit() {
+        let dir = Dir::new("automatic");
+        {
+            // Every commit starts one, unless one is running.
+            let mut g = HybridGraph::open(HybridOptions::new(&dir.0).checkpoint_after_bytes(1)).unwrap();
+            for i in 0..40 {
+                node(&mut g, i);
+            }
+            // Closing waits for the one running.
+        }
+        assert!(dir.0.join(SNAPSHOT_FILE).exists());
+        let mut g = reopen(&dir);
+        assert_eq!((g.node_count(), g.last_sequence()), (40, 40));
+        g.opts.checkpoint_after_bytes = 1;
+        for i in 40..60 {
+            node(&mut g, i);
+        }
+        // An explicit checkpoint waits for the automatic one, then empties the log.
+        g.checkpoint().unwrap();
+        assert!(g.checkpointing.is_none());
+        assert_eq!(g.wal_size(), WAL_MAGIC.len() as u64);
+        drop(g);
+        assert_eq!(reopen(&dir).node_count(), 60);
+    }
+
+    #[test]
+    fn a_checkpoint_cut_short_loses_nothing() {
+        let dir = Dir::new("cut-short");
+        let mut g = reopen(&dir);
+        for i in 0..3 {
+            node(&mut g, i);
+        }
+        // The snapshot is written, but the log not yet replaced: its records are skipped.
+        g.start_checkpoint();
+        g.checkpointing.take().unwrap().thread.join().unwrap().unwrap();
+        node(&mut g, 3);
+        drop(g);
+        // A new log not renamed into place is dropped.
+        fs::write(dir.0.join(WAL_TMP), b"GBWAL_v9 partial").unwrap();
+        let g = reopen(&dir);
+        assert_eq!((g.node_count(), g.last_sequence()), (4, 4));
+        assert!(!dir.0.join(WAL_TMP).exists());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use graphbuff::cypher::ast::{Query, Statement};
-use graphbuff::{Error, QueryOptions, Value};
+use graphbuff::{Error, PreparedStatement, QueryOptions, Value};
 
 use crate::api;
 use crate::json::{Json, to_value};
@@ -90,9 +90,9 @@ pub(crate) fn uses_load_csv(query: &Query) -> bool {
 
 /// Checks that `stmt` may run over MCP, by `write_cypher` (`write`) or `read_cypher`, and
 /// returns the database it runs on and the query.
-fn allowed(i: &Input, stmt: Statement, current: &str, params: &BTreeMap<String, Value>, write: bool) -> Result<(String, Query), String> {
+fn allowed(i: &Input, stmt: &PreparedStatement, current: &str, params: &BTreeMap<String, Value>, write: bool) -> Result<String, String> {
     let ctx = i.ctx;
-    let (use_db, query) = match stmt {
+    let (use_db, query) = match &**stmt {
         Statement::Query { use_db, query } => (use_db, query),
         Statement::Use(_) => {
             return Err("USE on its own does nothing here: pass `database`, or start the query with USE db".into());
@@ -107,24 +107,22 @@ fn allowed(i: &Input, stmt: Statement, current: &str, params: &BTreeMap<String, 
         Statement::Connection(cmd) => return Err(format!("{} is not available over MCP", cmd.name())),
         Statement::Locks(_) => return Err("SHOW LOCKS is not available over MCP".into()),
     };
-    if uses_load_csv(&query) {
+    if uses_load_csv(query) {
         return Err("LOAD CSV is not allowed over MCP".into());
     }
-    let db = match &use_db {
+    let db = match use_db {
         Some(n) => users::resolve(n, params, "database name").map_err(|e| render::error_text(&e))?,
         None => current.to_string(),
     };
     if ctx.mgr.database(&db).is_err() {
         return Err(format!("database `{db}` does not exist; list_databases gives those you may use"));
     }
-    let (needed, _) = api::authorize_query(&ctx.mgr, &db, &query);
+    let (needed, _) = api::authorize_query(&ctx.mgr, &db, query);
     if needed == Access::Write && !write {
         return Err("this query writes; read_cypher only reads. Use write_cypher (with dry_run to try it first)".into());
     }
-    let stmt = Statement::Query { use_db, query };
-    ctx.authorize(i.who, &stmt, current, params).map_err(|e| render::error_text(&e))?;
-    let Statement::Query { query, .. } = stmt else { unreachable!() };
-    Ok((db, query))
+    ctx.authorize(i.who, stmt, current, params).map_err(|e| render::error_text(&e))?;
+    Ok(db)
 }
 
 pub(crate) fn read_cypher(i: &Input) -> Output {
@@ -157,11 +155,11 @@ pub(crate) fn execute(i: &Input, a: &Args, write: bool) -> Output {
         Ok(s) => s,
         Err(e) => return Output::error(render::error_text(&e)),
     };
-    let (db_name, query) = match allowed(i, stmt, &current, &a.params, write) {
+    let db_name = match allowed(i, &stmt, &current, &a.params, write) {
         Ok(v) => v,
         Err(e) => return Output::error(e),
     };
-    if a.dry_run && query.calls_in_transactions() {
+    if a.dry_run && stmt.query().is_some_and(Query::calls_in_transactions) {
         return Output::error("CALL { … } IN TRANSACTIONS commits as it goes, so it cannot be a dry run");
     }
     let db = match ctx.mgr.database(&db_name) {
@@ -180,12 +178,12 @@ pub(crate) fn execute(i: &Input, a: &Args, write: bool) -> Output {
     let mut rows = Capped::new(a.max_rows, i.limits.max_bytes, !write);
     let result = if a.dry_run {
         db.begin_with_options(&options).and_then(|mut tx| {
-            let r = tx.execute_query_with_options(&query, &a.params, &options);
+            let r = tx.execute_prepared(&stmt, &a.params, &options);
             tx.rollback();
             r
         })
     } else {
-        db.execute_query_streaming(&query, &a.params, &options, &mut rows)
+        db.execute_prepared_streaming(&stmt, &a.params, &options, &mut rows)
     };
     // Stopped at the row cap: not the query's failure.
     let failure = match &result {

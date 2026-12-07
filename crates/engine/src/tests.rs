@@ -5,3 +5,4 @@ mod legacy;
 mod legacy_matcher;
 mod rewrites;
 mod vector_files;
+mod plan_cache;

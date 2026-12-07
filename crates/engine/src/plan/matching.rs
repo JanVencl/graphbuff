@@ -386,11 +386,10 @@ pub(super) fn choose_start(
         return Start::Bound;
     }
     let is_bound = |name: &str| placed.contains(name);
-    let store = ex.store();
     let smallest = start_np
         .labels
         .iter()
-        .min_by_key(|l| store.label_count(l))
+        .min_by_key(|l| ex.label_count_stat(l))
         .cloned();
     let (sources, composite) = index_seeks(
         ex,
@@ -439,7 +438,7 @@ pub(super) fn index_seeks(
             // `STARTS WITH` a range or a text index, the others a range index.
             let keys = std::slice::from_ref(key);
             let label = labels.iter().find(|l| {
-                let range = || store.schema_index_stats(entity, l, keys).is_some();
+                let range = || ex.index_stats_stat(entity, l, keys).is_some();
                 let text = || indexes.iter().any(|d| d.is_text() && d.same_schema(entity, l, keys));
                 match kind {
                     k if k.is_spatial() => indexes.iter().any(|d| d.is_point() && d.same_schema(entity, l, keys)),

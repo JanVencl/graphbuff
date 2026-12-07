@@ -16,8 +16,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use graphbuff::cypher::ast::Query;
-use graphbuff::{BoxedStore, CancelHandle, Database, Error, QueryOptions, QueryResult, Result, Value};
+use graphbuff::{BoxedStore, CancelHandle, Database, Error, PreparedStatement, QueryOptions, QueryResult, Result, Value};
 
 use crate::crypto;
 use crate::running::{Guard, Info, Running, Stop};
@@ -33,7 +32,7 @@ struct Started<'a> {
 /// What a request asks of a transaction's thread.
 enum Command {
     Run {
-        query: Box<Query>,
+        statement: PreparedStatement,
         /// Its text, for `SHOW TRANSACTIONS`.
         text: String,
         params: BTreeMap<String, Value>,
@@ -233,7 +232,7 @@ impl Transactions {
             let open = tx.as_mut().expect("the loop ends with the transaction");
             match command {
                 Command::Run {
-                    query,
+                    statement,
                     text,
                     params,
                     timeout,
@@ -245,7 +244,7 @@ impl Transactions {
                         cancel: Some(started.cancel.clone()),
                         max_memory: self.max_memory,
                     };
-                    let result = open.execute_query_with_options(&query, &params, &options);
+                    let result = open.execute_prepared(&statement, &params, &options);
                     listed.query(None);
                     let failed = result.is_err();
                     let _ = reply.send(result);
@@ -306,14 +305,13 @@ impl Transactions {
         who: &Principal,
         db: &str,
         id: &str,
-        (query, text): (Query, &str),
+        (statement, text): (PreparedStatement, &str),
         params: BTreeMap<String, Value>,
         timeout: Option<Duration>,
     ) -> Result<QueryResult, TxError> {
-        let query = Box::new(query);
         let text = text.to_string();
         self.ask(who, db, id, |reply| Command::Run {
-            query,
+            statement,
             text,
             params,
             timeout,

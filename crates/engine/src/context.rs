@@ -177,6 +177,11 @@ pub(crate) struct Executor<'s> {
     pub deleted_rels: HashMap<RelId, String>,
     /// The database is read-only: [`Executor::store_mut`] fails.
     pub read_only: bool,
+    /// The statement being run, when it was prepared, and the id of the database it runs
+    /// on: its plan may be kept.
+    pub prepared: Option<(std::sync::Arc<crate::plan_cache::Prepared>, u64)>,
+    /// While a plan that may be kept is made: what it is made from.
+    pub planning: RefCell<Option<crate::plan_cache::Inputs>>,
 }
 
 /// What a cached subquery plan was made from: the address of a subquery's query, or of
@@ -246,6 +251,8 @@ impl<'s> Executor<'s> {
             deleted_nodes: Default::default(),
             deleted_rels: HashMap::new(),
             read_only: false,
+            prepared: None,
+            planning: RefCell::new(None),
         };
         if !ex.store().constraints().is_empty() {
             ex.touched = Some(BTreeSet::new());

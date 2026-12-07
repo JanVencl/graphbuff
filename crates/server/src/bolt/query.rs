@@ -66,7 +66,7 @@ impl Conn<'_> {
             } else {
                 session.use_database(&db)?;
             }
-            session.execute_streaming(&query, &params, options, &mut streamer)
+            session.execute_prepared_streaming(&statement, &params, options, &mut streamer)
         });
         let Streamer {
             opened,
@@ -163,14 +163,9 @@ impl Conn<'_> {
                 return Ok(false);
             }
         };
-        let enc = Encoder {
-            element_ids: self.version.0 >= 5,
-            utc: self.utc,
-        };
         for row in p.rows.by_ref().take(n) {
             if send_rows {
-                let values = row.iter().map(|v| enc.result(v)).collect();
-                self.send(RECORD, vec![PackValue::List(values)])?;
+                self.send_record(&row)?;
             }
         }
         if p.rows.len() > 0 {
@@ -386,9 +381,9 @@ impl Conn<'_> {
                                 action = api::audit_action(&s, &params);
                                 ctx.authorize(who, &s, name, &params)?;
                                 system_command(&s)?;
-                                Ok(match s {
-                                    Statement::User(cmd) => TxStatement::User(cmd),
-                                    _ => TxStatement::System(text),
+                                Ok(match &*s {
+                                    Statement::User(cmd) => TxStatement::User(cmd.clone()),
+                                    _ => TxStatement::System(s),
                                 })
                             }),
                         };
@@ -415,8 +410,8 @@ impl Conn<'_> {
                     let connection = self.connection.clone();
                     let caller = api::Caller { protocol: "bolt", who: &who, peer: &peer, connection: &connection };
                     let run = |options: &QueryOptions| match (&mut tx, &query) {
-                        (Some(tx), TxStatement::Query(q)) => tx.execute_query_with_options(q, &params, options),
-                        (_, TxStatement::System(text)) => ctx.mgr.session().execute_with_options(text, &params, options),
+                        (Some(tx), TxStatement::Query(q)) => tx.execute_prepared(q, &params, options),
+                        (_, TxStatement::System(s)) => ctx.mgr.session().execute_prepared(s, &params, options),
                         (_, TxStatement::User(cmd)) => ctx.user_command(&who, access, cmd, &params),
                         (None, TxStatement::Query(_)) => unreachable!("system transactions only take database commands"),
                     };
@@ -647,12 +642,7 @@ impl RowSink for Streamer<'_, '_> {
         let request = self.request.as_mut().expect("opening waited for a request");
         request.left -= 1;
         if request.send {
-            let enc = Encoder {
-                element_ids: self.conn.version.0 >= 5,
-                utc: self.conn.utc,
-            };
-            let values = row.iter().map(|v| enc.result(v)).collect();
-            let r = self.conn.send(RECORD, vec![PackValue::List(values)]);
+            let r = self.conn.send_record(&row);
             self.io(r)?;
         }
         Ok(())
@@ -661,9 +651,9 @@ impl RowSink for Streamer<'_, '_> {
 
 /// A statement in a Bolt transaction.
 pub(super) enum TxStatement {
-    Query(Query),
+    Query(PreparedStatement),
     /// A database command, on the `system` database.
-    System(String),
+    System(PreparedStatement),
     /// A user command, on the `system` database.
     User(UserCommand),
 }

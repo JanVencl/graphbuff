@@ -167,18 +167,28 @@ fn checkpoint_compacts_log_and_keeps_data() {
 #[test]
 fn automatic_checkpoint() {
     let dir = TempDir::new("autockpt");
-    {
+    let (empty, record) = {
         let store = HybridGraph::open(dir.opts().checkpoint_after_bytes(256)).unwrap();
         let db = Database::with_store(store);
+        let empty = db.read(|s| s.wal_size());
+        let mut record = 0;
         for i in 0..50 {
             run(
                 &db,
                 &format!("CREATE (:N {{i: {i}, pad: 'xxxxxxxxxxxxxxxxxxxxxxxx'}})"),
             );
+            if i == 0 {
+                record = db.read(|s| s.wal_size()) - empty;
+            }
         }
-        assert!(db.read(|s| s.wal_size()) <= 256 + 200);
-        assert!(dir.0.join("graph.snapshot").exists());
-    }
+        (empty, record)
+        // Closing waits for the checkpoint running, if one is.
+    };
+    // Checkpoints ran beside the commits, and the log lost the records their snapshots
+    // cover: it keeps those committed while the last one ran.
+    assert!(dir.0.join("graph.snapshot").exists());
+    let logged = fs::metadata(dir.wal()).unwrap().len();
+    assert!(logged < empty + 25 * record, "{logged} bytes of log, {record} per record");
     let db = dir.open();
     assert_eq!(
         run(&db, "MATCH (n:N) RETURN count(n), sum(n.i)"),

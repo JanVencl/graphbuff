@@ -70,32 +70,27 @@ pub fn encode(out: &mut Vec<u8>, v: &PackValue) {
         PackValue::Null => out.push(0xC0),
         PackValue::Bool(b) => out.push(if *b { 0xC3 } else { 0xC2 }),
         PackValue::Int(i) => encode_int(out, *i),
-        PackValue::Float(f) => {
-            out.push(0xC1);
-            out.extend_from_slice(&f.to_bits().to_be_bytes());
-        }
+        PackValue::Float(f) => encode_float(out, *f),
         PackValue::Bytes(b) => {
             sized(out, b.len(), None, [0xCC, 0xCD, 0xCE]);
             out.extend_from_slice(b);
         }
         PackValue::String(s) => encode_str(out, s),
         PackValue::List(items) => {
-            sized(out, items.len(), Some(0x90), [0xD4, 0xD5, 0xD6]);
+            encode_list_header(out, items.len());
             for x in items {
                 encode(out, x);
             }
         }
         PackValue::Map(m) => {
-            sized(out, m.len(), Some(0xA0), [0xD8, 0xD9, 0xDA]);
+            encode_map_header(out, m.len());
             for (k, x) in m {
                 encode_str(out, k);
                 encode(out, x);
             }
         }
         PackValue::Struct { tag, fields } => {
-            debug_assert!(fields.len() < 16, "a structure has at most 15 fields");
-            out.push(0xB0 | fields.len() as u8);
-            out.push(*tag);
+            encode_struct_header(out, *tag, fields.len());
             for x in fields {
                 encode(out, x);
             }
@@ -121,9 +116,31 @@ pub fn encode_int(out: &mut Vec<u8>, i: i64) {
     }
 }
 
+pub fn encode_float(out: &mut Vec<u8>, f: f64) {
+    out.push(0xC1);
+    out.extend_from_slice(&f.to_bits().to_be_bytes());
+}
+
 pub fn encode_str(out: &mut Vec<u8>, s: &str) {
     sized(out, s.len(), Some(0x80), [0xD0, 0xD1, 0xD2]);
     out.extend_from_slice(s.as_bytes());
+}
+
+/// The start of a list of `len` values, which follow.
+pub fn encode_list_header(out: &mut Vec<u8>, len: usize) {
+    sized(out, len, Some(0x90), [0xD4, 0xD5, 0xD6]);
+}
+
+/// The start of a map of `len` entries, each a string key and a value, which follow.
+pub fn encode_map_header(out: &mut Vec<u8>, len: usize) {
+    sized(out, len, Some(0xA0), [0xD8, 0xD9, 0xDA]);
+}
+
+/// The start of a structure with `tag` and `fields` fields (at most 15), which follow.
+pub fn encode_struct_header(out: &mut Vec<u8>, tag: u8, fields: usize) {
+    debug_assert!(fields < 16, "a structure has at most 15 fields");
+    out.push(0xB0 | fields as u8);
+    out.push(tag);
 }
 
 /// A size marker: `tiny | len` below 16 (when the type has a tiny form), else one of the

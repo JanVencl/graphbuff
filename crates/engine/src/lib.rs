@@ -46,6 +46,7 @@ mod seek;
 mod ops;
 mod typecheck;
 mod plan;
+mod plan_cache;
 mod point_index;
 mod text_index;
 mod procedures;
@@ -89,6 +90,7 @@ pub use procedures::{
     Procedures,
 };
 pub use transaction::Transaction;
+pub use plan_cache::PreparedStatement;
 pub use locks::{LockHolder, LockStatus, LockWaiter};
 pub use graphbuff_core::Changes;
 pub use schema::{EntitySchema, GraphSchema, NodeTypeSchema, Pattern, PropertySchema, property_type};
@@ -163,6 +165,10 @@ pub struct Database<S: GraphStore = MemoryGraph> {
     embedder: RwLock<Option<Arc<dyn Embedder>>>,
     /// Set by [`Database::set_read_only`]: queries that write fail.
     read_only: std::sync::atomic::AtomicBool,
+    /// Statements run by their text, parsed and planned for reuse.
+    plans: plan_cache::PlanCache,
+    /// Tells this database's plans from other databases' in a shared [`PreparedStatement`].
+    id: u64,
 }
 
 /// Settings for [`Database::open`].
@@ -239,6 +245,11 @@ impl<S: GraphStore> Database<S> {
             kernels: RwLock::new((Arc::new(CpuKernels::new()), KernelMode::Auto)),
             embedder: RwLock::new(None),
             read_only: std::sync::atomic::AtomicBool::new(false),
+            plans: plan_cache::PlanCache::default(),
+            id: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
         }
     }
 
@@ -326,7 +337,8 @@ impl<S: GraphStore> Database<S> {
         query: &str,
         params: &BTreeMap<String, Value>,
     ) -> Result<QueryResult> {
-        self.execute_query(&graphbuff_cypher::parse(query)?, params)
+        let prepared = self.plans.prepare(query)?;
+        self.run(prepared.statement.plain_query()?, params, None, Some(&prepared))
     }
 
     /// Runs a statement with a time limit or a [`CancelHandle`]: it fails with
@@ -353,8 +365,21 @@ impl<S: GraphStore> Database<S> {
         options: &QueryOptions,
     ) -> Result<QueryResult> {
         let interrupt = Interrupt::start(options);
-        let ast = graphbuff_cypher::parse(query)?;
-        self.run(&ast, params, interrupt)
+        let prepared = self.plans.prepare(query)?;
+        self.run(prepared.statement.plain_query()?, params, interrupt, Some(&prepared))
+    }
+
+    /// Runs a prepared statement (see [`DatabaseManager::prepare`]) as
+    /// [`Database::execute_with_options`] does: a graph query, on this database even if
+    /// it starts with `USE` (resolving that is the caller's).
+    pub fn execute_prepared(
+        &self,
+        statement: &PreparedStatement,
+        params: &BTreeMap<String, Value>,
+        options: &QueryOptions,
+    ) -> Result<QueryResult> {
+        let interrupt = Interrupt::start(options);
+        self.run(statement.0.query()?, params, interrupt, Some(&statement.0))
     }
 
     /// Runs an already parsed query.
@@ -363,7 +388,7 @@ impl<S: GraphStore> Database<S> {
         ast: &cypher::ast::Query,
         params: &BTreeMap<String, Value>,
     ) -> Result<QueryResult> {
-        self.run(ast, params, None)
+        self.run(ast, params, None, None)
     }
 
     /// Runs an already parsed query with a time limit or a [`CancelHandle`] (see
@@ -374,7 +399,7 @@ impl<S: GraphStore> Database<S> {
         params: &BTreeMap<String, Value>,
         options: &QueryOptions,
     ) -> Result<QueryResult> {
-        self.run(ast, params, Interrupt::start(options))
+        self.run(ast, params, Interrupt::start(options), None)
     }
 
     /// Runs a statement as [`Database::execute_with_options`] does, handing the rows to
@@ -413,8 +438,21 @@ impl<S: GraphStore> Database<S> {
         sink: &mut dyn RowSink,
     ) -> Result<QueryResult> {
         let interrupt = Interrupt::start(options);
-        let ast = graphbuff_cypher::parse(query)?;
-        self.run_streaming(&ast, params, interrupt, sink)
+        let prepared = self.plans.prepare(query)?;
+        self.run_streaming(prepared.statement.plain_query()?, params, interrupt, sink, Some(&prepared))
+    }
+
+    /// [`Database::execute_streaming`] for a prepared statement (see
+    /// [`Database::execute_prepared`]).
+    pub fn execute_prepared_streaming(
+        &self,
+        statement: &PreparedStatement,
+        params: &BTreeMap<String, Value>,
+        options: &QueryOptions,
+        sink: &mut dyn RowSink,
+    ) -> Result<QueryResult> {
+        let interrupt = Interrupt::start(options);
+        self.run_streaming(statement.0.query()?, params, interrupt, sink, Some(&statement.0))
     }
 
     /// [`Database::execute_streaming`] for an already parsed query.
@@ -425,7 +463,7 @@ impl<S: GraphStore> Database<S> {
         options: &QueryOptions,
         sink: &mut dyn RowSink,
     ) -> Result<QueryResult> {
-        self.run_streaming(ast, params, Interrupt::start(options), sink)
+        self.run_streaming(ast, params, Interrupt::start(options), sink, None)
     }
 
     fn run_streaming(
@@ -434,6 +472,7 @@ impl<S: GraphStore> Database<S> {
         params: &BTreeMap<String, Value>,
         interrupt: Option<Interrupt>,
         sink: &mut dyn RowSink,
+        prepared: Option<&Arc<plan_cache::Prepared>>,
     ) -> Result<QueryResult> {
         // Without a snapshot a reader holds the store's lock, which a slow consumer would
         // keep from writers: such results are collected first.
@@ -442,13 +481,14 @@ impl<S: GraphStore> Database<S> {
             && batched::position(ast)?.is_none()
             && self.snapshot().is_some();
         if !streams {
-            return self.run(ast, params, interrupt)?.feed(sink);
+            return self.run(ast, params, interrupt, prepared)?.feed(sink);
         }
         if let Some(i) = &interrupt {
             i.check_now()?;
         }
         self.view_with_kernels(params, |mut ex| {
             ex.interrupt = interrupt;
+            ex.prepared = prepared.map(|p| (p.clone(), self.id));
             run_query_into(&mut ex, ast, sink)
         })
     }
@@ -458,6 +498,7 @@ impl<S: GraphStore> Database<S> {
         ast: &cypher::ast::Query,
         params: &BTreeMap<String, Value>,
         interrupt: Option<Interrupt>,
+        prepared: Option<&Arc<plan_cache::Prepared>>,
     ) -> Result<QueryResult> {
         if let Some(i) = &interrupt {
             i.check_now()?;
@@ -481,6 +522,7 @@ impl<S: GraphStore> Database<S> {
                     ex.accel = None;
                 }
                 ex.interrupt = interrupt;
+                ex.prepared = prepared.map(|p| (p.clone(), self.id));
                 run_query(&mut ex, ast)
             });
         }
@@ -488,7 +530,7 @@ impl<S: GraphStore> Database<S> {
         self.check_no_transaction()?;
         let mut guard = self.lock_store(interrupt.as_ref())?;
         guard.begin()?;
-        match self.run_on_store(&mut guard, ast, params, interrupt) {
+        match self.run_on_store(&mut guard, ast, params, interrupt, prepared) {
             // A failed commit has already rolled the transaction back.
             Ok(r) => {
                 guard.commit()?;
@@ -514,6 +556,7 @@ impl<S: GraphStore> Database<S> {
         ast: &cypher::ast::Query,
         params: &BTreeMap<String, Value>,
         interrupt: Option<Interrupt>,
+        prepared: Option<&Arc<plan_cache::Prepared>>,
     ) -> Result<QueryResult> {
         if let Some(i) = &interrupt {
             i.check_now()?;
@@ -527,6 +570,7 @@ impl<S: GraphStore> Database<S> {
         let store = if self.writes(ast) { StoreRef::Write(store) } else { StoreRef::Read(store) };
         let mut ex = self.executor(store, params);
         ex.interrupt = interrupt;
+        ex.prepared = prepared.map(|p| (p.clone(), self.id));
         run_query(&mut ex, ast)
     }
 
@@ -840,7 +884,7 @@ fn explain_result(ast: &cypher::ast::Query, ex: &Executor) -> Result<QueryResult
 
 /// Plans and runs `ast` (measuring it under `PROFILE`), then materializes the result.
 fn run_query(ex: &mut Executor, ast: &cypher::ast::Query) -> Result<QueryResult> {
-    let plan = plan::QueryPlan::build(ast, ex)?;
+    let plan = plan_for(ex, ast)?;
     if ast.mode == QueryMode::Profile {
         ex.profile = Some(Default::default());
     }
@@ -855,6 +899,14 @@ fn run_query(ex: &mut Executor, ast: &cypher::ast::Query) -> Result<QueryResult>
         result.plan = Some(plan.describe(Some(&profile.borrow())));
     }
     Ok(result)
+}
+
+/// The plan of `ast`: the statement's kept plan if it still fits, else a new one.
+fn plan_for(ex: &Executor, ast: &cypher::ast::Query) -> Result<plan_cache::PlanRef> {
+    match ex.prepared.clone() {
+        Some((prepared, database)) => prepared.plan(ex, database),
+        None => Ok(plan_cache::PlanRef::Own(plan::QueryPlan::build(ast, ex)?)),
+    }
 }
 
 /// [`run_query`], handing the rows to `sink` as they are produced.
@@ -875,7 +927,7 @@ fn run_query_into(ex: &mut Executor, ast: &cypher::ast::Query, sink: &mut dyn Ro
             ex.check_interrupt()
         }
     }
-    let plan = plan::QueryPlan::build(ast, ex)?;
+    let plan = plan_for(ex, ast)?;
     if ast.mode == QueryMode::Profile {
         ex.profile = Some(Default::default());
     }

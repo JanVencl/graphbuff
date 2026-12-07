@@ -193,6 +193,9 @@ pub struct DatabaseManager {
     embedder: RwLock<Option<Arc<dyn crate::Embedder>>>,
     /// The system database; `None` without the `system-db` feature.
     system: Option<Db>,
+    /// Statements its sessions ran and [`DatabaseManager::prepare`] parsed, with their
+    /// plans in each database.
+    pub(crate) plans: crate::plan_cache::PlanCache,
     _lock: Option<File>,
 }
 
@@ -478,6 +481,7 @@ impl DatabaseManager {
             kernels: RwLock::new(None),
             embedder: RwLock::new(None),
             system: system_in_memory(),
+            plans: Default::default(),
             _lock: None,
         }
     }
@@ -574,6 +578,7 @@ impl DatabaseManager {
             kernels: RwLock::new(None),
             embedder: RwLock::new(None),
             system,
+            plans: Default::default(),
             _lock: Some(lock),
         };
         mgr.save(&mgr.catalog.read().unwrap_or_else(|e| e.into_inner()))?;
@@ -671,6 +676,16 @@ impl DatabaseManager {
     /// The procedures `CALL` can run.
     pub fn procedures(&self) -> Arc<crate::Procedures> {
         self.procedures.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Parses `text` as [`Session::execute`] would (a graph query, optionally with
+    /// `USE`, or a command), keeping graph queries: preparing the same text again skips
+    /// parsing, and running the statement in any of this manager's databases
+    /// ([`Session::execute_prepared`], [`Database::execute_prepared`],
+    /// [`Transaction::execute_prepared`](crate::Transaction::execute_prepared)) keeps
+    /// its plan there for the next run.
+    pub fn prepare(&self, text: &str) -> Result<crate::PreparedStatement> {
+        self.plans.prepare(text).map(crate::PreparedStatement)
     }
 
     pub fn session(&self) -> Session<'_> {
@@ -1513,7 +1528,21 @@ impl<'m> Session<'m> {
         params: &BTreeMap<String, Value>,
         options: &crate::QueryOptions,
     ) -> Result<QueryResult> {
-        self.run_statement(graphbuff_cypher::parse_statement(statement)?, params, options)
+        self.execute_prepared(&self.mgr.prepare(statement)?, params, options)
+    }
+
+    /// [`Session::execute_with_options`] for a statement [`DatabaseManager::prepare`]
+    /// parsed.
+    pub fn execute_prepared(
+        &mut self,
+        statement: &crate::PreparedStatement,
+        params: &BTreeMap<String, Value>,
+        options: &crate::QueryOptions,
+    ) -> Result<QueryResult> {
+        match &**statement {
+            Statement::Query { use_db, .. } => self.query_database(use_db, params)?.execute_prepared(statement, params, options),
+            other => self.run_command_statement(other, params),
+        }
     }
 
     /// [`Session::execute_with_options`], handing the rows to `sink` as they are produced
@@ -1525,37 +1554,42 @@ impl<'m> Session<'m> {
         options: &crate::QueryOptions,
         sink: &mut dyn crate::RowSink,
     ) -> Result<QueryResult> {
-        match graphbuff_cypher::parse_statement(statement)? {
-            Statement::Query { use_db, query } => {
-                let db = match use_db {
-                    Some(n) => self.mgr.database(&resolve(&n, params)?)?,
-                    None => self.database()?,
-                };
-                db.execute_query_streaming(&query, params, options, sink)
+        self.execute_prepared_streaming(&self.mgr.prepare(statement)?, params, options, sink)
+    }
+
+    /// [`Session::execute_streaming`] for a statement [`DatabaseManager::prepare`] parsed.
+    pub fn execute_prepared_streaming(
+        &mut self,
+        statement: &crate::PreparedStatement,
+        params: &BTreeMap<String, Value>,
+        options: &crate::QueryOptions,
+        sink: &mut dyn crate::RowSink,
+    ) -> Result<QueryResult> {
+        match &**statement {
+            Statement::Query { use_db, .. } => {
+                self.query_database(use_db, params)?.execute_prepared_streaming(statement, params, options, sink)
             }
-            other => self.run_statement(other, params, options)?.feed(sink),
+            other => self.run_command_statement(other, params)?.feed(sink),
         }
     }
 
-    fn run_statement(
-        &mut self,
-        statement: Statement,
-        params: &BTreeMap<String, Value>,
-        options: &crate::QueryOptions,
-    ) -> Result<QueryResult> {
+    /// The database a query runs on: the one its `USE` names, else the current one.
+    fn query_database(&self, use_db: &Option<DbName>, params: &BTreeMap<String, Value>) -> Result<Arc<Database<BoxedStore>>> {
+        match use_db {
+            Some(n) => self.mgr.database(&resolve(n, params)?),
+            None => self.database(),
+        }
+    }
+
+    /// Runs `USE` or a command.
+    fn run_command_statement(&mut self, statement: &Statement, params: &BTreeMap<String, Value>) -> Result<QueryResult> {
         match statement {
-            Statement::Query { use_db, query } => {
-                let db = match use_db {
-                    Some(n) => self.mgr.database(&resolve(&n, params)?)?,
-                    None => self.database()?,
-                };
-                db.execute_query_with_options(&query, params, options)
-            }
+            Statement::Query { .. } => unreachable!("queries run on a database"),
             Statement::Use(n) => {
-                self.use_database(&resolve(&n, params)?)?;
+                self.use_database(&resolve(n, params)?)?;
                 Ok(empty(QueryStats::default()))
             }
-            Statement::Database(cmd) => self.run_command(cmd, params),
+            Statement::Database(cmd) => self.run_command(cmd.clone(), params),
             Statement::User(cmd) => Err(Error::Unsupported(format!(
                 "{} needs graphbuff-server with user accounts",
                 cmd.name()

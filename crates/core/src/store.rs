@@ -15,6 +15,16 @@ pub use index::{
     MAX_VECTOR_DIMENSIONS, VectorSimilarity,
 };
 
+/// A hash of index definitions, for [`GraphStore::index_fingerprint`].
+pub(crate) fn fingerprint<'a>(defs: impl Iterator<Item = &'a IndexDef>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    for d in defs {
+        d.hash(&mut h);
+    }
+    h.finish()
+}
+
 /// Direction of a relationship relative to a node.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Direction {
@@ -194,6 +204,13 @@ pub trait GraphStore {
 
     fn indexes(&self) -> Vec<IndexDef> {
         Vec::new()
+    }
+
+    /// A fingerprint of [`GraphStore::indexes`]: the same while the index definitions are
+    /// (it may also change when they are made again in another order). Query planners
+    /// keep plans while it does not change.
+    fn index_fingerprint(&self) -> u64 {
+        fingerprint(self.indexes().iter())
     }
 
     /// Size of the index on exactly these properties (in this order) of `label` (a label
@@ -515,6 +532,9 @@ impl<T: GraphStore + ?Sized> GraphStore for Box<T> {
     }
     fn indexes(&self) -> Vec<IndexDef> {
         (**self).indexes()
+    }
+    fn index_fingerprint(&self) -> u64 {
+        (**self).index_fingerprint()
     }
     fn schema_index_stats(&self, entity: IndexEntity, label: &str, properties: &[String]) -> Option<IndexStats> {
         (**self).schema_index_stats(entity, label, properties)
