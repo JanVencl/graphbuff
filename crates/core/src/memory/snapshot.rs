@@ -11,6 +11,7 @@ use std::sync::Arc;
 use super::cow::{PSet, PVec};
 use super::{Interner, MemoryGraph, NodeRecord, Props, RelRecord, Token};
 use crate::codec::{Decoder, Encoder};
+use crate::idhash::IdMap;
 use crate::{ConstraintDef, GraphStore, IndexDef, NodeId, RelId, Result};
 
 impl Interner {
@@ -131,7 +132,7 @@ impl MemoryGraph {
         }
         let mut nodes: Vec<Option<NodeRecord>> = slots(d, slab, max_slots, "node")?;
         nodes.resize_with(slab, || None);
-        let mut label_index: HashMap<Token, PSet<NodeId>> = HashMap::new();
+        let mut label_index: IdMap<Token, PSet<NodeId>> = IdMap::default();
         let mut prev = None;
         for _ in 0..node_count {
             let id = decode_id(d, slab, prev)?;
@@ -183,7 +184,7 @@ impl MemoryGraph {
             rels[id as usize] = Some(rec);
         }
 
-        let mut type_counts: HashMap<Token, usize> = HashMap::new();
+        let mut type_counts: IdMap<Token, usize> = IdMap::default();
         for r in rels.iter().flatten() {
             *type_counts.entry(r.rel_type).or_default() += 1;
         }

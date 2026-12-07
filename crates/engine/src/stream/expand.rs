@@ -1,6 +1,7 @@
 //! Expansions: single-hop, variable-length and shortest paths.
 
 use super::*;
+use graphbuff_core::idhash::{IdMap, IdSet};
 
 /// What a single-hop and a variable-length expansion share.
 pub(super) struct ExpandCommon<'a> {
@@ -208,7 +209,7 @@ pub(super) struct ShortestStep<'a> {
 
 /// Per node reached by one side of the search: its depth and how it was reached (the
 /// previous node and the relationship; none for the side's own end).
-pub(super) type Reached = HashMap<NodeId, (u64, Vec<(NodeId, RelId)>)>;
+pub(super) type Reached = IdMap<NodeId, (u64, Vec<(NodeId, RelId)>)>;
 
 impl<'a> ShortestStep<'a> {
     /// Relationships from `node` in `dir` that the pattern allows, with their other ends.
@@ -270,7 +271,7 @@ impl<'a> ShortestStep<'a> {
     }
 
     pub(super) fn bfs(&self, ex: &Executor<'_>, a: NodeId, b: NodeId) -> Result<Vec<Path>> {
-        let mut seen: [Reached; 2] = [HashMap::new(), HashMap::new()];
+        let mut seen: [Reached; 2] = [IdMap::default(), IdMap::default()];
         seen[0].insert(a, (0, Vec::new()));
         seen[1].insert(b, (0, Vec::new()));
         let mut frontier = [vec![a], vec![b]];
@@ -334,8 +335,8 @@ impl<'a> ShortestStep<'a> {
     pub(super) fn filtered(&self, ex: &Executor<'_>, a: NodeId, b: NodeId) -> Result<Vec<Row>> {
         // Distances to `b`, and the relationships near it (no path is longer).
         let back = self.dir.reverse();
-        let mut dist: HashMap<NodeId, u64> = HashMap::from([(b, 0)]);
-        let mut rels: HashSet<RelId> = HashSet::new();
+        let mut dist: IdMap<NodeId, u64> = IdMap::from_iter([(b, 0)]);
+        let mut rels: IdSet<RelId> = IdSet::default();
         let mut frontier = vec![b];
         let mut d = 0;
         while !frontier.is_empty() && self.max.is_none_or(|m| d < m) {
@@ -378,7 +379,7 @@ impl<'a> ShortestStep<'a> {
         ex: &Executor<'_>,
         b: NodeId,
         len: u64,
-        dist: &HashMap<NodeId, u64>,
+        dist: &IdMap<NodeId, u64>,
         path: &mut Path,
         found: &mut Vec<Row>,
     ) -> Result<bool> {
@@ -486,7 +487,7 @@ impl<'a> PruneExpandStep<'a> {
     /// The next breadth-first level: the nodes one relationship from `level`.
     fn step(&self, ex: &'a Executor<'_>, level: &[NodeId]) -> Result<Vec<NodeId>> {
         let mut next = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = IdSet::default();
         let mut buf = Vec::new();
         for &n in level {
             ex.check_interrupt()?;
@@ -503,7 +504,7 @@ impl<'a> PruneExpandStep<'a> {
             return Ok(Vec::new());
         }
         // Breadth first, each node once: its distance, and when the start is reached again.
-        let mut dist: HashMap<NodeId, u64> = HashMap::from([(start, 0)]);
+        let mut dist: IdMap<NodeId, u64> = IdMap::from_iter([(start, 0)]);
         let mut order: Vec<NodeId> = Vec::new();
         let mut back: Option<u64> = None;
         let mut frontier = vec![start];
@@ -531,7 +532,7 @@ impl<'a> PruneExpandStep<'a> {
         }
         let directed = self.c.dir != graphbuff_core::Direction::Both;
         let mut out: Vec<NodeId> = Vec::new();
-        let mut pending: HashSet<NodeId> = HashSet::new();
+        let mut pending: IdSet<NodeId> = IdSet::default();
         if min == 0 || (directed && back.is_some_and(|g| g >= min)) {
             out.push(start);
         } else if back.is_some() {
@@ -552,7 +553,7 @@ impl<'a> PruneExpandStep<'a> {
         for _ in 0..min {
             level = self.step(ex, &level)?;
         }
-        let mut walked: HashSet<NodeId> = level.iter().copied().collect();
+        let mut walked: IdSet<NodeId> = level.iter().copied().collect();
         let mut d = min;
         while !level.is_empty() && max.is_none_or(|m| d < m) {
             level = self.step(ex, &level)?;

@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 
+use crate::idhash::IdMap;
 use crate::{Direction, Error, Expansion, GraphStore, NodeId, RelId, Result};
 
 /// A compressed sparse row view of a store's relationships, per type and direction.
@@ -62,7 +63,7 @@ pub struct CsrAdjacency {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum NodeIndex {
     Table(Vec<u32>),
-    Map(HashMap<NodeId, u32>),
+    Map(IdMap<NodeId, u32>),
 }
 
 impl Default for NodeIndex {

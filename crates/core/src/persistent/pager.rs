@@ -34,7 +34,7 @@
 //! moves its before-images into `history` while any snapshot is registered; they are
 //! dropped once no registered snapshot is old enough to need them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -42,6 +42,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::codec::{FRAME_HEADER, frame_in_place};
+use crate::idhash::IdMap;
 use crate::{Error, Result};
 
 pub(crate) const PAGE_SIZE: usize = 8192;
@@ -94,7 +95,7 @@ pub(crate) struct DataFile {
 
 pub(crate) struct Pager {
     files: Vec<DataFile>,
-    frames: HashMap<PageKey, Frame>,
+    frames: IdMap<PageKey, Frame>,
     /// Unpinned frames by their `lru_key`. The first entry whose frame was not used
     /// since it was put in the list is the next eviction victim.
     lru: BTreeMap<u64, PageKey>,
@@ -104,12 +105,12 @@ pub(crate) struct Pager {
     /// The most pages one transaction may change (at most [`MAX_LOGGED_PAGES`]).
     pub max_tx_pages: usize,
     /// Before-images (and dirty flags) of the pages the open transaction changed.
-    undo: Option<HashMap<PageKey, (Page, bool)>>,
+    undo: Option<IdMap<PageKey, (Page, bool)>>,
     /// Commits so far (in this process).
     version: u64,
     /// Older images of pages: `(until, image)` is the page as of every version below
     /// `until`, back to the previous entry's `until`. Entries are in `until` order.
-    history: HashMap<PageKey, Vec<(u64, Page)>>,
+    history: IdMap<PageKey, Vec<(u64, Page)>>,
     /// Registered snapshot versions, with the number of snapshots at each. Behind its own
     /// lock, so that snapshots begin and end holding the pager shared.
     snapshots: Mutex<BTreeMap<u64, usize>>,
@@ -191,14 +192,14 @@ impl Pager {
     ) -> Pager {
         Pager {
             files,
-            frames: HashMap::new(),
+            frames: IdMap::default(),
             lru: BTreeMap::new(),
             clock: AtomicU64::new(0),
             capacity: ((cache_bytes / PAGE_SIZE as u64) as usize).max(16),
             max_tx_pages: max_tx_pages.clamp(1, MAX_LOGGED_PAGES),
             undo: None,
             version: 0,
-            history: HashMap::new(),
+            history: IdMap::default(),
             snapshots: Mutex::new(BTreeMap::new()),
             wal,
             wal_path,
@@ -507,7 +508,7 @@ impl Pager {
     // ---- transactions -----------------------------------------------------------------
 
     pub fn begin(&mut self) {
-        self.undo = Some(HashMap::new());
+        self.undo = Some(IdMap::default());
     }
 
     pub fn rollback(&mut self) {

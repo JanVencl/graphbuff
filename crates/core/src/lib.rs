@@ -25,6 +25,7 @@ pub mod csr;
 mod error;
 pub mod kernels;
 pub mod hybrid;
+pub mod idhash;
 pub mod maintenance;
 mod memory;
 pub mod persistent;
