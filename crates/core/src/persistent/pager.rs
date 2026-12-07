@@ -41,7 +41,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::codec::frame;
+use crate::codec::{FRAME_HEADER, frame_in_place};
 use crate::{Error, Result};
 
 pub(crate) const PAGE_SIZE: usize = 8192;
@@ -544,20 +544,22 @@ impl Pager {
             .unwrap_or_default();
         keys.sort_unstable();
 
-        let mut payload = Vec::with_capacity(header.len() + 8 + keys.len() * (9 + PAGE_SIZE));
-        payload.extend_from_slice(header);
-        payload.extend_from_slice(&(keys.len() as u64).to_le_bytes());
+        // The record is built behind room for its header, which is filled in last.
+        let mut frame = Vec::with_capacity(FRAME_HEADER + header.len() + 8 + keys.len() * (9 + PAGE_SIZE));
+        frame.resize(FRAME_HEADER, 0);
+        frame.extend_from_slice(header);
+        frame.extend_from_slice(&(keys.len() as u64).to_le_bytes());
         for k in &keys {
-            payload.push(k.file);
-            payload.extend_from_slice(&k.page.to_le_bytes());
-            payload.extend_from_slice(&self.frames[k].data);
+            frame.push(k.file);
+            frame.extend_from_slice(&k.page.to_le_bytes());
+            frame.extend_from_slice(&self.frames[k].data);
         }
-        let Some(frame) = frame(&payload) else {
+        if !frame_in_place(&mut frame) {
             self.rollback();
             return Err(Error::TransactionTooLarge(
                 "the transaction is too large for one log record; split the work into smaller transactions".into(),
             ));
-        };
+        }
 
         let start = self.wal_len;
         let written = self

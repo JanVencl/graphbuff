@@ -27,7 +27,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::codec::{Decoder, Encoder, Records, crc32, frame};
+use crate::codec::{Decoder, Encoder, FRAME_HEADER, Records, crc32, frame_in_place};
 use crate::persistent::{older_format, sync_dir};
 use crate::store::{Adjacency, ConstraintDef, Direction, GraphStore, IndexDef, Scan, Snapshot};
 use crate::{Error, MemoryGraph, NodeId, RelId, Result, Value};
@@ -536,13 +536,16 @@ impl HybridGraph {
 
     fn append(&mut self, ops: &[Op]) -> Result<()> {
         let mut e = Encoder::new();
+        e.buf.resize(FRAME_HEADER, 0);
         e.u64(self.seq + 1);
         e.len(ops.len());
         for op in ops {
             op.encode(&mut e);
         }
-        let frame =
-            frame(&e.buf).ok_or_else(|| Error::Storage("transaction is too large for one log record".into()))?;
+        if !frame_in_place(&mut e.buf) {
+            return Err(Error::Storage("transaction is too large for one log record".into()));
+        }
+        let frame = e.buf;
 
         let start = self.wal_len;
         let sync = self.opts.sync == SyncPolicy::EveryCommit;
