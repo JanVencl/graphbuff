@@ -545,3 +545,42 @@ fn labels_and_properties_read_from_small_and_large_blobs() {
     assert!(!g.node_has_label(bare, "A").unwrap());
     assert_eq!(g.node_property(bare, "i").unwrap(), None);
 }
+
+#[test]
+fn a_page_read_on_a_miss_is_not_cached_after_a_newer_image_was_written() {
+    let dir = Dir::new("missed");
+    // 32 pages: a reader's miss waits beside the cache until 4 have been read.
+    let mut g = PersistentGraph::open(PersistentOptions::new(&dir.0).cache_bytes(32 * 8192)).unwrap();
+    g.begin().unwrap();
+    let mut ids = Vec::new();
+    for i in 0..3000 {
+        ids.push(g.create_node(&[], props("pad", Value::string(format!("{i:0>200}")))).unwrap());
+    }
+    g.commit().unwrap();
+    g.lock_pager().flush_all().unwrap();
+    let n = ids[0];
+    let (page, _) = locate(NODES, n.0, NODE_REC);
+    // Push the node's page out of the cache.
+    let blob_pages = (0..200u64).map(|p| PageKey { file: BLOBS, page: p });
+    for k in blob_pages.clone().take(64) {
+        g.lock_pager().read(k, |_| ()).unwrap();
+    }
+
+    // A snapshot reader misses the page and keeps its image to cache later.
+    let snap = g.persistent_snapshot();
+    PageReader::new(&g.pager, Some(snap.at)).read(page, |_| ()).unwrap();
+    assert!(!g.pager.missed.lock().unwrap().is_empty());
+
+    // The store changes the page, writes it to its file and evicts it.
+    let m = g.create_node(&[], none()).unwrap();
+    g.create_relationship(n, m, "R", none()).unwrap();
+    g.lock_pager().flush_all().unwrap();
+    for k in blob_pages.skip(64).take(64) {
+        g.lock_pager().read(k, |_| ()).unwrap();
+    }
+
+    // Caching the reader's older image now would bring back the page as it was.
+    g.pager.cache_missed(&mut g.lock_pager()).unwrap();
+    assert_eq!(g.degree(n, Direction::Outgoing, &[]).unwrap(), 1);
+    assert_eq!(snap.degree(n, Direction::Outgoing, &[]).unwrap(), 0);
+}
