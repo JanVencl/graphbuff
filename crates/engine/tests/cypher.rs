@@ -1358,6 +1358,47 @@ fn count_and_collect_subqueries() {
 }
 
 #[test]
+fn subqueries_read_the_variables_of_each_evaluation() {
+    let db = db_with("UNWIND range(1, 4) AS v CREATE (:N {v: v})");
+    let one = |q: &str| rows(&run(&db, q));
+    // In a list comprehension: the local changes with every element, and shadows the
+    // outer variable of the same name.
+    assert_eq!(
+        one("WITH 2 AS x RETURN [x IN [1, 3, 9] | COUNT { MATCH (n:N) WHERE n.v <= x }] AS counts, x"),
+        vec!["[1, 3, 4], 2"]
+    );
+    assert_eq!(
+        one("RETURN [x IN [0, 2, 5] WHERE EXISTS { MATCH (n:N {v: x}) }] AS found"),
+        vec!["[2]"]
+    );
+    // The same subquery in rows of different scopes: before and after a WITH.
+    assert_eq!(
+        one(
+            "MATCH (a:N) WHERE COUNT { MATCH (b:N) WHERE b.v < a.v } >= 1 \
+             WITH a, a.v * 10 AS t WHERE COUNT { MATCH (b:N) WHERE b.v < a.v } >= 2 \
+             RETURN collect(a.v) AS vs ORDER BY vs"
+        ),
+        vec!["[3, 4]"]
+    );
+    // Nested: the inner subquery runs in a new scope for every outer row.
+    assert_eq!(
+        one(
+            "MATCH (a:N) RETURN a.v, COUNT { MATCH (b:N) WHERE b.v > a.v AND \
+             EXISTS { MATCH (c:N) WHERE c.v > b.v } } AS n ORDER BY a.v"
+        ),
+        vec!["1, 2", "2, 1", "3, 0", "4, 0"]
+    );
+    // Counted as they stream, and through UNION, which merges duplicates first.
+    assert_eq!(
+        one(
+            "MATCH (a:N {v: 2}) RETURN COUNT { MATCH (b:N) WHERE b.v >= a.v RETURN b.v \
+             UNION MATCH (b:N) WHERE b.v <= a.v RETURN b.v } AS n"
+        ),
+        vec!["4"]
+    );
+}
+
+#[test]
 fn subquery_expression_errors() {
     let db = db_with(SOCIAL);
     let semantic = |q: &str| assert!(matches!(db.execute(q), Err(Error::Semantic(_))), "{q}");

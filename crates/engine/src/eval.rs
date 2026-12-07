@@ -10,7 +10,7 @@ use graphbuff_cypher::ast::{
     UnaryOp,
 };
 
-use crate::context::{Env, Executor, Row, Scope, SubSource};
+use crate::context::{Env, Executor, Row, Scope, SubPlan, SubShape, SubSource};
 use crate::plan::QueryPlan;
 use crate::ops::{add, arith, cypher_cmp, cypher_eq};
 
@@ -101,6 +101,57 @@ impl Executor<'_> {
         query: impl FnOnce() -> Result<Query>,
         env: &Env,
     ) -> Result<Value> {
+        // Rows of one stream share their scope: then the plan and where the start row's
+        // values come from are known from the row before.
+        let start = |shape: &SubShape| {
+            let row: Row = shape
+                .from
+                .iter()
+                .map(|&(local, i)| {
+                    let v = if local {
+                        i.map(|i| &env.locals[i].1)
+                    } else {
+                        i.and_then(|i| env.row.get(i))
+                    };
+                    v.cloned().unwrap_or(Value::Null)
+                })
+                .collect();
+            (shape.sub.clone(), row)
+        };
+        let known = self
+            .subshapes
+            .borrow()
+            .get(&source)
+            .filter(|s| s.outer.id() == env.scope.id() && s.locals.iter().eq(env.locals.iter().map(|(n, _)| n)))
+            .map(start);
+        let (sub, row) = match known {
+            Some(found) => found,
+            None => {
+                let shape = self.subquery_shape(kind, source, query, env)?;
+                let found = start(&shape);
+                self.subshapes.borrow_mut().insert(source, shape);
+                found
+            }
+        };
+        Ok(match kind {
+            SubqueryKind::Exists => Value::Bool(!self.stream_subquery(&sub.plan, &sub.scope, &row, 1)?.1.is_empty()),
+            SubqueryKind::Count => Value::Int(self.count_subquery(&sub.plan, &sub.scope, &row)? as i64),
+            SubqueryKind::Collect => {
+                let (_, rows) = self.stream_subquery(&sub.plan, &sub.scope, &row, usize::MAX)?;
+                Value::list(rows.into_iter().map(|mut r| r.swap_remove(0)).collect())
+            }
+        })
+    }
+
+    /// The plan of an expression subquery run in `env` (planned now if it was not yet for
+    /// the variables visible there), and where its start row's values are in `env`.
+    fn subquery_shape(
+        &self,
+        kind: SubqueryKind,
+        source: SubSource,
+        query: impl FnOnce() -> Result<Query>,
+        env: &Env,
+    ) -> Result<SubShape> {
         let mut names: Vec<String> = Vec::new();
         let visible = env.scope.names().iter().chain(env.locals.iter().map(|(n, _)| n));
         for n in visible {
@@ -108,27 +159,33 @@ impl Executor<'_> {
                 names.push(n.clone());
             }
         }
-        let key = (source, names.clone());
+        let key = (source, names);
         let cached = self.subplans.borrow().get(&key).cloned();
-        let plan = match cached {
+        let sub = match cached {
             Some(p) => p,
             None => {
-                let p = Rc::new(QueryPlan::build_expression_subquery(kind, &query()?, self, &names)?);
-                self.subplans.borrow_mut().insert(key, p.clone());
-                p
+                let plan = Rc::new(QueryPlan::build_expression_subquery(kind, &query()?, self, &key.1)?);
+                let scope = Scope::from_names(key.1.iter().cloned())?;
+                let sub = Rc::new(SubPlan { plan, scope });
+                self.subplans.borrow_mut().insert(key, sub.clone());
+                sub
             }
         };
-        let scope = Scope::from_names(names.iter().cloned())?;
-        let row: Row = names
+        // As `Env::lookup` finds them: the last local of a name, else the scope's slot.
+        let from = sub
+            .scope
+            .names()
             .iter()
-            .map(|n| env.lookup(n).cloned().unwrap_or(Value::Null))
+            .map(|n| match env.locals.iter().rposition(|(l, _)| l == n) {
+                Some(i) => (true, Some(i)),
+                None => (false, env.scope.get(n)),
+            })
             .collect();
-        let cap = if kind == SubqueryKind::Exists { 1 } else { usize::MAX };
-        let (_, rows) = self.stream_subquery(&plan, &scope, &row, cap)?;
-        Ok(match kind {
-            SubqueryKind::Exists => Value::Bool(!rows.is_empty()),
-            SubqueryKind::Count => Value::Int(rows.len() as i64),
-            SubqueryKind::Collect => Value::list(rows.into_iter().map(|mut r| r.swap_remove(0)).collect()),
+        Ok(SubShape {
+            outer: env.scope.clone(),
+            locals: env.locals.iter().map(|(n, _)| n.clone()).collect(),
+            from,
+            sub,
         })
     }
 
