@@ -3,6 +3,14 @@
 Notable changes per release. Releases are also tagged (`vX.Y.Z`); the tag messages carry
 the same notes.
 
+## Unreleased
+
+### Added
+
+- `server.max_request_mb` (default 16) sets the largest HTTP request body or Bolt message
+  (a query with its parameters). A larger one is refused with 413 over HTTP and
+  `a message is larger than … bytes` over Bolt, as before at 16 MiB.
+
 ## 0.7.1 — 2026-12-09
 
 ### Added

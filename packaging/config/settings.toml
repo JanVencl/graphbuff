@@ -19,6 +19,9 @@ shutdown_timeout_seconds = 5
 # How many closed connections SHOW CONNECTION HISTORY keeps (the newest, in the system
 # database); 0 keeps none.
 connection_history = 10000
+# The largest HTTP request body or Bolt message (a query with its parameters), in MiB.
+# Each connection may hold this much while it reads one.
+max_request_mb = 16
 # Web pages from these origins may call the HTTP API from the browser (CORS): a
 # comma-separated list such as "https://app.example.com, http://localhost:5173", or "*".
 # cors_origins = "https://app.example.com"

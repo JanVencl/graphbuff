@@ -715,6 +715,7 @@ fn main() {
     if let Some(n) = settings.connection_history {
         config.connection_history = n;
     }
+    config.max_body_bytes = settings::max_request_bytes(&settings);
     let slow_query = settings.slow_query;
     let persistent = settings.storage == Storage::Persistent;
     let sync = if settings.fsync { SyncPolicy::EveryCommit } else { SyncPolicy::OsBuffered };
