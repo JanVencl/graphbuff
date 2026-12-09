@@ -38,19 +38,22 @@ pub fn config_file(text: &str) -> PathBuf {
         N.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("graphbuff.toml");
+    let file = dir.join("settings.toml");
     std::fs::write(&file, text).unwrap();
     file
 }
 
-/// The config file of a test server: any free port, logs to standard error and memory
-/// storage, unless `settings` (as for [`toml`]) say otherwise; with `storage.data`, the
-/// default storage mode.
+/// The config file of a test server: any free port, no Bolt, logs to standard error and
+/// memory storage, unless `settings` (as for [`toml`]) say otherwise; with
+/// `storage.data`, the default storage mode.
 pub fn server_config(settings: &[(&str, String)]) -> PathBuf {
     let has = |k: &str| settings.iter().any(|(n, _)| *n == k);
     let mut all: Vec<(&str, String)> = Vec::new();
     if !has("server.bind") {
         all.push(("server.bind", toml_str("127.0.0.1:0")));
+    }
+    if !has("server.bolt") {
+        all.push(("server.bolt", toml_str("")));
     }
     if !has("storage.data") && !has("storage.mode") {
         all.push(("storage.mode", toml_str("memory")));

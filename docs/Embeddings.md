@@ -26,7 +26,7 @@ The vectors are ordinary `LIST<FLOAT>` properties, so they go straight into a
 1. Use a server built with the `embed` feature. The release archives and the Docker
    image have it. From source: `cargo build --release -p graphbuff-server --features embed`.
 2. Put one or more models in the model folder. By default that is `model` next to
-   `graphbuff.toml` (in the release archives: `config/model/`). The script there fetches
+   `settings.toml` (in the release archives: `config/model/`). The script there fetches
    a known model from Hugging Face:
 
    ```
@@ -336,7 +336,7 @@ precision    = "f32"    # optional: f32, f16 or int8; default: embedding.precisi
 
 ## Configuration
 
-The `[embedding]` section of `graphbuff.toml`:
+The `[embedding]` section of `settings.toml`:
 
 | Setting | Default | |
 |---|---|---|
@@ -357,7 +357,7 @@ precisions trade a little accuracy for speed and memory:
 # model.toml: this model only
 precision = "int8"
 
-# graphbuff.toml: every model that sets none
+# settings.toml: every model that sets none
 [embedding]
 precision = "f16"
 ```

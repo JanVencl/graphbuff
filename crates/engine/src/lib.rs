@@ -578,6 +578,16 @@ impl<S: GraphStore> Database<S> {
         run_query(&mut ex, ast)
     }
 
+    /// Waits, at most `timeout`, until no transaction or writing query holds the store.
+    /// Writers that start later read [`is_read_only`](Self::is_read_only) after taking the
+    /// store, so once this returns with it set, the committed state stays as it is.
+    pub(crate) fn wait_for_writers(&self, timeout: std::time::Duration) -> Result<()> {
+        self.check_no_transaction()?;
+        let interrupt = Interrupt::start(&QueryOptions::default().with_timeout(timeout));
+        drop(self.lock_store(interrupt.as_ref())?);
+        Ok(())
+    }
+
     /// Locks the store for writing. With an interrupt, the wait stops (and fails) when
     /// its time runs out or it is cancelled. The writer, and while it waits the waiter,
     /// are listed for [`Database::lock_status`].

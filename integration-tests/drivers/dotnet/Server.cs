@@ -50,7 +50,7 @@ public sealed class Server : IAsyncLifetime
         var http = FreePort();
         BoltPort = FreePort();
         _dir = Directory.CreateTempSubdirectory("graphbuff-config-").FullName;
-        var config = Path.Combine(_dir, "graphbuff.toml");
+        var config = Path.Combine(_dir, "settings.toml");
         await File.WriteAllTextAsync(config, string.Join("\n",
             "[server]",
             $"bind = \"127.0.0.1:{http}\"",

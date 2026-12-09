@@ -32,16 +32,17 @@ usage: graphbuff-server [--config FILE]
                         (MCP over stdin and stdout, to a running server; see mcp --help)
 
 Settings:
-  Every setting is in the config file, graphbuff.toml (TOML). The server reads:
+  Every setting is in the config file, settings.toml (TOML). The server reads:
     1. FILE, with --config FILE (also: env GRAPHBUFF_CONFIG; `-` for the built-in defaults)
-    2. config/graphbuff.toml in the program's folder (the release archives ship it)
+    2. config/settings.toml in the program's folder (the release archives ship it)
     3. the per-user (system) one:
-         Linux    $XDG_CONFIG_HOME/graphbuff/graphbuff.toml
-                  (~/.config/graphbuff/graphbuff.toml),
-                  /etc/graphbuff/graphbuff.toml when run as root
-         macOS    ~/Library/Application Support/graphbuff/graphbuff.toml
-         Windows  %LOCALAPPDATA%\\graphbuff\\graphbuff.toml
-  Without any of them it creates config/graphbuff.toml next to the program (or, if that
+         Linux    $XDG_CONFIG_HOME/graphbuff/settings.toml
+                  (~/.config/graphbuff/settings.toml),
+                  /etc/graphbuff/settings.toml when run as root
+         macOS    ~/Library/Application Support/graphbuff/settings.toml
+         Windows  %LOCALAPPDATA%\\graphbuff\\settings.toml
+    4. graphbuff.toml, the file's former name, in the places of 2 and 3
+  Without any of them it creates config/settings.toml next to the program (or, if that
   folder cannot be written, the per-user one) with every setting and its default. The
   file describes each setting; sections: [server] (addresses, connections), [storage]
   (mode, data folder, fsync, import and backup folders), [security] (token, TLS),
@@ -161,7 +162,7 @@ fn config_option(args: &mut std::iter::Peekable<impl Iterator<Item = String>>) -
                 return Err(match OLD_OPTIONS.iter().find(|(o, _)| *o == name) {
                     Some((_, setting)) => format!(
                         "`{other}` is gone: graphbuff-server takes its settings from the config file \
-                         (graphbuff.toml); set {setting}"
+                         (settings.toml); set {setting}"
                     ),
                     None => format!("unknown option `{other}`"),
                 });
@@ -172,9 +173,10 @@ fn config_option(args: &mut std::iter::Peekable<impl Iterator<Item = String>>) -
 }
 
 /// The settings of the config file: `--config` (`explicit`), else env GRAPHBUFF_CONFIG,
-/// else the one next to the program, else the per-user one; and the file read. With
-/// `create`, a missing file is created from the template, next to the program if that
-/// folder can be written, else in the per-user place.
+/// else the one next to the program, else the per-user one, else one of these two under
+/// the file's former name; and the file read. With `create`, a missing file is created
+/// from the template, next to the program if that folder can be written, else in the
+/// per-user place.
 fn load_config(explicit: Option<String>, create: bool) -> (Config, Option<PathBuf>) {
     let env = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
     let read = |f: &PathBuf| -> Config {
@@ -189,15 +191,17 @@ fn load_config(explicit: Option<String>, create: bool) -> (Config, Option<PathBu
         }
         None => {
             let candidates = [settings::program_config_file(), settings::user_config_file()];
-            match candidates.iter().flatten().find(|f| f.is_file()) {
-                Some(f) => (read(f), Some(f.clone())),
+            let renamed = candidates.iter().flatten().map(|f| f.with_file_name(settings::OLD_FILE_NAME));
+            match candidates.iter().flatten().cloned().chain(renamed).find(|f| f.is_file()) {
+                Some(f) => (read(&f), Some(f)),
                 None => {
                     if let Some(old) = settings::config_dir().map(|d| d.join("graphbuff.conf")).filter(|f| f.is_file()) {
                         fail(&format!(
-                            "{} is no longer read: graphbuff-server now reads graphbuff.toml (TOML, with \
+                            "{} is no longer read: graphbuff-server now reads {} (TOML, with \
                              sections). Create it with `graphbuff-server` (after moving the old file away) and \
                              copy your settings over",
-                            old.display()
+                            old.display(),
+                            settings::FILE_NAME
                         ));
                     }
                     let created = if create { create_config(&candidates) } else { None };
@@ -768,6 +772,18 @@ fn main() {
         _ => None, // the config file checks that both or neither are set
     };
     let admin = first_admin().unwrap_or_else(|e| fatal(&e));
+    if let Some(f) = &config_file {
+        let old = f.with_file_name(settings::OLD_FILE_NAME);
+        if f.file_name().is_some_and(|n| n == settings::OLD_FILE_NAME) {
+            warn(&format!("the config file {} has its former name; rename it to {}", f.display(), settings::FILE_NAME));
+        } else if old.is_file() {
+            warn(&format!(
+                "{} is not read: the settings come from {}; move yours there and delete the old file",
+                old.display(),
+                f.display()
+            ));
+        }
+    }
 
     let mgr = match &data {
         Some(dir) => DatabaseManager::open_with(dir, default_storage(&settings)),

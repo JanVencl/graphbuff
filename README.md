@@ -59,7 +59,7 @@ More in [Command-line client](./docs/CLI.md).
 |------|------|
 | [Install without Rust](./docs/Install.md) | Docker image and prebuilt binaries |
 | [Storage modes](./docs/Storage.md) | hybrid, persistent and in-memory storage |
-| [Configuration](./docs/Configuration.md) | `graphbuff.toml` |
+| [Configuration](./docs/Configuration.md) | `settings.toml` |
 | [CLI](./docs/CLI.md) | `graphbuff-cli` |
 | [Multiple databases](./docs/Databases.md) | `CREATE DATABASE`, `USE`, sessions |
 | [Bulk import](./docs/Import.md) | `neo4j-admin import`-style CSV import |

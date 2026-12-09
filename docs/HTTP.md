@@ -4,7 +4,7 @@
 Cypher against graphbuff:
 
 ```bash
-cargo run --release -p graphbuff-server     # settings from target/release/config/graphbuff.toml
+cargo run --release -p graphbuff-server     # settings from target/release/config/settings.toml
 ```
 
 What it serves, where it keeps its data and who may log in is set in its config file (see

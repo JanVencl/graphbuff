@@ -1,7 +1,8 @@
 # Bolt (Neo4j drivers)
 
-With `bolt = "ADDR"` in `[server]` the server also speaks Bolt 4.4, 5.0–5.4 and 5.6–5.8
-(5.5 was never served by Neo4j either), the protocol of the official Neo4j drivers:
+On `bolt = "ADDR"` in `[server]` (default `127.0.0.1:7687`; `bolt = ""` turns it off)
+the server also speaks Bolt 4.4, 5.0–5.4 and 5.6–5.8 (5.5 was never served by Neo4j
+either), the protocol of the official Neo4j drivers:
 
 ```toml
 [server]

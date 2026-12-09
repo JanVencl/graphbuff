@@ -276,18 +276,46 @@ impl Parser<'_> {
         }))
     }
 
-    /// After `ALTER DATABASE`: `name [IF EXISTS] SET ACCESS READ ONLY | READ WRITE`.
+    /// After `ALTER DATABASE`: `name [IF EXISTS] SET ACCESS READ ONLY | READ WRITE`, or
+    /// `name [IF EXISTS] SET OPTION key value [SET OPTION key value …]`.
     pub(super) fn parse_alter_database(&mut self) -> Result<Statement> {
         let name = self.db_name()?;
         let if_exists = self.eat_kw("IF") && {
             self.expect_kw("EXISTS")?;
             true
         };
-        if !self.eat_kw("SET") || !self.eat_kw("ACCESS") {
-            return Err(Error::Unsupported(format!(
-                "ALTER DATABASE … {} is not supported: only SET ACCESS READ ONLY | READ WRITE",
-                self.describe()
-            )));
+        let unsupported = |p: &Self| {
+            Err(Error::Unsupported(format!(
+                "ALTER DATABASE … {} is not supported: only SET ACCESS READ ONLY | READ WRITE and SET OPTION key value",
+                p.describe()
+            )))
+        };
+        if !self.eat_kw("SET") {
+            return unsupported(self);
+        }
+        if self.eat_kw("OPTION") {
+            let mut options: Vec<(String, Expr)> = Vec::new();
+            loop {
+                let offset = self.offset();
+                let key = self.ident()?;
+                if options.iter().any(|(k, _)| *k == key) {
+                    return Err(Error::syntax(format!("option `{key}` is set twice"), offset));
+                }
+                options.push((key, self.parse_expr()?));
+                if !self.is_kw("SET") {
+                    break;
+                }
+                self.advance();
+                if !self.eat_kw("OPTION") {
+                    return unsupported(self);
+                }
+            }
+            self.skip_wait();
+            self.end_of_statement()?;
+            return Ok(Statement::Database(DatabaseCommand::AlterOptions { name, if_exists, options }));
+        }
+        if !self.eat_kw("ACCESS") {
+            return unsupported(self);
         }
         self.expect_kw("READ")?;
         let read_only = if self.eat_kw("ONLY") {

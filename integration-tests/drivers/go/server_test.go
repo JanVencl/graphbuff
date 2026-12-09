@@ -88,7 +88,7 @@ func startServer() (*server, error) {
 	if err != nil {
 		return nil, err
 	}
-	config := filepath.Join(dir, "graphbuff.toml")
+	config := filepath.Join(dir, "settings.toml")
 	content := strings.Join([]string{
 		"[server]",
 		fmt.Sprintf("bind = \"127.0.0.1:%d\"", httpPort),

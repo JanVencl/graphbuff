@@ -84,6 +84,7 @@ fn data_and_logs_go_to_the_data_folder() {
     // Without logs.dir the logs go to DATA/logs.
     let config = common::config_file(&common::toml(&[
         ("server.bind", toml_str("127.0.0.1:0")),
+        ("server.bolt", toml_str("")),
         ("storage.data", toml_path(&data)),
         ("security.token", toml_str("secret")),
         ("logs.slow_query_ms", "0".into()),
@@ -146,10 +147,10 @@ fn data_and_logs_go_to_the_data_folder() {
 fn paths_are_relative_to_the_file_and_memory_mode_writes_no_files() {
     let dir = temp_dir("relative");
     std::fs::create_dir_all(&dir).unwrap();
-    let config = dir.join("graphbuff.toml");
+    let config = dir.join("settings.toml");
     std::fs::write(
         &config,
-        "[server]\nbind = \"127.0.0.1:0\"\n\n[storage]\ndata = \"db\"   # relative to this file\n\n\
+        "[server]\nbind = \"127.0.0.1:0\"\nbolt = \"\"\n\n[storage]\ndata = \"db\"   # relative to this file\n\n\
          [logs]\ndir = \"mylogs\"\nlevel = \"warn\"\n",
     )
     .unwrap();
@@ -161,7 +162,7 @@ fn paths_are_relative_to_the_file_and_memory_mode_writes_no_files() {
     assert_eq!(std::fs::read_to_string(dir.join("mylogs").join("graphbuff.log")).unwrap(), "");
 
     let memory = dir.join("memory.toml");
-    std::fs::write(&memory, "[server]\nbind = \"127.0.0.1:0\"\n[storage]\nmode = \"memory\"\n").unwrap();
+    std::fs::write(&memory, "[server]\nbind = \"127.0.0.1:0\"\nbolt = \"\"\n[storage]\nmode = \"memory\"\n").unwrap();
     let before: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
     let (child, _) = start(&memory);
     stop(child);
@@ -172,7 +173,8 @@ fn paths_are_relative_to_the_file_and_memory_mode_writes_no_files() {
 
 /// The layout of the release archives: the program, and its config file in `config/`
 /// next to it. Started without one, the program creates it there from the template; with
-/// it, the data folder is `data/` beside the program.
+/// it, the data folder is `data/` beside the program. A config file with the former name
+/// is read where there is no `settings.toml`, with a warning.
 #[test]
 fn the_config_file_next_to_the_program_is_created_and_used() {
     let dir = temp_dir("portable");
@@ -192,7 +194,7 @@ fn the_config_file_next_to_the_program_is_created_and_used() {
     };
     // The first start creates the file (whether or not port 7475 is free here).
     let out = program().stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
-    let file = dir.join("config").join("graphbuff.toml");
+    let file = dir.join("config").join("settings.toml");
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while !file.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
@@ -200,14 +202,36 @@ fn the_config_file_next_to_the_program_is_created_and_used() {
     stop(out);
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.contains("[storage]") && text.contains("data = \"../data\""), "{text}");
+    assert!(text.contains("\nmode = \"persistent\"") && text.contains("\nbolt = \"127.0.0.1:7687\""), "{text}");
     assert!(!home.join("graphbuff").exists(), "no per-user file when the program's folder is writable");
-    // Used: on a free port, with the data folder next to the program.
-    std::fs::write(&file, text.replace("bind = \"127.0.0.1:7475\"", "bind = \"127.0.0.1:0\"")).unwrap();
+    // Used: on free ports, with the data folder next to the program, whose default
+    // database is persistent.
+    let text = text
+        .replace("bind = \"127.0.0.1:7475\"", "bind = \"127.0.0.1:0\"")
+        .replace("bolt = \"127.0.0.1:7687\"", "bolt = \"127.0.0.1:0\"");
+    std::fs::write(&file, &text).unwrap();
     let _ = std::fs::remove_dir_all(dir.join("data"));
     let (child, _) = spawn(&mut program());
     stop(child);
-    assert!(dir.join("data").join("catalog").exists());
+    let catalog = std::fs::read_to_string(dir.join("data").join("catalog")).unwrap();
+    assert!(catalog.contains("database graphbuff persistent"), "{catalog}");
     assert!(dir.join("data").join("logs").join("graphbuff.log").exists());
+
+    // The former name, with a warning.
+    let old = dir.join("config").join("graphbuff.toml");
+    std::fs::rename(&file, &old).unwrap();
+    let (child, _) = spawn(&mut program());
+    stop(child);
+    assert!(!file.exists(), "no new file next to one with the former name");
+    let log = std::fs::read_to_string(dir.join("data").join("logs").join("graphbuff.log")).unwrap();
+    assert!(log.contains(&format!("config: {}", old.display())), "{log}");
+    assert!(log.contains("has its former name; rename it to settings.toml"), "{log}");
+    // Beside a settings.toml it is not read, also with a warning.
+    std::fs::copy(&old, &file).unwrap();
+    let (child, _) = spawn(&mut program());
+    stop(child);
+    let log = std::fs::read_to_string(dir.join("data").join("logs").join("graphbuff.log")).unwrap();
+    assert!(log.contains(&format!("{} is not read: the settings come from", old.display())), "{log}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

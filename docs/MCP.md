@@ -6,7 +6,7 @@ your graphs. It is off until you give it an address.
 
 ## Turning it on
 
-In `graphbuff.toml` ([Configuration](Configuration.md)):
+In `settings.toml` ([Configuration](Configuration.md)):
 
 ```toml
 [mcp]

@@ -54,7 +54,7 @@ def toml_value(v):
 
 
 def write_config(settings, directory=None):
-    """Writes `settings` ({"section.key": value}) as a graphbuff.toml in `directory` (a new
+    """Writes `settings` ({"section.key": value}) as a settings.toml in `directory` (a new
     temporary folder by default); returns the file's path."""
     sections = {}
     for name, value in settings.items():
@@ -62,7 +62,7 @@ def write_config(settings, directory=None):
         sections.setdefault(section, []).append(f"{key} = {toml_value(value)}")
     text = "\n".join(f"[{s}]\n" + "\n".join(lines) + "\n" for s, lines in sections.items())
     directory = directory or tempfile.mkdtemp(prefix="graphbuff-config-")
-    path = os.path.join(directory, "graphbuff.toml")
+    path = os.path.join(directory, "settings.toml")
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
     return path
@@ -108,8 +108,8 @@ class Server:
         return http
 
     def start(self):
-        settings = {"server.bind": f"127.0.0.1:{self.port}", "logs.level": "error", "logs.dir": "-",
-                    "security.token": self.token}
+        settings = {"server.bind": f"127.0.0.1:{self.port}", "server.bolt": "", "logs.level": "error",
+                    "logs.dir": "-", "security.token": self.token}
         if "storage.data" not in self.settings:
             settings["storage.mode"] = "memory"
         settings.update(self.settings)

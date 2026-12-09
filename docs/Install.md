@@ -14,15 +14,15 @@ curl -s -u admin:change-me http://127.0.0.1:7475/query -H 'Content-Type: applica
 
 The image `ghcr.io/janvencl/graphbuff` (tags: `latest` and each version, such as `0.1.0`;
 linux/amd64 and linux/arm64) runs `graphbuff-server` as an unprivileged user with the
-config file `/etc/graphbuff/graphbuff.toml`
-([packaging/docker/graphbuff.toml](../packaging/docker/graphbuff.toml)): HTTP/JSON on
+config file `/etc/graphbuff/settings.toml`
+([packaging/docker/settings.toml](../packaging/docker/settings.toml)): HTTP/JSON on
 `0.0.0.0:7475`, Bolt on `0.0.0.0:7687`, its databases in the volume `/data` and its log on
 standard error (`docker logs`). To change a setting, mount your own copy of that file
 over it (keep `data = "/data"`):
 
 ```bash
 docker run -d --name graphbuff -p 127.0.0.1:7475:7475 -p 127.0.0.1:7687:7687 \
-       -v graphbuff-data:/data -v ./graphbuff.toml:/etc/graphbuff/graphbuff.toml:ro \
+       -v graphbuff-data:/data -v ./settings.toml:/etc/graphbuff/settings.toml:ro \
        ghcr.io/janvencl/graphbuff
 ```
 
@@ -119,7 +119,7 @@ platform, with a folder `graphbuff-VERSION-PLATFORM/` inside:
 graphbuff-VERSION-PLATFORM/
   graphbuff-server            the server (graphbuff-server.exe on Windows)
   graphbuff-cli               the command-line client (graphbuff-cli.exe on Windows)
-  config/graphbuff.toml       its settings: edit, then restart the server
+  config/settings.toml        its settings: edit, then restart the server
   config/model/               text embedding models, and fetch-model.py to get one
   README.md
   data/                       created on the first start: databases, accounts, logs
@@ -142,18 +142,24 @@ always points at the newest release (a specific one: `.../releases/download/v0.1
 ```bash
 curl -LO https://github.com/JanVencl/graphbuff/releases/latest/download/graphbuff-linux-x86_64.tar.gz
 tar -xzf graphbuff-linux-x86_64.tar.gz
-./graphbuff-*/graphbuff-server    # http://127.0.0.1:7475, data in graphbuff-*/data
+./graphbuff-*/graphbuff-server    # http://127.0.0.1:7475 and bolt://127.0.0.1:7687, data in graphbuff-*/data
 ```
 
-To load the movies demo graph, set `demo = "movies"` in `[storage]` of
-`config/graphbuff.toml` first.
+New databases are persistent (`mode` in `[storage]`). To load the movies demo graph, set
+`demo = "movies"` in `[storage]` of `config/settings.toml` first.
+
+Upgrading from a release that shipped `config/graphbuff.toml`: move your settings into
+the new `config/settings.toml` (the server warns while a `graphbuff.toml` lies beside it
+unread). A `graphbuff.toml` alone is still read, with a warning. Databases keep the
+storage they were created with; `ALTER DATABASE name SET OPTION storage 'persistent'`
+converts one ([Databases](Databases.md#changing-the-storage)).
 
 The binaries are built with the `tls` feature (HTTPS and Bolt over TLS; see
 [Users and TLS](Users.md)) and the server with `embed` ([Text embeddings](Embeddings.md)).
 The servers for macOS (Metal), Windows (Direct3D 12 or Vulkan) and the `-gpu` Linux
 archives (Vulkan) are also built with `gpu`: `gpu = true` in `[queries]` runs graph kernels
 on the GPU ([GPU kernels](Kernels.md#gpu-kernels)) and `device = "gpu"` in `[embedding]`
-runs the embedding models there. Both are off in the shipped `config/graphbuff.toml`. The
+runs the embedding models there. Both are off in the shipped `config/settings.toml`. The
 static Linux archives have no GPU: a statically linked program cannot load the Vulkan
 driver. The Docker image has no GPU either. Releases are cut by pushing a
 tag `vX.Y.Z` that matches the workspace version ([release.yml](../.github/workflows/release.yml)).
