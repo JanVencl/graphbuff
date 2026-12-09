@@ -46,6 +46,8 @@ pub struct Config {
     pub shutdown_timeout: Option<Duration>,
     /// `server.connection_history`: closed connections kept for `SHOW CONNECTION HISTORY`.
     pub connection_history: Option<usize>,
+    /// `server.max_request_mb`: the largest HTTP request body or Bolt message, in MiB.
+    pub max_request_mb: u64,
     /// `server.cors_origins`, checked.
     pub cors_origins: graphbuff_server::Cors,
     // [storage]
@@ -173,6 +175,7 @@ impl Default for Config {
             keep_alive: None,
             shutdown_timeout: None,
             connection_history: None,
+            max_request_mb: 16,
             cors_origins: graphbuff_server::Cors::default(),
             storage: Storage::Persistent,
             data: None,
@@ -259,6 +262,9 @@ shutdown_timeout_seconds = 5
 # How many closed connections SHOW CONNECTION HISTORY keeps (the newest, in the system
 # database); 0 keeps none.
 connection_history = 10000
+# The largest HTTP request body or Bolt message (a query with its parameters), in MiB.
+# Each connection may hold this much while it reads one.
+max_request_mb = 16
 # Web pages from these origins may call the HTTP API from the browser (CORS): a
 # comma-separated list such as "https://app.example.com, http://localhost:5173", or "*".
 # cors_origins = "https://app.example.com"
@@ -428,6 +434,7 @@ const SETTINGS: &[(&str, &[Setting])] = &[
             ("keep_alive_seconds", Kind::Count, "Idle keep-alive timeout of a connection."),
             ("shutdown_timeout_seconds", Kind::Count, "On stop, how long running queries may take before they are cancelled."),
             ("connection_history", Kind::Count, "Closed connections kept for SHOW CONNECTION HISTORY (0: none)."),
+            ("max_request_mb", Kind::Positive, "The largest HTTP request body or Bolt message (a query with its parameters), in MiB."),
             ("cors_origins", Kind::Str, "Web page origins whose browser apps may call the HTTP API (CORS)."),
         ],
     ),
@@ -544,6 +551,7 @@ impl Config {
                 ("server", "keep_alive_seconds") => c.keep_alive = Some(Duration::from_secs(int_of(value))),
                 ("server", "shutdown_timeout_seconds") => c.shutdown_timeout = Some(Duration::from_secs(int_of(value))),
                 ("server", "connection_history") => c.connection_history = Some(int_of(value) as usize),
+                ("server", "max_request_mb") => c.max_request_mb = int_of(value),
                 ("server", "cors_origins") => {
                     c.cors_origins = graphbuff_server::Cors::parse(&str_of(value))
                         .map_err(|e| format!("{}: server.cors_origins: {e}", at()))?;
@@ -706,6 +714,7 @@ impl Config {
             ("server", "keep_alive_seconds") => secs(&self.keep_alive),
             ("server", "shutdown_timeout_seconds") => secs(&self.shutdown_timeout),
             ("server", "connection_history") => self.connection_history.map(|n| n.to_string()),
+            ("server", "max_request_mb") => Some(self.max_request_mb.to_string()),
             ("server", "cors_origins") => self.cors_origins.is_on().then(|| self.cors_origins.origins().join(", ")),
             ("storage", "mode") => Some(
                 match self.storage {
@@ -1021,6 +1030,11 @@ pub fn query_memory(c: &Config) -> Option<u64> {
     }
 }
 
+/// The largest HTTP request body or Bolt message from `server.max_request_mb`, in bytes.
+pub fn max_request_bytes(c: &Config) -> usize {
+    usize::try_from(c.max_request_mb.saturating_mul(1 << 20)).unwrap_or(usize::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1039,6 +1053,8 @@ mod tests {
         .unwrap();
         assert_eq!(c.bind.as_deref(), Some("0.0.0.0:1"));
         assert_eq!(c.max_connections, Some(1000));
+        assert_eq!(max_request_bytes(&c), 16 << 20, "the default");
+        assert_eq!(max_request_bytes(&parse("[server]\nmax_request_mb = 64").unwrap()), 64 << 20);
         assert_eq!(c.storage, Storage::Persistent);
         assert_eq!(c.data, Some(Path::new("conf").join("d")));
         assert!(!c.fsync && c.gpu);
@@ -1112,6 +1128,7 @@ max_memory_mb = 512").unwrap();
         assert!(e("bind = \"x\"").contains("outside a section"));
         assert!(e("[server]\nbind = 127.0.0.1").contains("not a value"));
         assert!(e("[server]\nmax_connections = 0").contains("greater than 0"));
+        assert!(e("[server]\nmax_request_mb = 0").contains("greater than 0"));
         assert!(e("[server]\nmax_connections = \"8\"").contains("needs a number greater than 0, not a string"));
         assert!(e("[storage]\nfsync = yes").contains("not a value"));
         assert!(e("[storage]\nmode = \"disk\"").contains("not \"disk\""));

@@ -204,7 +204,7 @@ Errors have the form:
 | 404 | `DatabaseNotFound`, `TransactionNotFound` |
 | 408 | `Timeout` |
 | 409 | `ConstraintError`, `Cancelled` |
-| 413 | body over 16 MiB, `TransactionTooLarge` (transaction past its database's size cap; rolled back), or `MemoryLimit` (query past its memory limit; rolled back) |
+| 413 | body over `server.max_request_mb` (16 MiB by default), `TransactionTooLarge` (transaction past its database's size cap; rolled back), or `MemoryLimit` (query past its memory limit; rolled back) |
 | 429 | `TooManyRequests`: too many failed logins from this client; `Retry-After` says when to try again |
 | 500 | `StorageError` |
 
