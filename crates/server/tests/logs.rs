@@ -218,21 +218,34 @@ fn the_config_file_next_to_the_program_is_created_and_used() {
     assert!(dir.join("data").join("logs").join("graphbuff.log").exists());
 
     // The former name, with a warning.
+    let log_file = dir.join("data").join("logs").join("graphbuff.log");
     let old = dir.join("config").join("graphbuff.toml");
     std::fs::rename(&file, &old).unwrap();
     let (child, _) = spawn(&mut program());
+    // The start-up line naming the file is logged after the listening line is printed.
+    let log = log_with(&log_file, &format!("config: {}", old.display()));
     stop(child);
     assert!(!file.exists(), "no new file next to one with the former name");
-    let log = std::fs::read_to_string(dir.join("data").join("logs").join("graphbuff.log")).unwrap();
-    assert!(log.contains(&format!("config: {}", old.display())), "{log}");
     assert!(log.contains("has its former name; rename it to settings.toml"), "{log}");
     // Beside a settings.toml it is not read, also with a warning.
     std::fs::copy(&old, &file).unwrap();
     let (child, _) = spawn(&mut program());
+    log_with(&log_file, &format!("{} is not read: the settings come from", old.display()));
     stop(child);
-    let log = std::fs::read_to_string(dir.join("data").join("logs").join("graphbuff.log")).unwrap();
-    assert!(log.contains(&format!("{} is not read: the settings come from", old.display())), "{log}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The text of the log file `path` once it contains `needle`; fails after 10 seconds.
+fn log_with(path: &Path, needle: &str) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = std::fs::read_to_string(path).unwrap_or_default();
+        if log.contains(needle) {
+            return log;
+        }
+        assert!(std::time::Instant::now() < deadline, "no {needle:?} in the log:\n{log}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
