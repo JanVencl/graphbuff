@@ -1,4 +1,4 @@
-//! Settings of `graphbuff-server`, from its config file `graphbuff.toml`.
+//! Settings of `graphbuff-server`, from its config file `settings.toml`.
 //!
 //! ## Format
 //!
@@ -14,7 +14,7 @@
 //!
 //! 1. `--config FILE`;
 //! 2. env `GRAPHBUFF_CONFIG`;
-//! 3. `config/graphbuff.toml` next to the program;
+//! 3. `config/settings.toml` next to the program;
 //! 4. the per-user (or system) file ([`user_config_file`]).
 //!
 //! With none, the server creates one from the template next to the program, or in the
@@ -27,7 +27,13 @@ use std::time::Duration;
 use graphbuff_server::Level;
 
 /// The config file's name.
-pub const FILE_NAME: &str = "graphbuff.toml";
+pub const FILE_NAME: &str = "settings.toml";
+
+/// The config file's former name, still read (with a warning) where no `settings.toml` is.
+pub const OLD_FILE_NAME: &str = "graphbuff.toml";
+
+/// `server.bolt` when the file does not set it.
+pub const DEFAULT_BOLT: &str = "127.0.0.1:7687";
 
 /// The settings, with the defaults for those the file leaves out.
 #[derive(Clone, Debug, PartialEq)]
@@ -162,13 +168,13 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             bind: None,
-            bolt: None,
+            bolt: Some(DEFAULT_BOLT.into()),
             max_connections: None,
             keep_alive: None,
             shutdown_timeout: None,
             connection_history: None,
             cors_origins: graphbuff_server::Cors::default(),
-            storage: Storage::Hybrid,
+            storage: Storage::Persistent,
             data: None,
             fsync: true,
             import_dir: None,
@@ -243,8 +249,8 @@ pub const TEMPLATE: &str = r#"# graphbuff-server configuration (TOML).
 # HTTP address. 127.0.0.1 accepts this machine only; 0.0.0.0 every machine (then also
 # set up TLS below).
 bind = "127.0.0.1:7475"
-# Also serve the Bolt protocol (Neo4j drivers) on this address.
-# bolt = "127.0.0.1:7687"
+# Also serve the Bolt protocol (Neo4j drivers) on this address; "" turns it off.
+bolt = "127.0.0.1:7687"
 max_connections = 256
 # Idle keep-alive timeout of a connection.
 keep_alive_seconds = 30
@@ -258,10 +264,13 @@ connection_history = 10000
 # cors_origins = "https://app.example.com"
 
 [storage]
-# hybrid: in memory, made durable by a log and snapshots in the data folder (default)
-# persistent: disk-resident paged storage in the data folder, for graphs larger than memory
+# How new databases keep their data (ALTER DATABASE name SET OPTION storage '...'
+# converts an existing one):
+# persistent: disk-resident paged storage in the data folder, for graphs larger than
+#   memory (default)
+# hybrid: in memory, made durable by a log and snapshots in the data folder
 # memory: in memory only, lost when the server stops
-mode = "hybrid"
+mode = "persistent"
 # The data folder: databases, user accounts and (by default) logs.
 {data}
 # Sync every commit to disk. false is faster, but the last commits may be lost when the
@@ -414,7 +423,7 @@ const SETTINGS: &[(&str, &[Setting])] = &[
         "server",
         &[
             ("bind", Kind::Str, "HTTP address."),
-            ("bolt", Kind::Str, "Bolt address (off when not set)."),
+            ("bolt", Kind::Str, "Bolt address (\"\": off)."),
             ("max_connections", Kind::Positive, "Connections served at once."),
             ("keep_alive_seconds", Kind::Count, "Idle keep-alive timeout of a connection."),
             ("shutdown_timeout_seconds", Kind::Count, "On stop, how long running queries may take before they are cancelled."),
@@ -425,7 +434,7 @@ const SETTINGS: &[(&str, &[Setting])] = &[
     (
         "storage",
         &[
-            ("mode", Kind::Str, "How new databases keep their data: hybrid, persistent or memory."),
+            ("mode", Kind::Str, "How new databases keep their data: persistent, hybrid or memory."),
             ("data", Kind::Path, "The data folder: databases, user accounts and (by default) logs."),
             ("fsync", Kind::Bool, "Sync every commit to disk."),
             ("import_dir", Kind::Path, "Folder LOAD CSV may read files from (off when not set)."),
@@ -530,7 +539,7 @@ impl Config {
             let at = || format!("{}:{line}", path.display());
             match (section.as_str(), key.as_str()) {
                 ("server", "bind") => c.bind = Some(str_of(value)),
-                ("server", "bolt") => c.bolt = Some(str_of(value)),
+                ("server", "bolt") => c.bolt = Some(str_of(value)).filter(|b| !b.is_empty()),
                 ("server", "max_connections") => c.max_connections = Some(int_of(value) as usize),
                 ("server", "keep_alive_seconds") => c.keep_alive = Some(Duration::from_secs(int_of(value))),
                 ("server", "shutdown_timeout_seconds") => c.shutdown_timeout = Some(Duration::from_secs(int_of(value))),
@@ -937,17 +946,17 @@ fn parse_value(text: &str) -> Result<Toml, String> {
         .map_err(|_| format!("`{word}` is not a value; strings go in quotes (\"…\"), and true / false and numbers without"))
 }
 
-/// The config file next to the program: `config/graphbuff.toml` in the program's folder.
+/// The config file next to the program: `config/settings.toml` in the program's folder.
 pub fn program_config_file() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     Some(exe.parent()?.join("config").join(FILE_NAME))
 }
 
 /// The per-user (or system) config file:
-///   Linux    $XDG_CONFIG_HOME/graphbuff/graphbuff.toml (~/.config/graphbuff/graphbuff.toml),
-///            /etc/graphbuff/graphbuff.toml when run as root
-///   macOS    ~/Library/Application Support/graphbuff/graphbuff.toml
-///   Windows  %LOCALAPPDATA%\graphbuff\graphbuff.toml
+///   Linux    $XDG_CONFIG_HOME/graphbuff/settings.toml (~/.config/graphbuff/settings.toml),
+///            /etc/graphbuff/settings.toml when run as root
+///   macOS    ~/Library/Application Support/graphbuff/settings.toml
+///   Windows  %LOCALAPPDATA%\graphbuff\settings.toml
 pub fn user_config_file() -> Option<PathBuf> {
     config_dir().map(|d| d.join(FILE_NAME))
 }
@@ -1017,7 +1026,7 @@ mod tests {
     use super::*;
 
     fn parse(text: &str) -> Result<Config, String> {
-        Config::parse(&Path::new("conf").join("graphbuff.toml"), text)
+        Config::parse(&Path::new("conf").join("settings.toml"), text)
     }
 
     #[test]
@@ -1063,7 +1072,7 @@ max_memory_mb = 512").unwrap();
         assert_eq!(e.precision, EmbedPrecision::Int8);
         assert_eq!(Embedding::default().precision, EmbedPrecision::F32);
         assert_eq!(parse("[embedding]\nprecision = \"f16\"").unwrap().embedding.precision, EmbedPrecision::F16);
-        let file = Path::new("conf").join("graphbuff.toml");
+        let file = Path::new("conf").join("settings.toml");
         assert_eq!(e.model_dir(Some(&file)), Some(Path::new("conf").join("models")));
         let d = Embedding::default();
         assert_eq!(d.model_dir(Some(&file)), Some(Path::new("conf").join("model")));
@@ -1098,7 +1107,7 @@ max_memory_mb = 512").unwrap();
     #[test]
     fn errors_name_the_line() {
         let e = |text: &str| parse(text).unwrap_err();
-        assert!(e("[server]\nbnd = \"x\"").contains("graphbuff.toml:2: unknown setting `bnd` in [server]"), "{}", e("[server]\nbnd = \"x\""));
+        assert!(e("[server]\nbnd = \"x\"").contains("settings.toml:2: unknown setting `bnd` in [server]"), "{}", e("[server]\nbnd = \"x\""));
         assert!(e("[srv]").contains("unknown section `[srv]`"));
         assert!(e("bind = \"x\"").contains("outside a section"));
         assert!(e("[server]\nbind = 127.0.0.1").contains("not a value"));
@@ -1143,7 +1152,8 @@ max_memory_mb = 512").unwrap();
         assert_eq!(get("security.token").value.as_deref(), Some("********"));
         assert_eq!(get("logs.level").value.as_deref(), Some("warn"));
         assert_eq!(get("logs.level").default.as_deref(), Some("info"));
-        assert_eq!(get("storage.mode").value.as_deref(), Some("hybrid"));
+        assert_eq!(get("storage.mode").value.as_deref(), Some("persistent"));
+        assert_eq!(get("server.bolt").value.as_deref(), Some(DEFAULT_BOLT));
         assert_eq!(list.len(), SETTINGS.iter().map(|(_, k)| k.len()).sum::<usize>());
         assert!(!format!("{list:?}").contains("s3cret"));
         for (section, keys) in SETTINGS {
@@ -1155,10 +1165,15 @@ max_memory_mb = 512").unwrap();
 
     #[test]
     fn templates_parse() {
-        let next = Config::parse(Path::new("cfg/graphbuff.toml"), &template(true)).unwrap();
+        let next = Config::parse(Path::new("cfg/settings.toml"), &template(true)).unwrap();
         assert_eq!(next.data, Some(Path::new("cfg").join("../data")));
         assert_eq!(next.bind.as_deref(), Some("127.0.0.1:7475"));
-        let user = Config::parse(Path::new("u/graphbuff.toml"), &template(false)).unwrap();
+        // Bolt is on and new databases are persistent, in the file and without it.
+        for c in [&next, &Config::default()] {
+            assert_eq!((c.bolt.as_deref(), c.storage), (Some(DEFAULT_BOLT), Storage::Persistent));
+        }
+        assert_eq!(Config::parse(Path::new("x.toml"), "[server]\nbolt = \"\"").unwrap().bolt, None, "\"\" turns Bolt off");
+        let user = Config::parse(Path::new("u/settings.toml"), &template(false)).unwrap();
         assert_eq!(user.data, None);
         assert_eq!((user.mcp_bind, user.mcp_max_concurrent, user.mcp_calls_per_minute), (None, 8, 120));
         let on = Config::parse(Path::new("x.toml"), "[mcp]\nbind = \"127.0.0.1:7476\"\ncalls_per_minute = 0").unwrap();
@@ -1168,11 +1183,11 @@ max_memory_mb = 512").unwrap();
     /// The files the release archives and the Docker image ship.
     #[test]
     fn shipped_files() {
-        let shipped = include_str!("../../../packaging/config/graphbuff.toml");
-        assert_eq!(shipped.replace("\r", ""), template(true), "packaging/config/graphbuff.toml is the template");
+        let shipped = include_str!("../../../packaging/config/settings.toml");
+        assert_eq!(shipped.replace("\r", ""), template(true), "packaging/config/settings.toml is the template");
         let docker = Config::parse(
-            Path::new("/etc/graphbuff/graphbuff.toml"),
-            include_str!("../../../packaging/docker/graphbuff.toml"),
+            Path::new("/etc/graphbuff/settings.toml"),
+            include_str!("../../../packaging/docker/settings.toml"),
         )
         .unwrap();
         assert_eq!(docker.bind.as_deref(), Some("0.0.0.0:7475"));

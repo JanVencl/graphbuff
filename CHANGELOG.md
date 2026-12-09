@@ -3,6 +3,37 @@
 Notable changes per release. Releases are also tagged (`vX.Y.Z`); the tag messages carry
 the same notes.
 
+## Unreleased
+
+### Added
+
+- Storage conversion: `ALTER DATABASE name [IF EXISTS] SET OPTION storage 'persistent'`
+  (or `'hybrid'`) converts an existing database, memory ones included. Its last committed
+  state, indexes and constraints are copied into a new store that replaces the old one
+  like a restore; the database is read-only meanwhile, and node and relationship ids are
+  given out anew. `SET OPTION` also changes the other storage options (`sync`,
+  `checkpointAfterBytes`, `cacheBytes`, `maxTransactionBytes`) of an existing database.
+  From Rust: `DatabaseManager::set_database_storage`. See
+  [Databases](docs/Databases.md#changing-the-storage).
+
+### Changed
+
+- `graphbuff-server` creates persistent databases by default: `storage.mode` defaults to
+  `persistent` (was `hybrid`). Existing databases keep their storage.
+- Bolt is on by default: `server.bolt` defaults to `127.0.0.1:7687`; `bolt = ""` turns it
+  off.
+- Replacing a database (restore, import, conversion) waits up to 10 seconds for queries
+  still running on it instead of failing at once.
+
+### Breaking
+
+- The config file is now `settings.toml` (was `graphbuff.toml`): `config/settings.toml`
+  in the release archives, `/etc/graphbuff/settings.toml` in the Docker image, and
+  `settings.toml` in the per-user folders. A `graphbuff.toml` where no `settings.toml` is
+  is still read, with a warning; one beside a `settings.toml` is not read, also with a
+  warning. Docker users who mount their own file mount it over
+  `/etc/graphbuff/settings.toml` now.
+
 ## 0.7.0 — 2026-12-07
 
 ### Added

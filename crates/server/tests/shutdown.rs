@@ -66,6 +66,8 @@ fn stop_request_checkpoints_and_exits_zero() {
     // Logs in the data folder (no logs.dir).
     let config = common::config_file(&common::toml(&[
         ("server.bind", common::toml_str("127.0.0.1:0")),
+        ("server.bolt", common::toml_str("")),
+        ("storage.mode", common::toml_str("hybrid")),
         ("storage.data", common::toml_path(&data)),
         ("security.token", common::toml_str("test-token")),
     ]));

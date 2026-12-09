@@ -908,6 +908,10 @@ pub enum DatabaseCommand {
     Drop { name: DbName, if_exists: bool, dump: bool },
     /// `ALTER DATABASE name [IF EXISTS] SET ACCESS READ ONLY | READ WRITE [WAIT | NOWAIT]`
     Alter { name: DbName, if_exists: bool, read_only: bool },
+    /// `ALTER DATABASE name [IF EXISTS] SET OPTION key value [SET OPTION key value …]
+    /// [WAIT | NOWAIT]`: the storage options of `CREATE DATABASE … OPTIONS`; a new
+    /// `storage` converts the database.
+    AlterOptions { name: DbName, if_exists: bool, options: Vec<(String, Expr)> },
     /// `SHOW DATABASES`, `SHOW DATABASE name`, `SHOW DEFAULT DATABASE`
     Show(ShowDatabases),
     /// `CREATE [OR REPLACE] ALIAS name [IF NOT EXISTS] FOR DATABASE target`
@@ -941,7 +945,7 @@ impl DatabaseCommand {
             } => "CREATE OR REPLACE DATABASE",
             DatabaseCommand::Create { .. } => "CREATE DATABASE",
             DatabaseCommand::Drop { .. } => "DROP DATABASE",
-            DatabaseCommand::Alter { .. } => "ALTER DATABASE",
+            DatabaseCommand::Alter { .. } | DatabaseCommand::AlterOptions { .. } => "ALTER DATABASE",
             DatabaseCommand::Show(_) => "SHOW DATABASES",
             DatabaseCommand::CreateAlias {
                 existing: ExistingDatabase::Replace,

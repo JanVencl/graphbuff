@@ -9,8 +9,8 @@
 # HTTP address. 127.0.0.1 accepts this machine only; 0.0.0.0 every machine (then also
 # set up TLS below).
 bind = "127.0.0.1:7475"
-# Also serve the Bolt protocol (Neo4j drivers) on this address.
-# bolt = "127.0.0.1:7687"
+# Also serve the Bolt protocol (Neo4j drivers) on this address; "" turns it off.
+bolt = "127.0.0.1:7687"
 max_connections = 256
 # Idle keep-alive timeout of a connection.
 keep_alive_seconds = 30
@@ -24,10 +24,13 @@ connection_history = 10000
 # cors_origins = "https://app.example.com"
 
 [storage]
-# hybrid: in memory, made durable by a log and snapshots in the data folder (default)
-# persistent: disk-resident paged storage in the data folder, for graphs larger than memory
+# How new databases keep their data (ALTER DATABASE name SET OPTION storage '...'
+# converts an existing one):
+# persistent: disk-resident paged storage in the data folder, for graphs larger than
+#   memory (default)
+# hybrid: in memory, made durable by a log and snapshots in the data folder
 # memory: in memory only, lost when the server stops
-mode = "hybrid"
+mode = "persistent"
 # The data folder: databases, user accounts and (by default) logs.
 data = "../data"
 # Sync every commit to disk. false is faster, but the last commits may be lost when the

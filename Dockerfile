@@ -5,10 +5,10 @@
 #   docker run --rm -p 127.0.0.1:7475:7475 -p 127.0.0.1:7687:7687 \
 #     -e GRAPHBUFF_ADMIN_PASSWORD=change-me graphbuff
 #
-# Settings are in /etc/graphbuff/graphbuff.toml (packaging/docker/graphbuff.toml in the
+# Settings are in /etc/graphbuff/settings.toml (packaging/docker/settings.toml in the
 # repository). To change them, mount your own copy over it:
 #
-#   docker run ... -v ./graphbuff.toml:/etc/graphbuff/graphbuff.toml:ro graphbuff
+#   docker run ... -v ./settings.toml:/etc/graphbuff/settings.toml:ro graphbuff
 #
 # Clients log in with user accounts, kept in the system database in /data. On the first
 # start (no administrator yet) the server creates the administrator GRAPHBUFF_ADMIN_USER
@@ -70,7 +70,7 @@ LABEL org.opencontainers.image.title="graphbuff" \
       org.opencontainers.image.source="https://github.com/JanVencl/graphbuff" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 COPY --from=build /out/bin/ /usr/local/bin/
-COPY packaging/docker/graphbuff.toml /etc/graphbuff/graphbuff.toml
+COPY packaging/docker/settings.toml /etc/graphbuff/settings.toml
 COPY --from=build --chown=65532:65532 /out/data /data
 COPY --from=build /out/models /models
 USER nonroot
@@ -79,6 +79,6 @@ VOLUME /data
 # Databases and user accounts (the system database) in the /data volume; logs to standard
 # error (`docker logs`). HTTP/JSON and Bolt listen on every interface of the container;
 # which machines can reach them is decided by `docker run -p`.
-ENV GRAPHBUFF_CONFIG=/etc/graphbuff/graphbuff.toml
+ENV GRAPHBUFF_CONFIG=/etc/graphbuff/settings.toml
 EXPOSE 7475 7687
 ENTRYPOINT ["graphbuff-server"]

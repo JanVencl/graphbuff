@@ -330,6 +330,10 @@ pub(crate) fn audit_action(stmt: &Statement, params: &BTreeMap<String, Value>) -
             DatabaseCommand::Alter { name: n, read_only, .. } => {
                 format!("ALTER DATABASE {} SET ACCESS READ {}", name(n), if *read_only { "ONLY" } else { "WRITE" })
             }
+            DatabaseCommand::AlterOptions { name: n, options, .. } => {
+                let keys: Vec<&str> = options.iter().map(|(k, _)| k.as_str()).collect();
+                format!("ALTER DATABASE {} SET OPTION {}", name(n), keys.join(", "))
+            }
             DatabaseCommand::Create { name: n, .. } | DatabaseCommand::Drop { name: n, .. } => {
                 format!("{} {}", cmd.name(), name(n))
             }

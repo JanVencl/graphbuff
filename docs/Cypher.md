@@ -112,6 +112,7 @@ feature are in [`integration-tests/tck`](../integration-tests/tck/README.md).
   (name, type, label or type, properties, entity type, property type)
 * **Databases** (through a `Session`): `CREATE [OR REPLACE] DATABASE name [IF NOT EXISTS] [OPTIONS {…}]`,
   `DROP DATABASE name [IF EXISTS] [DUMP DATA]`, `ALTER DATABASE name SET ACCESS READ ONLY | READ WRITE`,
+  `ALTER DATABASE name SET OPTION key value` (converts the storage; [Databases](Databases.md#changing-the-storage)),
   `SHOW DATABASES`, `SHOW DATABASE name`, `SHOW DEFAULT DATABASE`, `USE name`, `USE name <query>`,
   `CREATE [OR REPLACE] ALIAS a FOR DATABASE db`, `ALTER ALIAS a SET DATABASE TARGET db`,
   `DROP ALIAS a FOR DATABASE`, `SHOW ALIASES FOR DATABASES` ([Databases](Databases.md))

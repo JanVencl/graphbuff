@@ -2,7 +2,7 @@
 
 How `graphbuff-server` behaves over HTTP/JSON: transactions, timeouts, values, errors,
 security, where it keeps data and logs, and how it stops. Settings are named as
-`section.setting` in `graphbuff.toml` (see [Configuration](Configuration.md)).
+`section.setting` in `settings.toml` (see [Configuration](Configuration.md)).
 
 - [Transactions](#transactions)
 - [Timeouts](#timeouts)
@@ -282,8 +282,11 @@ Without `storage.data`, databases are kept in:
 - `DATA/system/` holds the user accounts (the system database).
 - Only one process uses a data directory at a time. A second server, or an offline
   `users` / `admin` command, is refused while it is locked.
-- `storage.mode`: `hybrid` (default; in-memory graph with a write-ahead log and snapshots),
-  `persistent` (disk-resident, for graphs larger than RAM) or `memory` (nothing written).
+- `storage.mode`: how new databases keep their data: `persistent` (default; disk-resident,
+  for graphs larger than RAM), `hybrid` (in-memory graph with a write-ahead log and
+  snapshots) or `memory` (nothing written). An existing database keeps its storage;
+  `ALTER DATABASE name SET OPTION storage 'persistent'` converts it
+  ([Databases](Databases.md#changing-the-storage)).
 
 Logs go to `DATA/logs` (`logs.dir`; `"-"` for standard error, the default with
 `mode = "memory"` and in the Docker image):

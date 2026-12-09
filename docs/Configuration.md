@@ -1,23 +1,27 @@
 # Configuration
 
-`graphbuff-server` takes its settings from one file, `graphbuff.toml` (TOML), not from
+`graphbuff-server` takes its settings from one file, `settings.toml` (TOML), not from
 command-line options. It reads the first of:
 
 1. the file named by `--config FILE` (or env `GRAPHBUFF_CONFIG`; `-` for the built-in
    defaults);
-2. `config/graphbuff.toml` in the program's folder: the release archives ship it there;
+2. `config/settings.toml` in the program's folder: the release archives ship it there;
 3. the per-user (system) file:
 
 | Platform | Config file |
 |----------|-------------|
-| Linux | `$XDG_CONFIG_HOME/graphbuff/graphbuff.toml`, usually `~/.config/graphbuff/graphbuff.toml`; `/etc/graphbuff/graphbuff.toml` when run as root |
-| macOS | `~/Library/Application Support/graphbuff/graphbuff.toml` |
-| Windows | `%LOCALAPPDATA%\graphbuff\graphbuff.toml` |
-| Docker image | `/etc/graphbuff/graphbuff.toml` |
+| Linux | `$XDG_CONFIG_HOME/graphbuff/settings.toml`, usually `~/.config/graphbuff/settings.toml`; `/etc/graphbuff/settings.toml` when run as root |
+| macOS | `~/Library/Application Support/graphbuff/settings.toml` |
+| Windows | `%LOCALAPPDATA%\graphbuff\settings.toml` |
+| Docker image | `/etc/graphbuff/settings.toml` |
 
-Without any of them, the server creates `config/graphbuff.toml` next to the program (or,
+4. `graphbuff.toml`, the file's former name, in the places of 2 and 3. The server warns
+   that it should be renamed, and also when a `graphbuff.toml` lies unread beside the
+   `settings.toml` in use.
+
+Without any of them, the server creates `config/settings.toml` next to the program (or,
 if that folder cannot be written, the per-user file) with every setting, its default and
-what it does ([packaging/config/graphbuff.toml](../packaging/config/graphbuff.toml)). Edit a
+what it does ([packaging/config/settings.toml](../packaging/config/settings.toml)). Edit a
 line, or remove the `#` in front of one, and restart the server. Relative paths are
 relative to the file's folder, so the shipped `data = "../data"` puts the data folder next
 to the program. A misspelt section or setting, or a value of the wrong kind, stops the
@@ -28,7 +32,7 @@ administrator's `GRAPHBUFF_ADMIN_*` (see [Users and TLS](Users.md)).
 ```toml
 [server]
 bind = "0.0.0.0:7475"                 # HTTP/JSON; 127.0.0.1 (default) for this machine only
-bolt = "0.0.0.0:7687"                 # also Bolt, for Neo4j drivers (off when not set)
+bolt = "0.0.0.0:7687"                 # also Bolt, for Neo4j drivers (default 127.0.0.1:7687; "": off)
 max_connections = 256
 keep_alive_seconds = 30
 shutdown_timeout_seconds = 5
@@ -36,7 +40,7 @@ connection_history = 10000           # closed connections kept for SHOW CONNECTI
 # cors_origins = "https://app.example.com"  # browser apps on these origins may call the HTTP API
 
 [storage]
-mode = "hybrid"                       # hybrid (default), persistent or memory
+mode = "persistent"                   # of new databases: persistent (default), hybrid or memory
 data = "/srv/graphbuff"               # databases, user accounts and (by default) logs
 fsync = true                          # false: faster commits, the last ones may be lost in a crash
 import_dir = "/srv/import"            # LOAD CSV reads files here (off when not set)

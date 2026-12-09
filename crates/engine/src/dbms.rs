@@ -8,6 +8,7 @@
 //! CREATE [OR REPLACE] DATABASE name [IF NOT EXISTS] [OPTIONS {storage: 'hybrid', …}]
 //! DROP DATABASE name [IF EXISTS] [DUMP DATA | DESTROY DATA]
 //! ALTER DATABASE name [IF EXISTS] SET ACCESS READ ONLY | READ WRITE
+//! ALTER DATABASE name [IF EXISTS] SET OPTION storage 'persistent' [SET OPTION key value …]
 //! SHOW DATABASES | SHOW DATABASE name | SHOW DEFAULT DATABASE
 //! CREATE [OR REPLACE] ALIAS name [IF NOT EXISTS] FOR DATABASE target
 //! ALTER ALIAS name [IF EXISTS] SET DATABASE TARGET target
@@ -21,12 +22,15 @@
 //!   driver's database), the alias reaches its target.
 //! * `DUMP DATA` writes a backup to `dumps/<name>-<unix seconds>/` in the data directory
 //!   before dropping the database.
+//! * `SET OPTION` takes the options of `CREATE DATABASE … OPTIONS`. A new `storage`
+//!   converts the database: its last committed state is copied into a new store, which
+//!   then replaces it ([`DatabaseManager::set_database_storage`]).
 //!
 //! ## Storage
 //!
 //! * A manager opened on a directory keeps a `catalog` file there: the databases, their
 //!   storage settings and access, and the aliases.
-//! * Each hybrid database is stored under `databases/<name>/`.
+//! * Each hybrid or persistent database is stored under `databases/<name>/`.
 //! * Databases with `memory` storage stay in the catalog across restarts but come back
 //!   empty.
 //!
@@ -40,21 +44,23 @@
 //! * It cannot be created, dropped, replaced, restored, listed by `SHOW DATABASES` or
 //!   queried with `USE`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use graphbuff_cypher::ast::{
     DatabaseCommand, DbName, ExistingDatabase, Expr, ShowDatabases, Statement,
 };
 
+use graphbuff_core::clock::Instant;
 use graphbuff_core::sync_dir;
 
 use crate::{
-    BoxedStore, DEFAULT_MAX_TRANSACTION_BYTES, Database, Error, HybridOptions, PersistentOptions, QueryResult, QueryStats, Result, ResultValue,
-    StorageMode, SyncPolicy, Value,
+    BoxedStore, DEFAULT_MAX_TRANSACTION_BYTES, Database, Error, GraphStore, HybridOptions, IndexDef, NodeId, PersistentOptions, QueryResult,
+    QueryStats, Result, ResultValue, StorageMode, SyncPolicy, Value,
 };
 
 /// Name of the database every manager starts with. It cannot be dropped.
@@ -364,6 +370,131 @@ fn open_db(root: Option<&Path>, name: &str, storage: &StorageKind, fresh: bool) 
         ),
     };
     Ok(Arc::new(Database::open(mode)?))
+}
+
+/// How long replacing or reopening a database waits for the queries still running on it.
+const IN_USE_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a conversion waits for the transaction or writing query running when it starts.
+const WRITER_WAIT: Duration = Duration::from_secs(30);
+
+fn in_use(name: &str) -> Error {
+    Error::Runtime(format!("database `{name}` is in use by a running query; try again"))
+}
+
+/// `db` itself once no running query holds it any more, waiting at most [`IN_USE_WAIT`];
+/// else `db` back. Called with the catalog locked, so no new query can reach it.
+fn unwrap_when_unused(mut db: Db) -> std::result::Result<Database<BoxedStore>, Db> {
+    let deadline = Instant::now() + IN_USE_WAIT;
+    loop {
+        match Arc::try_unwrap(db) {
+            Ok(d) => return Ok(d),
+            Err(d) if Instant::now() >= deadline => return Err(d),
+            Err(d) => {
+                db = d;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+/// What [`copy_graph`] fills: a bulk loader or an in-memory store.
+trait GraphSink {
+    fn add_node(&mut self, labels: &[String], props: BTreeMap<String, Value>) -> Result<NodeId>;
+    fn add_relationship(&mut self, start: NodeId, end: NodeId, rel_type: &str, props: BTreeMap<String, Value>) -> Result<()>;
+    fn add_index(&mut self, def: IndexDef) -> Result<()>;
+}
+
+impl GraphSink for crate::BulkLoader {
+    fn add_node(&mut self, labels: &[String], props: BTreeMap<String, Value>) -> Result<NodeId> {
+        self.create_node(labels, props)
+    }
+    fn add_relationship(&mut self, start: NodeId, end: NodeId, rel_type: &str, props: BTreeMap<String, Value>) -> Result<()> {
+        self.create_relationship(start, end, rel_type, props).map(drop)
+    }
+    fn add_index(&mut self, def: IndexDef) -> Result<()> {
+        self.create_index(def)
+    }
+}
+
+impl GraphSink for crate::MemoryGraph {
+    fn add_node(&mut self, labels: &[String], props: BTreeMap<String, Value>) -> Result<NodeId> {
+        self.create_node(labels, props)
+    }
+    fn add_relationship(&mut self, start: NodeId, end: NodeId, rel_type: &str, props: BTreeMap<String, Value>) -> Result<()> {
+        self.create_relationship(start, end, rel_type, props).map(drop)
+    }
+    fn add_index(&mut self, def: IndexDef) -> Result<()> {
+        self.create_index(def)
+    }
+}
+
+/// Copies the nodes, relationships and indexes of `src` into `dst`. Ids are given out
+/// anew, in the order of `src`.
+fn copy_graph(src: &dyn GraphStore, dst: &mut impl GraphSink) -> Result<()> {
+    let mut ids: HashMap<NodeId, NodeId> = HashMap::with_capacity(src.node_count());
+    for node in src.all_nodes() {
+        let node = node?;
+        let copy = dst.add_node(&src.node_labels(node)?, src.node_properties(node)?)?;
+        ids.insert(node, copy);
+    }
+    for rel in src.all_relationships() {
+        let rel = rel?;
+        let (Some((start, end)), Some(rel_type)) = (src.relationship_endpoints(rel)?, src.relationship_type(rel)?) else {
+            continue;
+        };
+        let (Some(&start), Some(&end)) = (ids.get(&start), ids.get(&end)) else {
+            return Err(Error::Storage(format!("relationship {} links a node that does not exist", rel.0)));
+        };
+        dst.add_relationship(start, end, &rel_type, src.relationship_properties(rel)?)?;
+    }
+    for def in src.indexes() {
+        dst.add_index(def)?;
+    }
+    Ok(())
+}
+
+/// Writes a new store of kind `storage` into `dir` (missing or empty) with the graph,
+/// indexes and constraints of `src`.
+fn copy_store(src: &dyn GraphStore, dir: &Path, storage: &StorageKind) -> Result<()> {
+    match storage {
+        StorageKind::InMemory => Err(Error::Unsupported("in-memory storage has no directory".into())),
+        // A hybrid store is a snapshot of an in-memory one, written like a backup.
+        StorageKind::Hybrid { .. } => {
+            let mut mem = crate::MemoryGraph::new();
+            copy_graph(src, &mut mem)?;
+            for def in src.constraints() {
+                mem.create_constraint(def)?;
+            }
+            mem.backup(dir).map(drop)
+        }
+        StorageKind::Persistent { sync, cache_bytes, .. } => {
+            let opts = PersistentOptions::new(dir).sync(*sync).cache_bytes(*cache_bytes);
+            let mut loader = crate::PersistentGraph::bulk_loader(opts.clone())?;
+            copy_graph(src, &mut loader)?;
+            loader.finish()?;
+            let constraints = src.constraints();
+            if !constraints.is_empty() {
+                let mut store = crate::PersistentGraph::open(opts)?;
+                store.begin()?;
+                for def in constraints {
+                    if let Err(e) = store.create_constraint(def) {
+                        store.rollback();
+                        return Err(e);
+                    }
+                }
+                store.commit()?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The database [`DatabaseManager::install`] replaces in a conversion: the one that was
+/// copied, and the access to give its replacement.
+struct Converting {
+    from: *const Database<BoxedStore>,
+    read_only: bool,
 }
 
 fn parse_catalog(text: &str, path: &Path) -> Result<CatalogFile> {
@@ -834,7 +965,7 @@ impl DatabaseManager {
                 return Err(e);
             }
         };
-        self.install(root, &name, &tmp, storage, overwrite)?;
+        self.install(root, &name, &tmp, storage, overwrite, None)?;
         Ok(summary)
     }
 
@@ -933,7 +1064,7 @@ impl DatabaseManager {
             let _ = fs::remove_dir_all(&tmp);
             return Err(e);
         }
-        self.install(root, &name, &tmp, storage, overwrite)?;
+        self.install(root, &name, &tmp, storage, overwrite, None)?;
         let cat = self.read();
         Ok(info(&cat, &name, &cat.dbs[&name]))
     }
@@ -966,12 +1097,30 @@ impl DatabaseManager {
     /// The old database's directory is moved aside, not deleted, until the catalog file
     /// names the new one: if anything fails before, the old database comes back as it
     /// was. After a crash in between, [`open_with`](Self::open_with) moves it back.
-    fn install(&self, root: &Path, name: &str, tmp: &Path, storage: StorageKind, overwrite: bool) -> Result<()> {
+    ///
+    /// Queries still running on the old database are waited for, at most [`IN_USE_WAIT`].
+    /// In a conversion, the old database must still be the one copied.
+    fn install(
+        &self,
+        root: &Path,
+        name: &str,
+        tmp: &Path,
+        storage: StorageKind,
+        overwrite: bool,
+        converting: Option<Converting>,
+    ) -> Result<()> {
         let mut cat = self.write();
         let fail = |e: Error| {
             let _ = fs::remove_dir_all(tmp);
             e
         };
+        if let Some(c) = &converting
+            && cat.dbs.get(name).is_none_or(|e| !std::ptr::eq(Arc::as_ptr(&e.db), c.from))
+        {
+            return Err(fail(Error::Runtime(format!(
+                "database `{name}` was dropped or replaced while it was converted; nothing was changed"
+            ))));
+        }
         self.check_replaceable(&cat, name, overwrite).map_err(fail)?;
         let databases = root.join(DATABASES_DIR);
         let dir = databases.join(name);
@@ -982,17 +1131,19 @@ impl DatabaseManager {
         // The old database, closed so that its directory can move.
         let mut old: Option<(StorageKind, bool)> = None;
         if let Some(entry) = cat.dbs.remove(name) {
-            match Arc::try_unwrap(entry.db) {
+            match unwrap_when_unused(entry.db) {
                 Ok(db) => {
-                    let read_only = db.is_read_only();
+                    // A converted database is read-only only while it is copied.
+                    let read_only = converting.as_ref().map_or_else(|| db.is_read_only(), |c| c.read_only);
                     drop(db); // closes its files and releases its lock
                     old = Some((entry.storage, read_only));
                 }
                 Err(db) => {
+                    if let Some(c) = &converting {
+                        db.set_read_only(c.read_only);
+                    }
                     cat.dbs.insert(name.to_string(), Entry { storage: entry.storage, db });
-                    return Err(fail(Error::Runtime(format!(
-                        "database `{name}` is in use by a running query; try again"
-                    ))));
+                    return Err(fail(in_use(name)));
                 }
             }
         }
@@ -1166,6 +1317,121 @@ impl DatabaseManager {
             return Err(e);
         }
         Ok(true)
+    }
+
+    /// Gives database `name` the storage `storage` (`ALTER DATABASE … SET OPTION`).
+    /// Returns `false` if it does not exist and `if_exists` was set, or if it has
+    /// `storage` already.
+    ///
+    /// * Other settings of the same kind (`sync`, `cacheBytes`, …) take effect by
+    ///   reopening the database.
+    /// * Another kind converts it: the last committed state (graph, indexes and
+    ///   constraints) is copied into a new store, which replaces the old one as a restore
+    ///   does. A database in memory can become hybrid or persistent; none can become
+    ///   memory. Node and relationship ids are given out anew, so they change where
+    ///   entities were deleted before.
+    /// * While it is copied the database is read-only: queries that write fail, reads go
+    ///   on. A transaction open when it starts is waited for, at most 30 seconds.
+    pub fn set_database_storage(&self, name: &str, if_exists: bool, storage: StorageKind) -> Result<bool> {
+        let name = normalize_name(name)?;
+        check_not_system(&name, "alter")?;
+        let (db, current) = {
+            let cat = self.read();
+            match cat.dbs.get(&name) {
+                Some(e) => (Arc::clone(&e.db), e.storage.clone()),
+                None => return if if_exists { Ok(false) } else { Err(not_found(&name)) },
+            }
+        };
+        if storage == current {
+            return Ok(false);
+        }
+        if storage == StorageKind::InMemory {
+            return Err(Error::Unsupported(format!(
+                "database `{name}` cannot be converted to memory storage: its data would be lost at the next restart"
+            )));
+        }
+        let root = self
+            .root()
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "{} storage needs a data directory; open the manager with DatabaseManager::open",
+                    storage.name()
+                ))
+            })?
+            .to_path_buf();
+        if std::mem::discriminant(&storage) == std::mem::discriminant(&current) {
+            drop(db);
+            self.reopen(&root, &name, storage)?;
+            return Ok(true);
+        }
+
+        let was_read_only = db.is_read_only();
+        db.set_read_only(true);
+        let copy = || -> Result<PathBuf> {
+            db.wait_for_writers(WRITER_WAIT).map_err(|e| match e {
+                Error::Timeout(_) => Error::Runtime(format!(
+                    "database `{name}` has a transaction open; it was not converted, try again when the transaction ends"
+                )),
+                e => e,
+            })?;
+            let tmp = self.staging_dir(&root, "convert", &name)?;
+            match db.view(|src| copy_store(src, &tmp, &storage)) {
+                Ok(()) => Ok(tmp),
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&tmp);
+                    Err(e)
+                }
+            }
+        };
+        let tmp = match copy() {
+            Ok(tmp) => tmp,
+            Err(e) => {
+                db.set_read_only(was_read_only);
+                return Err(e);
+            }
+        };
+        let from = Arc::as_ptr(&db);
+        drop(db);
+        self.install(&root, &name, &tmp, storage, true, Some(Converting { from, read_only: was_read_only }))?;
+        Ok(true)
+    }
+
+    /// Reopens database `name` with `storage`, settings of the kind it has.
+    fn reopen(&self, root: &Path, name: &str, storage: StorageKind) -> Result<()> {
+        let mut cat = self.write();
+        let entry = cat.dbs.remove(name).ok_or_else(|| not_found(name))?;
+        let db = match unwrap_when_unused(entry.db) {
+            Ok(db) => db,
+            Err(db) => {
+                cat.dbs.insert(name.to_string(), Entry { storage: entry.storage, db });
+                return Err(in_use(name));
+            }
+        };
+        let read_only = db.is_read_only();
+        drop(db); // closes its files and releases its lock
+        let reopened = match self.open_configured(root, name, &storage, read_only) {
+            Ok(db) => {
+                cat.dbs.insert(name.to_string(), Entry { storage, db });
+                let saved = self.save(&cat);
+                if saved.is_err() {
+                    cat.dbs.remove(name); // closes it again
+                }
+                saved
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = reopened {
+            match self.open_configured(root, name, &entry.storage, read_only) {
+                Ok(db) => {
+                    cat.dbs.insert(name.to_string(), Entry { storage: entry.storage, db });
+                }
+                Err(back) => {
+                    return Err(Error::Storage(format!("{e}; and database `{name}` could not be reopened: {back}")));
+                }
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Makes `alias` another name for database `target`. Returns `false` only for
@@ -1347,11 +1613,14 @@ impl DatabaseManager {
         self.catalog.write().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Turns `OPTIONS {…}` into a storage kind.
+    /// Turns `OPTIONS {…}` into a storage kind: of a new database (`current: None`), or
+    /// of one that has `current` (`ALTER DATABASE … SET OPTION`), whose settings the
+    /// options leave out stay as they are while the kind does.
     fn storage_from_options(
         &self,
         options: &Expr,
         params: &BTreeMap<String, Value>,
+        current: Option<&StorageKind>,
     ) -> Result<StorageKind> {
         let lookup = |p: &str| {
             params
@@ -1368,7 +1637,7 @@ impl DatabaseManager {
                         Expr::Param(p) => lookup(p)?,
                         _ => {
                             return Err(Error::Semantic(
-                                "OPTIONS values must be literals or parameters".into(),
+                                "option values must be literals or parameters".into(),
                             ));
                         }
                     };
@@ -1387,18 +1656,22 @@ impl DatabaseManager {
             _ => return Err(Error::Semantic("OPTIONS must be a map".into())),
         };
 
+        // The settings of a kind: the database's own, else the manager's default, else
+        // the kind's defaults.
+        let settings = |kind: StorageKind| {
+            [current, Some(&self.default_storage)]
+                .into_iter()
+                .flatten()
+                .find(|s| std::mem::discriminant(*s) == std::mem::discriminant(&kind))
+                .cloned()
+                .unwrap_or(kind)
+        };
         let mut storage = match map.get("storage") {
-            None => self.default_storage.clone(),
+            None => current.unwrap_or(&self.default_storage).clone(),
             Some(Value::String(s)) => match s.to_ascii_lowercase().as_str() {
                 "memory" | "in-memory" | "inmemory" => StorageKind::InMemory,
-                "hybrid" => match &self.default_storage {
-                    h @ StorageKind::Hybrid { .. } => h.clone(),
-                    _ => StorageKind::hybrid(),
-                },
-                "persistent" => match &self.default_storage {
-                    p @ StorageKind::Persistent { .. } => p.clone(),
-                    _ => StorageKind::persistent(),
-                },
+                "hybrid" => settings(StorageKind::hybrid()),
+                "persistent" => settings(StorageKind::persistent()),
                 _ => {
                     return Err(Error::Semantic(format!(
                         "unknown storage `{s}`; expected 'memory', 'hybrid' or 'persistent'"
@@ -1620,7 +1893,7 @@ impl<'m> Session<'m> {
             } => {
                 let name = normalize_name(&resolve(&name, params)?)?;
                 let storage = options
-                    .map(|o| self.mgr.storage_from_options(&o, params))
+                    .map(|o| self.mgr.storage_from_options(&o, params, None))
                     .transpose()?;
                 let created = self.mgr.create_database(&name, storage, existing)?;
                 Ok(empty(QueryStats {
@@ -1641,6 +1914,16 @@ impl<'m> Session<'m> {
             }
             DatabaseCommand::Alter { name, if_exists, read_only } => {
                 let done = self.mgr.alter_database(&resolve(&name, params)?, if_exists, read_only)?;
+                Ok(empty(QueryStats { system_updates: done as usize, ..Default::default() }))
+            }
+            DatabaseCommand::AlterOptions { name, if_exists, options } => {
+                let name = normalize_name(&resolve(&name, params)?)?;
+                let current = self.mgr.read().dbs.get(&name).map(|e| e.storage.clone());
+                let Some(current) = current else {
+                    return if if_exists { Ok(empty(QueryStats::default())) } else { Err(not_found(&name)) };
+                };
+                let storage = self.mgr.storage_from_options(&Expr::Map(options), params, Some(&current))?;
+                let done = self.mgr.set_database_storage(&name, if_exists, storage)?;
                 Ok(empty(QueryStats { system_updates: done as usize, ..Default::default() }))
             }
             DatabaseCommand::CreateAlias { alias, target, existing } => {

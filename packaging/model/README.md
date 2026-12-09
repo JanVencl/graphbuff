@@ -21,7 +21,7 @@ python fetch-model.py minilm
 ```
 
 To use another folder, set `model_dir` in the `[embedding]` section of
-`graphbuff.toml`.
+`settings.toml`.
 
 `model.toml`:
 

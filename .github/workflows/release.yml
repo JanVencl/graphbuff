@@ -79,7 +79,7 @@ jobs:
           dir=graphbuff-$version-${{ matrix.name }}
           mkdir -p "$dir/config/model" dist
           cp README.md "$dir/"
-          cp packaging/config/graphbuff.toml "$dir/config/"
+          cp packaging/config/settings.toml "$dir/config/"
           # The embedding model folder ([embedding] model_dir): empty but for how to fill it.
           cp packaging/model/README.md scripts/fetch-model.py "$dir/config/model/"
           bin=target/${{ matrix.target }}/release

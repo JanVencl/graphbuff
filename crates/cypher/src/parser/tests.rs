@@ -593,6 +593,17 @@ fn database_commands() {
         DatabaseCommand::Alter { name: name("x"), if_exists: false, read_only: false }
     );
     assert_eq!(
+        db("ALTER DATABASE x IF EXISTS SET OPTION storage 'persistent' SET OPTION cacheBytes $c WAIT"),
+        DatabaseCommand::AlterOptions {
+            name: name("x"),
+            if_exists: true,
+            options: vec![
+                ("storage".into(), Expr::Literal(Value::String("persistent".into()))),
+                ("cacheBytes".into(), Expr::Param("c".into())),
+            ],
+        }
+    );
+    assert_eq!(
         db("CREATE ALIAS films IF NOT EXISTS FOR DATABASE movies"),
         DatabaseCommand::CreateAlias { alias: name("films"), target: name("movies"), existing: ExistingDatabase::Keep }
     );
@@ -618,6 +629,9 @@ fn database_commands() {
         ("ALTER DATABASE x SET TOPOLOGY 1 PRIMARY", true),
         ("ALTER DATABASE x REMOVE OPTION txLogEnrichment", true),
         ("ALTER DATABASE x SET ACCESS READ", false),
+        ("ALTER DATABASE x SET OPTION storage 'hybrid' SET ACCESS READ ONLY", true),
+        ("ALTER DATABASE x SET OPTION storage 'a' SET OPTION storage 'b'", false),
+        ("ALTER DATABASE x SET OPTION storage", false),
         ("CREATE ALIAS a FOR DATABASE b AT 'neo4j+s://x'", true),
         ("CREATE OR REPLACE ALIAS a IF NOT EXISTS FOR DATABASE b", false),
         ("DROP ALIAS a", false),

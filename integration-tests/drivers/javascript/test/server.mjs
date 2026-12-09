@@ -41,7 +41,7 @@ export async function startServer () {
   const http = await freePort()
   const bolt = await freePort()
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'graphbuff-config-'))
-  const config = path.join(dir, 'graphbuff.toml')
+  const config = path.join(dir, 'settings.toml')
   fs.writeFileSync(config, [
     '[server]',
     `bind = "127.0.0.1:${http}"`,

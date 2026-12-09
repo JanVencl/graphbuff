@@ -67,7 +67,7 @@ final class Server {
     private static Server start() throws Exception {
         int http = freePort();
         int bolt = freePort();
-        Path config = Files.createTempDirectory("graphbuff-config-").resolve("graphbuff.toml");
+        Path config = Files.createTempDirectory("graphbuff-config-").resolve("settings.toml");
         Files.writeString(config, String.join("\n",
                 "[server]",
                 "bind = \"127.0.0.1:" + http + "\"",
