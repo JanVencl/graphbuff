@@ -3,7 +3,7 @@
 Notable changes per release. Releases are also tagged (`vX.Y.Z`); the tag messages carry
 the same notes.
 
-## Unreleased
+## 0.7.1 — 2026-12-09
 
 ### Added
 
