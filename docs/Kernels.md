@@ -71,6 +71,11 @@ the call; a null value counts as left out.
 | `algo.triangleCount(config)` | `node, triangleCount` | as an undirected simple graph |
 | `algo.bfs(sourceNode, config)` | `node, depth` | from a node or a list (those outside `nodeLabels` left out); `maxDepth` (-1 = none); nearest first |
 
+Every `algo.*` procedure returns the same result on any number of CPU threads, and the
+same on the GPU backend as on the CPU (PageRank scores bit for bit). A component is
+identified by its smallest node id, or with `consecutiveIds` by 0, 1, 2, … in the order of
+those ids.
+
 ```cypher
 CALL algo.pageRank({nodeLabels: 'Person', relationshipTypes: 'FOLLOWS'}) YIELD node, score
 RETURN node.name, score ORDER BY score DESC LIMIT 10

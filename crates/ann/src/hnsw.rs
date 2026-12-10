@@ -13,6 +13,7 @@
 //!   owner rebuilds the graph once deleted slots outnumber live ones.
 
 use graphbuff_core::Result;
+use graphbuff_core::rng::SplitMix64;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
@@ -118,7 +119,7 @@ pub struct Graph {
     /// The node searches start from, on the top layer.
     entry: Option<u32>,
     top: usize,
-    rng: u64,
+    rng: SplitMix64,
 }
 
 impl Graph {
@@ -136,7 +137,7 @@ impl Graph {
             removed: 0,
             entry: None,
             top: 0,
-            rng: 0x9E37_79B9_7F4A_7C15,
+            rng: SplitMix64::new(0x9E37_79B9_7F4A_7C15),
         }
     }
 
@@ -171,13 +172,7 @@ impl Graph {
 
     /// A random layer: 0 with probability `1 - 1/m`, each further one `1/m` as likely.
     fn random_layer(&mut self) -> usize {
-        // splitmix64
-        self.rng = self.rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.rng;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        let u = ((z >> 11) as f64 + 1.0) / (1u64 << 53) as f64;
+        let u = ((self.rng.next_u64() >> 11) as f64 + 1.0) / (1u64 << 53) as f64;
         ((-u.ln() * self.level_mult) as usize).min(MAX_LAYER)
     }
 

@@ -23,6 +23,8 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
+use graphbuff_core::rng::SplitMix64;
+
 use super::{Graph, MAX_LAYER, Near};
 
 const MAGIC: &[u8; 8] = b"GBHNSW01";
@@ -235,7 +237,7 @@ impl Graph {
         w.bytes(key)?;
         w.u32(self.dims as u32)?;
         w.u32(self.m as u32)?;
-        w.u64(self.rng)?;
+        w.u64(self.rng.state())?;
         w.u32(self.entry.unwrap_or(u32::MAX))?;
         w.u32(self.top as u32)?;
         w.u32(self.slots() as u32)?;
@@ -330,7 +332,7 @@ fn read<'v>(r: &mut Reader<'_>, key: &[u8], mut g: Graph, vectors: impl Fn(u64) 
     if r.bytes(len)? != key || r.u32()? as usize != g.dims || r.u32()? as usize != g.m {
         return None;
     }
-    g.rng = r.u64()?;
+    g.rng = SplitMix64::new(r.u64()?);
     let entry = r.u32()?;
     g.top = r.u32()? as usize;
     let slots = r.u32()?;
@@ -445,7 +447,7 @@ mod tests {
         assert_eq!(a.vectors, b.vectors);
         assert_eq!(a.links, b.links);
         assert_eq!(a.deleted, b.deleted);
-        assert_eq!((a.removed, a.entry, a.top, a.rng), (b.removed, b.entry, b.top, b.rng));
+        assert_eq!((a.removed, a.entry, a.top, &a.rng), (b.removed, b.entry, b.top, &b.rng));
     }
 
     #[test]

@@ -12,6 +12,7 @@
 //!   query vector.
 
 use graphbuff_core::Result;
+use graphbuff_core::rng::SplitMix64;
 
 pub mod file;
 
@@ -46,24 +47,6 @@ const MIN_SAMPLE: usize = 4096;
 const ROUNDS: usize = 8;
 /// The residual quantiles are taken from at most this many values.
 const QUANTILE_VALUES: usize = 1 << 20;
-
-/// A deterministic stream of numbers (SplitMix64), so that an index is built the same each
-/// time.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
-}
 
 fn dot32(a: &[f32], b: &[f32]) -> f32 {
     // Four sums side by side, for the vectorizer.
@@ -143,7 +126,8 @@ impl Codebook {
             let cutoffs = vec![0.0; levels - 1];
             return Ok(Codebook { d, bits, centroids: Vec::new(), weights, cutoffs });
         }
-        let mut rng = Rng(0x5EED ^ (n as u64) << 16 ^ d as u64);
+        // Seeded by the input's size, so that an index is built the same each time.
+        let mut rng = SplitMix64::new(0x5EED ^ (n as u64) << 16 ^ d as u64);
         // A sample of the vectors, and the first centroids from it.
         let sample: Vec<f32> = if n <= (count * SAMPLE_PER_CENTROID).max(MIN_SAMPLE) {
             units.to_vec()
@@ -177,7 +161,7 @@ impl Codebook {
                 // No more distinct vectors.
                 break;
             }
-            let mut at = (rng.next() >> 11) as f64 / (1u64 << 53) as f64 * total;
+            let mut at = (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64 * total;
             let i = far.iter().position(|f| {
                 at -= f;
                 at < 0.0
@@ -311,7 +295,7 @@ mod tests {
     fn centroids_and_codes() {
         assert_eq!([0, 1, 4, 100, 10_000, 1_000_000].map(auto_centroids), [0, 1, 4, 32, 256, 2048]);
         let d = 8;
-        let mut rng = Rng(1);
+        let mut rng = SplitMix64::new(1);
         let mut units = Vec::new();
         for i in 0..2000 {
             let mut v: Vec<f32> = (0..d).map(|j| if j == i % 4 { 1.0 } else { 0.0 } + (rng.below(1000) as f32 / 5000.0)).collect();
