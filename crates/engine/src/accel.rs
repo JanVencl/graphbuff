@@ -73,12 +73,15 @@ pub enum KernelMode {
 
 // ---- cache ----------------------------------------------------------------------------------
 
-/// The CSR export, property columns and label sets of one committed state, shared by the
-/// queries that read it and replaced when a query reads a newer one.
+/// The CSR export, property columns, label sets and labelled subgraphs of one committed
+/// state, shared by the queries that read it and replaced when a query reads a newer one.
 #[derive(Default)]
 pub(crate) struct KernelCache {
     state: Mutex<CacheState>,
 }
+
+/// Labelled subgraphs kept with an export.
+const KEPT_SUBGRAPHS: usize = 4;
 
 #[derive(Default)]
 struct CacheState {
@@ -87,6 +90,8 @@ struct CacheState {
     /// Built columns, and properties found not to be numeric (with the reason).
     columns: HashMap<String, std::result::Result<Arc<Column>, String>>,
     labels: HashMap<String, Arc<Bits>>,
+    /// Subgraphs of the export induced by label sets, the most recently used last.
+    subgraphs: Vec<(Vec<String>, Arc<Csr>)>,
 }
 
 impl CacheState {
@@ -107,6 +112,44 @@ impl CacheState {
         self.csr = Some(csr.clone());
         Ok(csr)
     }
+
+    /// The nodes of the export with `label`.
+    fn label(&mut self, snapshot: &Snapshot, label: &str) -> Result<Arc<Bits>> {
+        let csr = self.csr(snapshot)?;
+        if let Some(b) = self.labels.get(label) {
+            return Ok(b.clone());
+        }
+        let bits = Arc::new(label_mask(&**snapshot, &csr, label)?);
+        self.labels.insert(label.to_string(), bits.clone());
+        Ok(bits)
+    }
+
+    /// The subgraph of the export induced by the nodes with any of `labels`.
+    fn subgraph(&mut self, snapshot: &Snapshot, labels: &[String]) -> Result<Arc<Csr>> {
+        let csr = self.csr(snapshot)?;
+        if let Some(k) = self.subgraphs.iter().position(|(l, _)| l == labels) {
+            let hit = self.subgraphs.remove(k);
+            let sub = hit.1.clone();
+            self.subgraphs.push(hit);
+            return Ok(sub);
+        }
+        let mut keep = Bits::new(csr.node_count());
+        for l in labels {
+            keep = keep.or(&*self.label(snapshot, l)?);
+        }
+        let sub = induced(csr, &keep);
+        self.subgraphs.push((labels.to_vec(), sub.clone()));
+        if self.subgraphs.len() > KEPT_SUBGRAPHS {
+            self.subgraphs.remove(0);
+        }
+        Ok(sub)
+    }
+}
+
+/// The subgraph of `csr` induced by the nodes set in `keep`: `csr` itself if that is all
+/// of them.
+pub(crate) fn induced(csr: Arc<Csr>, keep: &Bits) -> Arc<Csr> {
+    if keep.count_ones() == csr.node_count() { csr } else { Arc::new(csr.induced(keep)) }
 }
 
 impl KernelCache {
@@ -143,18 +186,13 @@ impl KernelCache {
 
     /// The nodes of `snapshot` with `label`.
     pub fn label(&self, snapshot: &Snapshot, label: &str) -> Result<Arc<Bits>> {
-        exempt(|| self.build_label(snapshot, label))
+        exempt(|| self.lock().label(snapshot, label))
     }
 
-    fn build_label(&self, snapshot: &Snapshot, label: &str) -> Result<Arc<Bits>> {
-        let mut st = self.lock();
-        let csr = st.csr(snapshot)?;
-        if let Some(b) = st.labels.get(label) {
-            return Ok(b.clone());
-        }
-        let bits = Arc::new(label_mask(&**snapshot, &csr, label)?);
-        st.labels.insert(label.to_string(), bits.clone());
-        Ok(bits)
+    /// The subgraph of `snapshot`'s export induced by the nodes with any of `labels`
+    /// (sorted, without repeats). The last few label sets asked for keep theirs.
+    pub fn subgraph(&self, snapshot: &Snapshot, labels: &[String]) -> Result<Arc<Csr>> {
+        exempt(|| self.lock().subgraph(snapshot, labels))
     }
 
     /// What is cached for `snapshot`: whether the export is built, and per property
@@ -868,4 +906,42 @@ fn run_top(ex: &Executor, accel: &Accel, csr: &Csr, t: &TopPlan) -> Result<Frame
         Scope::from_names([t.var.clone()])?,
         top.into_iter().map(|p| vec![Value::Node(csr.node_id(rows[p]))]).collect(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use graphbuff_core::MemoryGraph;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn labelled_subgraphs_are_kept_with_the_export() {
+        let mut g = MemoryGraph::new();
+        let labels = ["A", "B", "C", "D", "E", "F"];
+        let n: Vec<_> = labels.iter().map(|l| g.create_node(&[l.to_string()], BTreeMap::new()).unwrap()).collect();
+        g.create_relationship(n[0], n[1], "T", BTreeMap::new()).unwrap();
+        let snapshot = g.snapshot().unwrap();
+        let cache = KernelCache::default();
+        let get = |labels: &[&str]| {
+            let labels: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
+            cache.subgraph(&snapshot, &labels).unwrap()
+        };
+        let ab = get(&["A", "B"]);
+        assert_eq!((ab.node_count(), ab.relationship_count()), (2, 1));
+        assert!(Arc::ptr_eq(&ab, &get(&["A", "B"])));
+        // Labels every node has: the export itself.
+        assert!(Arc::ptr_eq(&get(&labels), &cache.csr(&snapshot).unwrap()));
+        // The least recently used goes once more label sets are asked for.
+        let c = get(&["C"]);
+        for l in ["D", "E", "F"] {
+            get(&[l]);
+        }
+        assert!(Arc::ptr_eq(&c, &get(&["C"])));
+        assert!(!Arc::ptr_eq(&ab, &get(&["A", "B"])));
+        // A new committed state drops them all.
+        let newer = g.snapshot().unwrap();
+        let c2 = cache.subgraph(&newer, &["C".to_string()]).unwrap();
+        assert!(!Arc::ptr_eq(&c, &c2));
+        assert_eq!(c2.nodes(), [n[2]]);
+    }
 }

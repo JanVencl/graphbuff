@@ -108,6 +108,11 @@ impl Bits {
         &self.words
     }
 
+    /// The bits set in either.
+    pub fn or(&self, other: &Bits) -> Bits {
+        self.zip(other, |a, b| a | b)
+    }
+
     fn zip(&self, other: &Bits, f: impl Fn(u64, u64) -> u64) -> Bits {
         assert_eq!(self.len, other.len, "bit sets of different lengths");
         Bits::from_words(self.words.iter().zip(&other.words).map(|(&a, &b)| f(a, b)).collect(), self.len)

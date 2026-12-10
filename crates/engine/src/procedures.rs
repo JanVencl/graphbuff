@@ -32,9 +32,14 @@
 //!   query reads: cached per committed state, or built from a transaction's own view inside
 //!   one.
 //! * Each takes an optional configuration map:
+//!   * `nodeLabels`: a label or a list; default all. The algorithm runs on the subgraph
+//!     induced by the nodes with any of them ([`Csr::induced`], cached with the export);
 //!   * `relationshipTypes`: a type or a list; default all;
 //!   * `orientation`: `'NATURAL'`, `'REVERSE'` or `'UNDIRECTED'`;
-//!   * `maxIterations`, `dampingFactor`, `tolerance` (PageRank) or `maxDepth` (BFS).
+//!   * `maxIterations`, `dampingFactor`, `tolerance` (PageRank), `consecutiveIds` (WCC) or
+//!     `maxDepth` (BFS).
+//! * Each setting has a type and a default. A value of another type, or an unknown key,
+//!   fails the call; a null value counts as left out.
 //!
 //! ```
 //! use graphbuff::{Database, ProcedureSignature, Value};
@@ -57,7 +62,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use graphbuff_core::{CpuKernels, Csr, Direction, Error, GraphStore, Kernels, NodeId, Result, Value};
+use graphbuff_core::{Bits, CpuKernels, Csr, Direction, Error, GraphStore, Kernels, NodeId, Result, Value, label_mask};
 
 /// The rows a procedure returns: one value per output field, in signature order.
 pub type ProcedureRows = Vec<Vec<Value>>;
@@ -363,6 +368,24 @@ impl<'a> ProcedureContext<'a> {
         }
     }
 
+    /// The subgraph of [`csr`](Self::csr) induced by the nodes with any of `labels`
+    /// (sorted, without repeats; empty = all nodes): cached with the export, or (inside a
+    /// transaction) built for this call.
+    pub(crate) fn subgraph(&self, labels: &[String]) -> Result<Arc<Csr>> {
+        if labels.is_empty() {
+            return self.csr();
+        }
+        if let Some(a) = self.accel {
+            return a.cache.subgraph(&a.snapshot, labels);
+        }
+        let csr = Arc::new(Csr::build(self.store)?);
+        let mut keep = Bits::new(csr.node_count());
+        for l in labels {
+            keep = keep.or(&label_mask(self.store, &csr, l)?);
+        }
+        Ok(crate::accel::induced(csr, &keep))
+    }
+
     /// The kernel backend of the database ([`CpuKernels`] if none is set).
     pub fn kernels(&self) -> Arc<dyn Kernels> {
         match self.accel {
@@ -541,45 +564,47 @@ impl Procedures {
     }
 }
 
-/// The configuration map of a graph algorithm: relationship types, orientation and the
-/// numbers in `numbers` (name and default), checked for unknown keys.
+/// A setting of one graph algorithm: its name, its type (`BOOLEAN`, `INTEGER`, `FLOAT`,
+/// which takes integers too, `STRING` or `LIST`) and its default.
+type Setting = (&'static str, ProcedureType, Value);
+
+/// The configuration map of a graph algorithm: the keys every algorithm takes
+/// (`nodeLabels`, `relationshipTypes`, `orientation`) and its own settings. Null values
+/// count as left out; unknown keys and values of the wrong type fail.
 struct AlgoConfig {
+    /// Node labels, sorted and without repeats; empty = all.
+    labels: Vec<String>,
+    /// Relationship types; empty = all.
     types: Vec<String>,
     dir: Direction,
-    numbers: BTreeMap<&'static str, Value>,
+    /// Every setting's value: the one given, or its default.
+    settings: BTreeMap<&'static str, Value>,
 }
 
 impl AlgoConfig {
-    fn parse(proc_name: &str, v: &Value, numbers: &[(&'static str, Value)]) -> Result<AlgoConfig> {
+    fn parse(proc_name: &str, v: &Value, settings: &[Setting]) -> Result<AlgoConfig> {
         let bad = |m: String| Error::Semantic(format!("{proc_name}: {m}"));
+        let empty = BTreeMap::new();
         let map = match v {
-            Value::Null => BTreeMap::new(),
-            Value::Map(m) => (**m).clone(),
+            Value::Null => &empty,
+            Value::Map(m) => &**m,
             o => return Err(bad(format!("the configuration must be a map, not {}", o.type_name()))),
         };
         let mut cfg = AlgoConfig {
+            labels: Vec::new(),
             types: Vec::new(),
             dir: Direction::Outgoing,
-            numbers: numbers.iter().cloned().collect(),
+            settings: settings.iter().map(|(name, _, default)| (*name, default.clone())).collect(),
         };
-        for (k, v) in map {
-            match (k.as_str(), v) {
+        for (key, v) in map {
+            match (key.as_str(), v) {
                 (_, Value::Null) => {}
-                ("relationshipTypes", Value::String(t)) => {
-                    cfg.types = if &*t == "*" { Vec::new() } else { vec![t.to_string()] }
+                ("nodeLabels", v) => {
+                    cfg.labels = names(key, v).map_err(bad)?;
+                    cfg.labels.sort_unstable();
+                    cfg.labels.dedup();
                 }
-                ("relationshipTypes", Value::List(items)) => {
-                    for t in items.iter() {
-                        match t {
-                            Value::String(t) if &**t == "*" => {
-                                cfg.types.clear();
-                                break;
-                            }
-                            Value::String(t) => cfg.types.push(t.as_ref().to_owned()),
-                            o => return Err(bad(format!("relationshipTypes holds {}, not a string", o.type_name()))),
-                        }
-                    }
-                }
+                ("relationshipTypes", v) => cfg.types = names(key, v).map_err(bad)?,
                 ("orientation", Value::String(o)) => {
                     cfg.dir = match o.to_ascii_uppercase().as_str() {
                         "NATURAL" => Direction::Outgoing,
@@ -588,30 +613,88 @@ impl AlgoConfig {
                         _ => return Err(bad(format!("orientation must be NATURAL, REVERSE or UNDIRECTED, not '{o}'"))),
                     }
                 }
+                ("orientation", o) => return Err(bad(format!("`orientation` must be a string, not {}", o.type_name()))),
                 (key, v) => {
-                    let Some(default) = cfg.numbers.get(key) else {
-                        let mut known = vec!["relationshipTypes", "orientation"];
-                        known.extend(numbers.iter().map(|(n, _)| *n));
+                    let Some((name, ty, _)) = settings.iter().find(|(name, _, _)| *name == key) else {
+                        let mut known = vec!["nodeLabels", "relationshipTypes", "orientation"];
+                        known.extend(settings.iter().map(|(name, _, _)| *name));
                         return Err(bad(format!("unknown setting `{key}` (known: {})", known.join(", "))));
                     };
-                    let ok = matches!((default, &v), (Value::Int(_), Value::Int(_)) | (Value::Float(_), Value::Int(_) | Value::Float(_)));
-                    if !ok {
-                        return Err(bad(format!("`{key}` must be a number, not {}", v.type_name())));
+                    if !ty.accepts(v) {
+                        let what = match ty {
+                            ProcedureType::Boolean => "a boolean",
+                            ProcedureType::Integer => "an integer",
+                            ProcedureType::Float | ProcedureType::Number => "a number",
+                            ProcedureType::String => "a string",
+                            ProcedureType::List => "a list",
+                            t => t.name(),
+                        };
+                        return Err(bad(format!("`{key}` must be {what}, not {}", v.type_name())));
                     }
-                    cfg.numbers.insert(numbers.iter().find(|(n, _)| *n == key).map(|(n, _)| *n).unwrap_or("?"), v);
+                    cfg.settings.insert(name, v.clone());
                 }
             }
         }
         Ok(cfg)
     }
 
+    /// The value of setting `key`: the one given, or its default.
+    fn get(&self, key: &str) -> &Value {
+        self.settings.get(key).unwrap_or(&Value::Null)
+    }
+
     fn int(&self, key: &str) -> i64 {
-        self.numbers.get(key).and_then(Value::as_int).unwrap_or(0)
+        self.get(key).as_int().unwrap_or(0)
     }
 
     fn float(&self, key: &str) -> f64 {
-        self.numbers.get(key).and_then(Value::as_float).unwrap_or(0.0)
+        self.get(key).as_float().unwrap_or(0.0)
     }
+
+    fn flag(&self, key: &str) -> bool {
+        self.get(key).as_bool().unwrap_or(false)
+    }
+}
+
+/// Config key `key`'s names (labels, relationship types): a string or a list of strings.
+/// `*`, or a list holding it, is all of them: an empty list.
+fn names(key: &str, v: &Value) -> std::result::Result<Vec<String>, String> {
+    let items = match v {
+        Value::String(_) => std::slice::from_ref(v),
+        Value::List(items) => &items[..],
+        o => return Err(format!("`{key}` must be a string or a list of strings, not {}", o.type_name())),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Value::String(s) => out.push(s.to_string()),
+            o => return Err(format!("`{key}` holds {}, not a string", o.type_name())),
+        }
+    }
+    if out.iter().any(|s| s == "*") {
+        out.clear();
+    }
+    Ok(out)
+}
+
+/// Per node index, the id of its community: the smallest node id in it, or with
+/// `consecutive`, 0, 1, 2, … in the order of those smallest ids. `community[i]` is a node
+/// index that stands for node `i`'s community, the same for all its members.
+fn community_ids(csr: &Csr, community: &[u32], consecutive: bool) -> Vec<i64> {
+    // In index order, so in node-id order: the first member seen of a community is its
+    // smallest, and communities are first seen in the order of their smallest members.
+    let mut id: Vec<Option<i64>> = vec![None; community.len()];
+    let mut seen = 0;
+    community
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            *id[c as usize].get_or_insert_with(|| {
+                seen += 1;
+                if consecutive { seen - 1 } else { csr.node_id(i as u32).0 as i64 }
+            })
+        })
+        .collect()
 }
 
 /// One row per node of `csr`: the node and `value(index)`.
@@ -623,7 +706,11 @@ fn algo_page_rank(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<Procedur
     let cfg = AlgoConfig::parse(
         "algo.pageRank",
         &args[0],
-        &[("maxIterations", Value::Int(20)), ("dampingFactor", Value::Float(0.85)), ("tolerance", Value::Float(1e-7))],
+        &[
+            ("maxIterations", ProcedureType::Integer, Value::Int(20)),
+            ("dampingFactor", ProcedureType::Float, Value::Float(0.85)),
+            ("tolerance", ProcedureType::Float, Value::Float(1e-7)),
+        ],
     )?;
     let (iterations, damping, tolerance) = (cfg.int("maxIterations"), cfg.float("dampingFactor"), cfg.float("tolerance"));
     if !(1..=1_000_000).contains(&iterations) || !(0.0..1.0).contains(&damping) || tolerance.is_nan() || tolerance < 0.0 {
@@ -631,7 +718,7 @@ fn algo_page_rank(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<Procedur
             "algo.pageRank: needs 1 <= maxIterations <= 1000000, 0 <= dampingFactor < 1 and tolerance >= 0".into(),
         ));
     }
-    let csr = ctx.csr()?;
+    let csr = ctx.subgraph(&cfg.labels)?;
     ctx.check_interrupt()?;
     let types = csr.type_ids(&cfg.types);
     let (scores, _) = ctx.kernels().page_rank(&csr, &types, cfg.dir, damping, iterations as u32, tolerance);
@@ -640,17 +727,18 @@ fn algo_page_rank(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<Procedur
 }
 
 fn algo_wcc(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
-    let cfg = AlgoConfig::parse("algo.wcc", &args[0], &[])?;
-    let csr = ctx.csr()?;
+    let cfg = AlgoConfig::parse("algo.wcc", &args[0], &[("consecutiveIds", ProcedureType::Boolean, Value::Bool(false))])?;
+    let csr = ctx.subgraph(&cfg.labels)?;
     ctx.check_interrupt()?;
     let comp = ctx.kernels().wcc(&csr, &csr.type_ids(&cfg.types));
     ctx.check_interrupt()?;
-    Ok(per_node(&csr, |i| Value::Int(csr.node_id(comp[i]).0 as i64)))
+    let ids = community_ids(&csr, &comp, cfg.flag("consecutiveIds"));
+    Ok(per_node(&csr, |i| Value::Int(ids[i])))
 }
 
 fn algo_triangles(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
     let cfg = AlgoConfig::parse("algo.triangleCount", &args[0], &[])?;
-    let csr = ctx.csr()?;
+    let csr = ctx.subgraph(&cfg.labels)?;
     ctx.check_interrupt()?;
     let t = ctx.kernels().triangles(&csr, &csr.type_ids(&cfg.types));
     ctx.check_interrupt()?;
@@ -658,12 +746,13 @@ fn algo_triangles(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<Procedur
 }
 
 fn algo_bfs(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
-    let cfg = AlgoConfig::parse("algo.bfs", &args[1], &[("maxDepth", Value::Int(-1))])?;
-    let csr = ctx.csr()?;
+    let cfg = AlgoConfig::parse("algo.bfs", &args[1], &[("maxDepth", ProcedureType::Integer, Value::Int(-1))])?;
+    let csr = ctx.subgraph(&cfg.labels)?;
     let mut sources = Vec::new();
     let mut add = |v: &Value| -> Result<()> {
         match v {
             Value::Node(n) => {
+                // Nodes outside the subgraph (or deleted) are not sources.
                 sources.extend(csr.node_index(*n));
                 Ok(())
             }
@@ -886,8 +975,8 @@ fn register_builtins(p: &mut Procedures) {
         ProcedureSignature::new("algo.pageRank", NONE, ["node", "score"])
             .optional("config", config())
             .description(
-                "PageRank of every node (Neo4j GDS formula). Config: relationshipTypes, orientation, \
-                 maxIterations (20), dampingFactor (0.85), tolerance (1e-7).",
+                "PageRank of every node (Neo4j GDS formula). Config: nodeLabels, relationshipTypes, \
+                 orientation, maxIterations (20), dampingFactor (0.85), tolerance (1e-7).",
             ),
         algo_page_rank,
     );
@@ -895,8 +984,9 @@ fn register_builtins(p: &mut Procedures) {
         ProcedureSignature::new("algo.wcc", NONE, ["node", "componentId"])
             .optional("config", config())
             .description(
-                "Weakly connected components: per node, the id of the smallest node in its component. \
-                 Config: relationshipTypes.",
+                "Weakly connected components: per node, the id of the smallest node in its component, \
+                 or with consecutiveIds 0, 1, 2, … in that order. Config: nodeLabels, relationshipTypes, \
+                 consecutiveIds (false).",
             ),
         algo_wcc,
     );
@@ -904,7 +994,8 @@ fn register_builtins(p: &mut Procedures) {
         ProcedureSignature::new("algo.triangleCount", NONE, ["node", "triangleCount"])
             .optional("config", config())
             .description(
-                "Triangles through each node, as an undirected simple graph. Config: relationshipTypes.",
+                "Triangles through each node, as an undirected simple graph. Config: nodeLabels, \
+                 relationshipTypes.",
             ),
         algo_triangles,
     );
@@ -913,7 +1004,8 @@ fn register_builtins(p: &mut Procedures) {
             .optional("config", config())
             .description(
                 "Breadth-first search from a node (or list of nodes): every node reached, with its hop \
-                 distance, nearest first. Config: relationshipTypes, orientation, maxDepth (-1: no limit).",
+                 distance, nearest first. Config: nodeLabels, relationshipTypes, orientation, maxDepth \
+                 (-1: no limit).",
             ),
         algo_bfs,
     );
@@ -928,4 +1020,61 @@ fn register_builtins(p: &mut Procedures) {
             ]])
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn algorithm_settings_are_typed() {
+        let settings = [
+            ("seed", ProcedureType::Integer, Value::Null),
+            ("weight", ProcedureType::String, Value::Null),
+            ("centroids", ProcedureType::List, Value::list(Vec::new())),
+            ("intermediate", ProcedureType::Boolean, Value::Bool(false)),
+            ("tolerance", ProcedureType::Float, Value::Float(0.5)),
+        ];
+        let parse = |entries: &[(&str, Value)]| {
+            let map = entries.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+            AlgoConfig::parse("algo.x", &Value::map(map), &settings)
+        };
+        let defaults = parse(&[("weight", Value::Null)]).unwrap();
+        assert_eq!((defaults.get("seed"), defaults.get("weight"), defaults.get("centroids")), (&Value::Null, &Value::Null, &Value::list(Vec::new())));
+        assert_eq!((defaults.flag("intermediate"), defaults.float("tolerance")), (false, 0.5));
+        let labels = Value::list(vec!["B".into(), "A".into(), "B".into()]);
+        let cfg = parse(&[
+            ("seed", Value::Int(7)),
+            ("weight", "w".into()),
+            ("centroids", Value::list(vec![Value::Int(1)])),
+            ("intermediate", Value::Bool(true)),
+            ("tolerance", Value::Int(1)),
+            ("nodeLabels", labels),
+        ])
+        .unwrap();
+        assert_eq!((cfg.int("seed"), cfg.get("weight").as_str(), cfg.flag("intermediate"), cfg.float("tolerance")), (7, Some("w"), true, 1.0));
+        assert_eq!(cfg.get("centroids"), &Value::list(vec![Value::Int(1)]));
+        assert_eq!(cfg.labels, ["A", "B"]);
+        for (key, v, msg) in [
+            ("seed", Value::Float(1.0), "`seed` must be an integer, not FLOAT"),
+            ("weight", Value::Int(1), "`weight` must be a string, not INTEGER"),
+            ("centroids", "c".into(), "`centroids` must be a list, not STRING"),
+            ("intermediate", "yes".into(), "`intermediate` must be a boolean, not STRING"),
+            ("tolerance", Value::Bool(true), "`tolerance` must be a number, not BOOLEAN"),
+            ("nodeLabels", Value::Int(1), "`nodeLabels` must be a string or a list of strings, not INTEGER"),
+            ("nodeLabels", Value::list(vec!["*".into(), Value::Null]), "`nodeLabels` holds NULL, not a string"),
+            (
+                "colour",
+                Value::Int(1),
+                "unknown setting `colour` (known: nodeLabels, relationshipTypes, orientation, seed, weight, centroids, \
+                 intermediate, tolerance)",
+            ),
+        ] {
+            match parse(&[(key, v)]) {
+                Err(Error::Semantic(m)) => assert_eq!(m, format!("algo.x: {msg}")),
+                Err(e) => panic!("{key}: {e}"),
+                Ok(_) => panic!("{key}: no error"),
+            }
+        }
+    }
 }

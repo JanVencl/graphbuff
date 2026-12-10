@@ -10,6 +10,22 @@ the same notes.
 - `server.max_request_mb` (default 16) sets the largest HTTP request body or Bolt message
   (a query with its parameters). A larger one is refused with 413 over HTTP and
   `a message is larger than … bytes` over Bolt, as before at 16 MiB.
+- `nodeLabels` for the graph algorithms (`algo.pageRank`, `algo.wcc`,
+  `algo.triangleCount`, `algo.bfs`): a label or a list of labels (`'*'` or an empty list:
+  all, the default). The algorithm runs on the subgraph induced by the nodes with at least
+  one of them, and `algo.bfs` leaves out sources outside it. The subgraph is an export of
+  its own (`Csr::induced`), so the CPU and GPU kernels run on it unchanged; the last few
+  label sets keep theirs with the full export. See
+  [Graph algorithms](docs/Kernels.md#graph-algorithms).
+- `consecutiveIds` for `algo.wcc`: with `true`, `componentId` is 0, 1, 2, … in the order
+  of each component's smallest node id, instead of that id.
+
+### Changed
+
+- Graph algorithm settings are checked by type, and a value of the wrong type names the
+  type the setting takes (`` `maxIterations` must be an integer, not FLOAT ``). A
+  `relationshipTypes` or `orientation` of the wrong type was reported as an unknown
+  setting.
 
 ## 0.7.1 — 2026-12-09
 

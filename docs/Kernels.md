@@ -50,19 +50,29 @@ filtered aggregate 1.5 ms (69 ms), `ORDER BY … LIMIT 10` 3 ms (68 ms).
 ## Graph algorithms
 
 Procedures run graph algorithms as kernels over the export (cached per committed state; in
-a transaction, built from what it sees). Each takes an optional configuration map with
-`relationshipTypes` (a type or a list) and, where it applies, `orientation`
-(`'NATURAL'`, `'REVERSE'`, `'UNDIRECTED'`):
+a transaction, built from what it sees). Each takes an optional configuration map:
+
+* `nodeLabels`: a label or a list (`'*'` or an empty list: all, the default). The
+  algorithm runs on the subgraph induced by the nodes with at least one of the labels:
+  only those nodes are yielded, and only relationships with both ends among them count.
+  The subgraph is an export of its own (`Csr::induced`), kept with the full export for the
+  last few label sets.
+* `relationshipTypes`: a type or a list (`'*'` or an empty list: all, the default).
+* `orientation`, where it applies: `'NATURAL'`, `'REVERSE'` or `'UNDIRECTED'`.
+* The procedure's own settings, below.
+
+Each setting has a type and a default. A value of another type, or an unknown key, fails
+the call; a null value counts as left out.
 
 | Procedure | Yields | Settings |
 |---|---|---|
 | `algo.pageRank(config)` | `node, score` | `maxIterations` (20), `dampingFactor` (0.85), `tolerance` (1e-7); Neo4j GDS formula |
-| `algo.wcc(config)` | `node, componentId` | weakly connected components; the id of the smallest node in each |
+| `algo.wcc(config)` | `node, componentId` | weakly connected components; the id of the smallest node in each, or with `consecutiveIds` (false) 0, 1, 2, … in that order |
 | `algo.triangleCount(config)` | `node, triangleCount` | as an undirected simple graph |
-| `algo.bfs(sourceNode, config)` | `node, depth` | from a node or a list; `maxDepth` (-1 = none); nearest first |
+| `algo.bfs(sourceNode, config)` | `node, depth` | from a node or a list (those outside `nodeLabels` left out); `maxDepth` (-1 = none); nearest first |
 
 ```cypher
-CALL algo.pageRank({relationshipTypes: 'FOLLOWS'}) YIELD node, score
+CALL algo.pageRank({nodeLabels: 'Person', relationshipTypes: 'FOLLOWS'}) YIELD node, score
 RETURN node.name, score ORDER BY score DESC LIMIT 10
 ```
 
