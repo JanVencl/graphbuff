@@ -10,6 +10,8 @@
 //! * [`Csr`]: compressed sparse row export of the adjacency, for GPU execution.
 //! * [`Kernels`] / [`CpuKernels`]: batched expand, filter, aggregate and Top-N kernels over
 //!   it.
+//! * [`UndirectedGraph`] / [`RelWeights`]: a weighted undirected view of it, for community
+//!   detection.
 
 pub mod accounting;
 #[cfg(feature = "fuzzing")]
@@ -30,6 +32,7 @@ mod storage;
 mod store;
 pub mod temporal;
 pub mod tz;
+pub mod undirected;
 mod value;
 
 pub use csr::{Csr, CsrAdjacency};
@@ -51,4 +54,5 @@ pub use store::{
 pub use spatial::{Crs, Point};
 pub use temporal::{Duration, Temporal, TemporalKind};
 pub use tz::Tz;
+pub use undirected::{RelWeights, UndirectedGraph};
 pub use value::{NodeId, Path, RelId, Value, format_float, take_items, write_quoted};

@@ -877,7 +877,7 @@ impl CpuKernels {
 
     /// Runs `f` on each range of `0..n`, in parallel when there are several; results in
     /// order.
-    fn split<T: Send>(&self, n: usize, f: impl Fn(Range<usize>) -> T + Sync) -> Vec<T> {
+    pub(crate) fn split<T: Send>(&self, n: usize, f: impl Fn(Range<usize>) -> T + Sync) -> Vec<T> {
         let ranges = self.ranges(n);
         if ranges.len() <= 1 {
             return ranges.into_iter().map(f).collect();
