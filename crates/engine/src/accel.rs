@@ -34,7 +34,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
-use graphbuff_core::{Bits, CmpOp, Column, Csr, Direction, Error, GraphStore, Kernels, Mask, Result, Snapshot, Value, label_mask};
+use graphbuff_core::{
+    Bits, CmpOp, Column, CpuKernels, Csr, Direction, Error, GraphStore, Kernels, Mask, RelWeights, Result, Snapshot,
+    UndirectedGraph, Value, label_mask,
+};
 use graphbuff_core::accounting::exempt;
 use graphbuff_cypher::ast::{BinaryOp, Clause, Expr, NodePattern, RelDirection, SingleQuery, UnaryOp};
 
@@ -73,8 +76,9 @@ pub enum KernelMode {
 
 // ---- cache ----------------------------------------------------------------------------------
 
-/// The CSR export, property columns, label sets and labelled subgraphs of one committed
-/// state, shared by the queries that read it and replaced when a query reads a newer one.
+/// The CSR export, property columns, label sets, labelled subgraphs and undirected views
+/// of one committed state, shared by the queries that read it and replaced when a query
+/// reads a newer one.
 #[derive(Default)]
 pub(crate) struct KernelCache {
     state: Mutex<CacheState>,
@@ -82,6 +86,13 @@ pub(crate) struct KernelCache {
 
 /// Labelled subgraphs kept with an export.
 const KEPT_SUBGRAPHS: usize = 4;
+
+/// Undirected views kept with an export.
+const KEPT_VIEWS: usize = 4;
+
+/// What an undirected view is built from: the [`Csr::id`] of the export or subgraph, the
+/// type ids (ascending, without repeats) and the weight property, if any.
+type ViewKey = (u64, Vec<u32>, Option<String>);
 
 #[derive(Default)]
 struct CacheState {
@@ -92,6 +103,27 @@ struct CacheState {
     labels: HashMap<String, Arc<Bits>>,
     /// Subgraphs of the export induced by label sets, the most recently used last.
     subgraphs: Vec<(Vec<String>, Arc<Csr>)>,
+    /// Undirected views of the export and its subgraphs, the most recently used last.
+    views: Vec<(ViewKey, Arc<UndirectedGraph>)>,
+}
+
+/// The value kept under `key` in `kept` (the most recently used last), made the most
+/// recently used.
+fn lru_get<K: PartialEq<Q>, Q: ?Sized, V: Clone>(kept: &mut Vec<(K, V)>, key: &Q) -> Option<V> {
+    let at = kept.iter().position(|(k, _)| k == key)?;
+    let hit = kept.remove(at);
+    let value = hit.1.clone();
+    kept.push(hit);
+    Some(value)
+}
+
+/// Adds `value` under `key` to `kept` as the most recently used, dropping the least
+/// recently used beyond `max`.
+fn lru_put<K, V>(kept: &mut Vec<(K, V)>, key: K, value: V, max: usize) {
+    kept.push((key, value));
+    if kept.len() > max {
+        kept.remove(0);
+    }
 }
 
 impl CacheState {
@@ -127,10 +159,7 @@ impl CacheState {
     /// The subgraph of the export induced by the nodes with any of `labels`.
     fn subgraph(&mut self, snapshot: &Snapshot, labels: &[String]) -> Result<Arc<Csr>> {
         let csr = self.csr(snapshot)?;
-        if let Some(k) = self.subgraphs.iter().position(|(l, _)| l == labels) {
-            let hit = self.subgraphs.remove(k);
-            let sub = hit.1.clone();
-            self.subgraphs.push(hit);
+        if let Some(sub) = lru_get(&mut self.subgraphs, labels) {
             return Ok(sub);
         }
         let mut keep = Bits::new(csr.node_count());
@@ -138,11 +167,31 @@ impl CacheState {
             keep = keep.or(&*self.label(snapshot, l)?);
         }
         let sub = induced(csr, &keep);
-        self.subgraphs.push((labels.to_vec(), sub.clone()));
-        if self.subgraphs.len() > KEPT_SUBGRAPHS {
-            self.subgraphs.remove(0);
-        }
+        lru_put(&mut self.subgraphs, labels.to_vec(), sub.clone(), KEPT_SUBGRAPHS);
         Ok(sub)
+    }
+
+    /// The undirected view of `csr`, the export of `snapshot` or a subgraph of it, over the
+    /// relationships of `types`, weighted by property `weight` or not.
+    fn undirected(
+        &mut self,
+        snapshot: &Snapshot,
+        csr: &Csr,
+        types: &[u32],
+        weight: Option<&str>,
+    ) -> Result<Arc<UndirectedGraph>> {
+        self.csr(snapshot)?;
+        let mut types = types.to_vec();
+        types.sort_unstable();
+        types.dedup();
+        let key = (csr.id(), types, weight.map(str::to_string));
+        if let Some(view) = lru_get(&mut self.views, &key) {
+            return Ok(view);
+        }
+        let weights = weight.map(|w| RelWeights::build(&**snapshot, csr, &key.1, w)).transpose()?;
+        let view = Arc::new(UndirectedGraph::build(csr, &key.1, weights.as_ref(), &CpuKernels::new()));
+        lru_put(&mut self.views, key, view.clone(), KEPT_VIEWS);
+        Ok(view)
     }
 }
 
@@ -193,6 +242,19 @@ impl KernelCache {
     /// (sorted, without repeats). The last few label sets asked for keep theirs.
     pub fn subgraph(&self, snapshot: &Snapshot, labels: &[String]) -> Result<Arc<Csr>> {
         exempt(|| self.lock().subgraph(snapshot, labels))
+    }
+
+    /// The undirected view of `csr` (`snapshot`'s export, or a subgraph from
+    /// [`subgraph`](Self::subgraph)) over the relationships of `types`, weighted by
+    /// property `weight` or not. The last few views asked for are kept.
+    pub fn undirected(
+        &self,
+        snapshot: &Snapshot,
+        csr: &Csr,
+        types: &[u32],
+        weight: Option<&str>,
+    ) -> Result<Arc<UndirectedGraph>> {
+        exempt(|| self.lock().undirected(snapshot, csr, types, weight))
     }
 
     /// What is cached for `snapshot`: whether the export is built, and per property
@@ -943,5 +1005,46 @@ mod tests {
         let c2 = cache.subgraph(&newer, &["C".to_string()]).unwrap();
         assert!(!Arc::ptr_eq(&c, &c2));
         assert_eq!(c2.nodes(), [n[2]]);
+    }
+
+    #[test]
+    fn undirected_views_are_kept_with_the_export() {
+        let mut g = MemoryGraph::new();
+        let n: Vec<_> = ["A", "A", "A", "B"].iter().map(|l| g.create_node(&[l.to_string()], BTreeMap::new()).unwrap()).collect();
+        for (a, b, t, w) in [(0, 1, "S", 2), (1, 0, "T", 3), (1, 2, "S", 1), (2, 3, "T", 5)] {
+            let props = BTreeMap::from([("w".to_string(), Value::Int(w)), ("tag".to_string(), Value::from("x"))]);
+            g.create_relationship(n[a], n[b], t, props).unwrap();
+        }
+        let snapshot = g.snapshot().unwrap();
+        let cache = KernelCache::default();
+        let csr = cache.csr(&snapshot).unwrap();
+        let ids = |csr: &Csr, names: &[&str]| csr.type_ids(&names.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+        let (all, s, t) = (ids(&csr, &[]), ids(&csr, &["S"]), ids(&csr, &["T"]));
+        let view = |csr: &Csr, types: &[u32], weight: Option<&str>| cache.undirected(&snapshot, csr, types, weight).unwrap();
+
+        let plain = view(&csr, &all, None);
+        assert_eq!((plain.csr_id(), plain.neighbors(1), plain.weights(0)), (csr.id(), &[0, 2][..], &[2.0][..]));
+        // Type ids in another order, or repeated, are the same types.
+        let mixed: Vec<u32> = all.iter().rev().chain(&all).copied().collect();
+        assert!(Arc::ptr_eq(&plain, &view(&csr, &mixed, None)));
+        // Other types, a weight property and a subgraph have views of their own.
+        assert_eq!(view(&csr, &s, None).neighbors(2), [1]);
+        let weighted = view(&csr, &all, Some("w"));
+        assert_eq!((weighted.weights(0), weighted.total_weight()), (&[5.0][..], 11.0));
+        let a = cache.subgraph(&snapshot, &["A".to_string()]).unwrap();
+        let sub = view(&a, &ids(&a, &[]), None);
+        assert_eq!((sub.csr_id(), sub.node_count(), sub.neighbors(2)), (a.id(), 3, &[1][..]));
+        // Four are kept: the least recently used goes.
+        view(&csr, &t, None);
+        assert!(Arc::ptr_eq(&weighted, &view(&csr, &all, Some("w"))));
+        assert!(!Arc::ptr_eq(&plain, &view(&csr, &all, None)));
+        // A weight property that is not a number is an error.
+        assert!(matches!(cache.undirected(&snapshot, &csr, &all, Some("tag")), Err(Error::Type(_))));
+        // A new committed state drops them all.
+        g.create_relationship(n[3], n[0], "S", BTreeMap::new()).unwrap();
+        let newer = g.snapshot().unwrap();
+        let csr2 = cache.csr(&newer).unwrap();
+        let fresh = cache.undirected(&newer, &csr2, &ids(&csr2, &[]), None).unwrap();
+        assert_eq!((fresh.csr_id(), fresh.neighbors(0)), (csr2.id(), &[1, 3][..]));
     }
 }

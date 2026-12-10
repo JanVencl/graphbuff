@@ -19,6 +19,14 @@ the same notes.
   [Graph algorithms](docs/Kernels.md#graph-algorithms).
 - `consecutiveIds` for `algo.wcc`: with `true`, `componentId` is 0, 1, 2, … in the order
   of each component's smallest node id, instead of that id.
+- `algo.k1coloring` (`node, color`): a distance-1 colouring as an undirected simple graph,
+  colours 0, 1, 2, … that no two neighbours share and at most one more than the highest
+  degree. Nodes take the smallest free colour in priority order: more neighbours first,
+  then a higher draw from a generator seeded with `randomSeed` (default 0, any integer),
+  then a smaller id; the result is the same on any number of threads. In Rust:
+  `Kernels::k1_coloring` over an `UndirectedGraph` (now exported, as is `RelWeights`), on
+  the CPU with the GPU backend too; the undirected view is kept with the export for the
+  last few relationship type sets. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
 
 ### Changed
 

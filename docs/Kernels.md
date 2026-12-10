@@ -69,12 +69,20 @@ the call; a null value counts as left out.
 | `algo.pageRank(config)` | `node, score` | `maxIterations` (20), `dampingFactor` (0.85), `tolerance` (1e-7); Neo4j GDS formula |
 | `algo.wcc(config)` | `node, componentId` | weakly connected components; the id of the smallest node in each, or with `consecutiveIds` (false) 0, 1, 2, … in that order |
 | `algo.triangleCount(config)` | `node, triangleCount` | as an undirected simple graph |
+| `algo.k1coloring(config)` | `node, color` | distance-1 colouring as an undirected simple graph: colours 0, 1, 2, … that no two neighbours share; `randomSeed` (0), below |
 | `algo.bfs(sourceNode, config)` | `node, depth` | from a node or a list (those outside `nodeLabels` left out); `maxDepth` (-1 = none); nearest first |
 
 Every `algo.*` procedure returns the same result on any number of CPU threads, and the
 same on the GPU backend as on the CPU (PageRank scores bit for bit). A component is
 identified by its smallest node id, or with `consecutiveIds` by 0, 1, 2, … in the order of
 those ids.
+
+`algo.k1coloring` colours nodes greedily in priority order: each takes the smallest
+colour that none of its neighbours before it has, so it uses at most one colour more than
+the highest degree. Nodes with more neighbours (a self-loop does not count) come first,
+then those with a higher draw from a generator seeded with `randomSeed` (any integer; one
+draw per node in id order), then those with a smaller id. The same graph and seed give the
+same colouring; another seed can give another one. A node without neighbours has colour 0.
 
 ```cypher
 CALL algo.pageRank({nodeLabels: 'Person', relationshipTypes: 'FOLLOWS'}) YIELD node, score
@@ -127,7 +135,7 @@ cargo run --release -p graphbuff-server --features gpu   # with gpu = true in [q
 `EXPLAIN` then shows `(wgpu; …)`. Walk counts (multi-hop aggregates, `walk` / `propagate`),
 BFS, connected components, triangle counts and, on devices with 64-bit floats, PageRank
 run on the GPU, with the CPU's results exactly (PageRank bit for bit). Filters, aggregates,
-Top-N and expansions stay on the CPU, as do kernels reading fewer than 262,144
+Top-N, expansions and colouring stay on the CPU, as do kernels reading fewer than 262,144
 relationships (`WgpuKernels::with_min_work`) and any the device cannot hold; after a device
 error the backend runs everything on the CPU. On a Radeon RX 5700 XT against 4 CPU threads,
 13 million relationships (`cargo run --release -p graphbuff --features gpu --example gpubench`):
