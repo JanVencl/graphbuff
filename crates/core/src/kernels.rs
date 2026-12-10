@@ -1727,7 +1727,9 @@ mod tests {
     fn work_is_split_by_weight() {
         let k = CpuKernels::with_threads(4);
         assert_eq!(k.ranges_by_work(0, |_| 5), []);
-        assert_eq!(k.ranges_by_work(100, |_| 10), [0..100]);
+        // Below `PARALLEL_MIN` in all: one range.
+        let one = k.ranges_by_work(100, |_| 10);
+        assert_eq!((one.len(), one[0].clone()), (1, 0..100));
         // Items of equal weight: as `ranges`.
         assert_eq!(k.ranges_by_work(40_000, |_| 0), k.ranges(40_000));
         // The first 1,000 items weigh as much as the 100,000 after them.
