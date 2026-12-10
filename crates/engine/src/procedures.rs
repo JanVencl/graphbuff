@@ -25,7 +25,8 @@
 //! * writing: `db.create.setNodeVectorProperty()`,
 //!   `db.create.setRelationshipVectorProperty()`;
 //! * graph algorithms: `algo.pageRank`, `algo.wcc`, `algo.triangleCount`,
-//!   `algo.k1coloring`, `algo.bfs`.
+//!   `algo.k1coloring`, `algo.bfs`;
+//! * community quality: `algo.modularity`, `algo.conductance`.
 //!
 //! ## Graph algorithms
 //!
@@ -38,7 +39,8 @@
 //!   * `relationshipTypes`: a type or a list; default all;
 //!   * `orientation`: `'NATURAL'`, `'REVERSE'` or `'UNDIRECTED'`;
 //!   * `maxIterations`, `dampingFactor`, `tolerance` (PageRank), `consecutiveIds` (WCC),
-//!     `randomSeed` (colouring) or `maxDepth` (BFS).
+//!     `randomSeed` (colouring), `maxDepth` (BFS), or `communityProperty` and
+//!     `relationshipWeightProperty` (modularity, conductance).
 //! * Each setting has a type and a default. A value of another type, or an unknown key,
 //!   fails the call; a null value counts as left out.
 //!
@@ -64,7 +66,8 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use graphbuff_core::{
-    Bits, CpuKernels, Csr, Direction, Error, GraphStore, Kernels, NodeId, Result, UndirectedGraph, Value, label_mask,
+    Bits, Column, CommunityWeights, CpuKernels, Csr, Direction, Error, GraphStore, Kernels, NodeId, Num, RelWeights,
+    Result, UndirectedGraph, Value, label_mask,
 };
 
 /// The rows a procedure returns: one value per output field, in signature order.
@@ -389,14 +392,40 @@ impl<'a> ProcedureContext<'a> {
         Ok(crate::accel::induced(csr, &keep))
     }
 
-    /// The unweighted undirected view of `csr` (from [`csr`](Self::csr) or
-    /// [`subgraph`](Self::subgraph)) over the relationships of `types`: cached with the
-    /// export, or (inside a transaction) built for this call.
-    pub(crate) fn undirected(&self, csr: &Csr, types: &[u32]) -> Result<Arc<UndirectedGraph>> {
+    /// The undirected view of `csr` (from [`csr`](Self::csr) or
+    /// [`subgraph`](Self::subgraph)) over the relationships of `types`, weighted by
+    /// relationship property `weight` ([`RelWeights`]) or not: cached with the export, or
+    /// (inside a transaction) built for this call.
+    pub(crate) fn undirected(&self, csr: &Csr, types: &[u32], weight: Option<&str>) -> Result<Arc<UndirectedGraph>> {
         match self.accel {
-            Some(a) => a.cache.undirected(&a.snapshot, csr, types, None),
-            None => Ok(Arc::new(UndirectedGraph::build(csr, types, None, &CpuKernels::new()))),
+            Some(a) => a.cache.undirected(&a.snapshot, csr, types, weight),
+            None => {
+                let weights = weight.map(|w| RelWeights::build(self.store, csr, types, w)).transpose()?;
+                Ok(Arc::new(UndirectedGraph::build(csr, types, weights.as_ref(), &CpuKernels::new())))
+            }
         }
+    }
+
+    /// Node property `key` of `csr` (from [`csr`](Self::csr) or
+    /// [`subgraph`](Self::subgraph)) as a column by its node indexes: the export's column,
+    /// cached with it, or (inside a transaction) built for this call. A value that is not a
+    /// number is `Unsupported`.
+    pub(crate) fn column(&self, csr: &Csr, key: &str) -> Result<Arc<Column>> {
+        if let Some(a) = self.accel {
+            let export = a.cache.csr(&a.snapshot)?;
+            match a.cache.column(&a.snapshot, key) {
+                Ok(column) if csr.id() == export.id() => return Ok(column),
+                Ok(column) => {
+                    // A subgraph: the values of its nodes, by its own indexes.
+                    let values = csr.nodes().iter().map(|&n| export.node_index(n).and_then(|i| column.get(i))).collect();
+                    return Ok(Arc::new(Column::from_values(values)));
+                }
+                // The value that is not a number can be outside the subgraph.
+                Err(Error::Unsupported(_)) if csr.id() != export.id() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Column::build(self.store, csr, key).map(Arc::new)
     }
 
     /// The kernel backend of the database ([`CpuKernels`] if none is set).
@@ -762,12 +791,87 @@ fn algo_k1_coloring(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<Proced
     let cfg = AlgoConfig::parse("algo.k1coloring", &args[0], &[("randomSeed", ProcedureType::Integer, Value::Int(0))])?;
     let csr = ctx.subgraph(&cfg.labels)?;
     ctx.check_interrupt()?;
-    let view = ctx.undirected(&csr, &csr.type_ids(&cfg.types))?;
+    let view = ctx.undirected(&csr, &csr.type_ids(&cfg.types), None)?;
     ctx.check_interrupt()?;
     // Any integer is a seed: a negative one stands for its two's-complement bits.
     let color = ctx.kernels().k1_coloring(&view, cfg.int("randomSeed") as u64);
     ctx.check_interrupt()?;
     Ok(per_node(&csr, |i| Value::Int(i64::from(color[i]))))
+}
+
+/// The communities `algo.modularity` and `algo.conductance` (`name`) score, with their
+/// weights: those of node property `communityProperty` over the undirected view of the
+/// chosen nodes and relationship types, weighted by `relationshipWeightProperty` or not.
+fn community_weights(ctx: &ProcedureContext<'_>, name: &str, config: &Value) -> Result<CommunityWeights> {
+    let cfg = AlgoConfig::parse(
+        name,
+        config,
+        &[
+            ("communityProperty", ProcedureType::String, Value::Null),
+            ("relationshipWeightProperty", ProcedureType::String, Value::Null),
+        ],
+    )?;
+    let Some(key) = cfg.get("communityProperty").as_str() else {
+        return Err(Error::Semantic(format!("{name}: `communityProperty` is required")));
+    };
+    let csr = ctx.subgraph(&cfg.labels)?;
+    ctx.check_interrupt()?;
+    let community = communities(ctx, name, &csr, key)?;
+    ctx.check_interrupt()?;
+    let weight = cfg.get("relationshipWeightProperty").as_str();
+    let view = ctx.undirected(&csr, &csr.type_ids(&cfg.types), weight).map_err(|e| match e {
+        Error::Type(m) => Error::Type(format!("{name}: {m}")),
+        e => e,
+    })?;
+    ctx.check_interrupt()?;
+    let weights = CommunityWeights::build(&view, &community, &CpuKernels::new());
+    ctx.check_interrupt()?;
+    Ok(weights)
+}
+
+/// Per node index of `csr`, its community: its property `key`, an integer. A node without
+/// it, with `null` or with a negative integer is in none. Any other value fails.
+fn communities(ctx: &ProcedureContext<'_>, name: &str, csr: &Csr, key: &str) -> Result<Vec<Option<u64>>> {
+    let bad = |node: NodeId, v: &Value| {
+        Error::Type(format!(
+            "{name}: a community id must be an integer, but `{key}` of node {} is {}",
+            node.0,
+            v.type_name()
+        ))
+    };
+    let column = match ctx.column(csr, key) {
+        Ok(column) => column,
+        // A value that is not a number: the first one names the node.
+        Err(Error::Unsupported(m)) => {
+            for &node in csr.nodes() {
+                match ctx.store().node_property(node, key)? {
+                    None | Some(Value::Null | Value::Int(_) | Value::Float(_)) => {}
+                    Some(v) => return Err(bad(node, &v)),
+                }
+            }
+            return Err(Error::Unsupported(m));
+        }
+        Err(e) => return Err(e),
+    };
+    (0..csr.node_count() as u32)
+        .map(|i| match column.get(i) {
+            None => Ok(None),
+            Some(Num::Int(c)) => Ok(u64::try_from(c).ok()),
+            Some(Num::Float(f)) => Err(bad(csr.node_id(i), &Value::Float(f))),
+        })
+        .collect()
+}
+
+fn algo_modularity(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
+    let c = community_weights(ctx, "algo.modularity", &args[0])?;
+    let rows = c.ids().iter().zip(c.modularity());
+    Ok(rows.map(|(&id, q)| vec![Value::Int(id as i64), Value::Float(q)]).collect())
+}
+
+fn algo_conductance(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
+    let c = community_weights(ctx, "algo.conductance", &args[0])?;
+    let rows = c.ids().iter().zip(c.conductance());
+    Ok(rows.map(|(&id, x)| vec![Value::Int(id as i64), x.map_or(Value::Null, Value::Float)]).collect())
 }
 
 fn algo_bfs(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
@@ -1033,6 +1137,29 @@ fn register_builtins(p: &mut Procedures) {
                  random draw, then by node id. Config: nodeLabels, relationshipTypes, randomSeed (0).",
             ),
         algo_k1_coloring,
+    );
+    add(
+        ProcedureSignature::new("algo.modularity", NONE, ["communityId", "modularity"])
+            .optional("config", config())
+            .description(
+                "Modularity of the communities a node property assigns, as an undirected graph: one row per \
+                 community id, ascending, with its share L/m - (d/2m)^2 (L: the weight inside it, d: its nodes' \
+                 weighted degrees, m: the total weight); the rows add up to the total. Config: communityProperty \
+                 (required; integer ids, a negative one meaning none), relationshipWeightProperty, nodeLabels, \
+                 relationshipTypes.",
+            ),
+        algo_modularity,
+    );
+    add(
+        ProcedureSignature::new("algo.conductance", NONE, ["community", "conductance"])
+            .optional("config", config())
+            .description(
+                "Conductance of the communities a node property assigns, as an undirected graph: one row per \
+                 community id, ascending, with the share of its nodes' weighted degrees that leaves it (null if \
+                 they sum to 0). Config: communityProperty (required; integer ids, a negative one meaning none), \
+                 relationshipWeightProperty, nodeLabels, relationshipTypes.",
+            ),
+        algo_conductance,
     );
     add(
         ProcedureSignature::new("algo.bfs", ["sourceNode"], ["node", "depth"])

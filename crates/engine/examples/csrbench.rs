@@ -193,6 +193,14 @@ fn run<S: GraphStore>(name: &str, mut store: S, cfg: &Config) -> Result<()> {
         ("algo.wcc", "CALL algo.wcc() YIELD componentId RETURN count(DISTINCT componentId)"),
         ("algo.triangleCount", "CALL algo.triangleCount() YIELD triangleCount RETURN sum(triangleCount) / 3"),
         ("algo.k1coloring", "CALL algo.k1coloring() YIELD color RETURN max(color) + 1"),
+        (
+            "algo.modularity (community = id)",
+            "CALL algo.modularity({communityProperty: 'id'}) YIELD modularity RETURN sum(modularity)",
+        ),
+        (
+            "algo.conductance (community = id)",
+            "CALL algo.conductance({communityProperty: 'id'}) YIELD conductance RETURN avg(conductance)",
+        ),
         ("algo.bfs from node 0", "MATCH (p:P {id: 0}) CALL algo.bfs(p) YIELD depth RETURN max(depth), count(*)"),
     ] {
         let mut out = Vec::new();

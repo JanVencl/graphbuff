@@ -27,6 +27,18 @@ the same notes.
   `Kernels::k1_coloring` over an `UndirectedGraph` (now exported, as is `RelWeights`), on
   the CPU with the GPU backend too; the undirected view is kept with the export for the
   last few relationship type sets. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
+- `algo.modularity` (`communityId, modularity`) and `algo.conductance`
+  (`community, conductance`) score the communities a node property assigns, as an
+  undirected graph: one row per community id, ascending. `communityProperty` (required)
+  names the property: an integer from 0 up is a community; a node with a negative value,
+  `null` or none is in no community, though its relationships still count, and any other
+  value fails the call. `modularity` is a community's share `L/m - (d/2m)^2` of the
+  modularity (the rows add up to it), `conductance` the share of its nodes' weighted
+  degree that leaves it (`null` if that is 0). Each relationship weighs 1, or the value of
+  `relationshipWeightProperty`; parallel ones add up, and a self-loop counts once inside
+  its community and twice in its node's degree. In Rust: `CommunityWeights` over an
+  `UndirectedGraph`; weighted views are kept with the export like unweighted ones. See
+  [Graph algorithms](docs/Kernels.md#graph-algorithms).
 
 ### Changed
 

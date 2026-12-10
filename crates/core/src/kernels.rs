@@ -1446,7 +1446,7 @@ pub fn hop_degree(csr: &Csr, t: u32, dir: Direction, i: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::rng::SplitMix64;
-    use crate::{MemoryGraph, NodeId, RelWeights, UndirectedGraph};
+    use crate::{CommunityWeights, MemoryGraph, NodeId, RelWeights, UndirectedGraph};
     use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
@@ -1675,8 +1675,9 @@ mod tests {
         g
     }
 
-    /// The results of the kernels behind the `algo.*` procedures and of the undirected view
-    /// (weights read from `store`), on `cpu`'s threads: labelled, floats as their bits.
+    /// The results of the kernels behind the `algo.*` procedures, of the undirected view
+    /// (weights read from `store`) and of the community weights on it, on `cpu`'s threads:
+    /// labelled, floats as their bits.
     fn algorithm_results(
         cpu: &CpuKernels,
         store: &MemoryGraph,
@@ -1714,6 +1715,16 @@ mod tests {
                 }
                 v.push(view.total_weight().to_bits());
                 out.push((format!("undirected view {names:?}, weighted: {}", w.is_some()), v));
+                // Interleaved communities, one node in nine in none.
+                let community: Vec<Option<u64>> =
+                    (0..view.node_count() as u64).map(|i| (i % 9 != 4).then_some(i % 13 * 1000)).collect();
+                let c = CommunityWeights::build(&view, &community, cpu);
+                let mut v: Vec<u64> = c.ids().to_vec();
+                for x in [c.internal(), c.strength(), c.cut(), &c.modularity()[..]] {
+                    v.extend(bits(x));
+                }
+                v.extend(c.conductance().iter().map(|x| x.map_or(u64::MAX, f64::to_bits)));
+                out.push((format!("community weights {names:?}, weighted: {}", w.is_some()), v));
             }
             let view = UndirectedGraph::build(csr, &types, None, cpu);
             for seed in [0, u64::MAX] {

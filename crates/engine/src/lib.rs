@@ -78,7 +78,7 @@ pub use import::{IdType, ImportFiles, ImportOptions, ImportSummary, import_csv, 
 pub use demo::{DEMOS, DemoSummary, demo_script, load_demo};
 pub use dbms::{DEFAULT_DATABASE, SYSTEM_DATABASE, DatabaseInfo, DatabaseManager, Session, StorageKind};
 pub use graphbuff_core::{
-    BackupInfo, BoxedStore, BulkLoader, CheckReport, Crs, Csr, CsrAdjacency, DEFAULT_MAX_TRANSACTION_BYTES, Direction, Error, GraphStore, HybridGraph, HybridOptions, IndexDef, IndexEntity, IndexKind, MemoryGraph,
+    BackupInfo, BoxedStore, BulkLoader, CheckReport, CommunityWeights, Crs, Csr, CsrAdjacency, DEFAULT_MAX_TRANSACTION_BYTES, Direction, Error, GraphStore, HybridGraph, HybridOptions, IndexDef, IndexEntity, IndexKind, MemoryGraph,
     NodeId, Path, PersistentGraph, PersistentOptions, Point, RelId, RelWeights, Result, Scan, Snapshot, StorageMode,
     SyncPolicy, Temporal, UndirectedGraph, Value, ValueRange, open_store, temporal, tz, tz::Tz,
 };

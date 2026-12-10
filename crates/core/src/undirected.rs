@@ -6,6 +6,8 @@
 //!   sorted by index, with the summed weight of every relationship between the two (of
 //!   the chosen types, in either direction).
 //! * A self-loop is one entry in its node's row and counts twice in the node's strength.
+//! * [`CommunityWeights`]: per community of an assignment of the nodes, the weight inside
+//!   it, its nodes' strengths and the weight leaving it, with its modularity and conductance.
 
 use std::ops::Range;
 
@@ -272,6 +274,139 @@ fn distinct(types: &[u32]) -> Vec<u32> {
     t.sort_unstable();
     t.dedup();
     t
+}
+
+// ---------------------------------------------------------------------------------------
+// Community quality
+// ---------------------------------------------------------------------------------------
+
+/// The weights of the communities of an [`UndirectedGraph`] whose nodes are assigned to
+/// communities, and the modularity and conductance they give.
+///
+/// For each community C, in [`ids`](Self::ids) order:
+/// * [`internal`](Self::internal): L_C, the weight of the relationships with both ends in
+///   C, each once (a self-loop once);
+/// * [`strength`](Self::strength): d_C, the sum of the strengths of C's nodes;
+/// * [`cut`](Self::cut): the weight of the relationships with exactly one end in C.
+///
+/// Sums run in a fixed order, per node over its row, then per community over its nodes by
+/// index, so the result does not depend on the number of threads. With integer weights
+/// they are exact while they stay below 2^53.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommunityWeights {
+    ids: Vec<u64>,
+    internal: Vec<f64>,
+    strength: Vec<f64>,
+    cut: Vec<f64>,
+    total: f64,
+}
+
+impl CommunityWeights {
+    /// The communities of `graph` that `community` assigns: per node index, the id of the
+    /// node's community, or `None` for a node in none. Such a node adds to no community,
+    /// but its relationships still count in the total weight, in its neighbours' strengths
+    /// and in their communities' cuts. Rows are read on `cpu`'s threads.
+    ///
+    /// Panics if `community` does not hold one entry per node of `graph`.
+    pub fn build(graph: &UndirectedGraph, community: &[Option<u64>], cpu: &CpuKernels) -> CommunityWeights {
+        let n = graph.node_count();
+        assert_eq!(community.len(), n, "one community entry per node");
+        let per_node: Vec<(f64, f64)> = cpu
+            .split_by_work(
+                n,
+                |i| graph.neighbors(i as u32).len(),
+                |r| r.map(|u| node_weights(graph, community, u as u32)).collect::<Vec<_>>(),
+            )
+            .concat();
+        // By community, then node index.
+        let mut members: Vec<(u64, u32)> =
+            community.iter().enumerate().filter_map(|(i, c)| c.map(|c| (c, i as u32))).collect();
+        members.sort_unstable();
+        let mut w = CommunityWeights {
+            ids: Vec::new(),
+            internal: Vec::new(),
+            strength: Vec::new(),
+            cut: Vec::new(),
+            total: graph.total_weight(),
+        };
+        for group in members.chunk_by(|a, b| a.0 == b.0) {
+            let (mut internal, mut strength, mut cut) = (0.0, 0.0, 0.0);
+            for &(_, u) in group {
+                let (inside, outside) = per_node[u as usize];
+                internal += inside;
+                strength += graph.strength(u);
+                cut += outside;
+            }
+            w.ids.push(group[0].0);
+            w.internal.push(internal);
+            w.strength.push(strength);
+            w.cut.push(cut);
+        }
+        w
+    }
+
+    /// The community ids, ascending: those of at least one node.
+    pub fn ids(&self) -> &[u64] {
+        &self.ids
+    }
+
+    /// Per community, L_C: the weight of the relationships with both ends in it, each once.
+    pub fn internal(&self) -> &[f64] {
+        &self.internal
+    }
+
+    /// Per community, d_C: the sum of its nodes' strengths, self-loops counted twice.
+    pub fn strength(&self) -> &[f64] {
+        &self.strength
+    }
+
+    /// Per community: the weight of the relationships with exactly one end in it.
+    pub fn cut(&self) -> &[f64] {
+        &self.cut
+    }
+
+    /// m: the weight of all relationships of the graph, each once.
+    pub fn total_weight(&self) -> f64 {
+        self.total
+    }
+
+    /// Per community C, its share of the graph's modularity: L_C / m - (d_C / 2m)^2
+    /// (resolution 1). The shares add up to the modularity of the assignment.
+    ///
+    /// * Computed as (4 m L_C - d_C^2) / (4 m^2): with integer weights and 4 m^2 below
+    ///   2^53, the exact value rounded once.
+    /// * If m is 0, every community has 0.
+    pub fn modularity(&self) -> Vec<f64> {
+        let m = self.total;
+        self.internal
+            .iter()
+            .zip(&self.strength)
+            .map(|(&l, &d)| if m == 0.0 { 0.0 } else { (4.0 * m * l - d * d) / (4.0 * m * m) })
+            .collect()
+    }
+
+    /// Per community: cut_C / d_C, the share of its nodes' relationship weight that leaves
+    /// it, from 0 to 1. `None` where d_C is 0: its nodes have no relationships, or only
+    /// ones weighing 0.
+    pub fn conductance(&self) -> Vec<Option<f64>> {
+        self.cut.iter().zip(&self.strength).map(|(&cut, &d)| (d > 0.0).then(|| cut / d)).collect()
+    }
+}
+
+/// Node `u`'s share of its community's weights: its relationships with both ends in the
+/// community, counted at the lower end so each counts once (its self-loop included), and
+/// those with the other end outside it. Zero for a node in no community.
+fn node_weights(graph: &UndirectedGraph, community: &[Option<u64>], u: u32) -> (f64, f64) {
+    let Some(c) = community[u as usize] else { return (0.0, 0.0) };
+    let (mut inside, mut outside) = (0.0, 0.0);
+    for (&v, &w) in graph.neighbors(u).iter().zip(graph.weights(u)) {
+        if community[v as usize] != Some(c) {
+            outside += w;
+        } else if v >= u {
+            inside += w;
+        }
+    }
+    (inside, outside)
 }
 
 #[cfg(test)]
@@ -633,5 +768,84 @@ mod tests {
         let (from_memory, from_disk) = (read(&memory), read(&*snapshot));
         assert_eq!(from_disk, from_memory);
         assert_eq!(from_disk.1.0, row_bits(expected(nodes, &rels, &types)));
+    }
+
+    /// Ids, internal weights, strengths and cuts.
+    type Sums = (Vec<u64>, Vec<f64>, Vec<f64>, Vec<f64>);
+
+    fn sums(c: &CommunityWeights) -> Sums {
+        (c.ids().to_vec(), c.internal().to_vec(), c.strength().to_vec(), c.cut().to_vec())
+    }
+
+    #[test]
+    fn community_weights_by_hand() {
+        let mut g = MemoryGraph::new();
+        fill(
+            &mut g,
+            6,
+            &[
+                (0, 1, "A", w(2)),
+                (1, 0, "A", w(1)),
+                (1, 2, "A", w(4)),
+                (2, 2, "A", w(5)),
+                (2, 3, "A", w(1)),
+                (3, 4, "A", w(2.0)),
+                (4, 5, "A", None),
+                (5, 5, "A", None),
+            ],
+        );
+        // Node 3 is in no community; 2 and 4 are in one without being neighbours.
+        let community = [Some(7), Some(7), Some(3), None, Some(3), Some(9)];
+        let cpu = CpuKernels::new();
+        let c = CommunityWeights::build(&view(&g, &["A"], true), &community, &cpu);
+        assert_eq!(sums(&c), (vec![3, 7, 9], vec![5.0, 3.0, 1.0], vec![18.0, 10.0, 3.0], vec![8.0, 4.0, 1.0]));
+        assert_eq!(c.total_weight(), 17.0);
+        // (4 m L - d^2) / 4 m^2, each rounded once.
+        assert_eq!(c.modularity(), [16.0 / 1156.0, 104.0 / 1156.0, 59.0 / 1156.0]);
+        assert_eq!(c.conductance(), [Some(8.0 / 18.0), Some(0.4), Some(1.0 / 3.0)]);
+        // Unweighted: the two relationships between 0 and 1 count 2, each self-loop 1.
+        let c = CommunityWeights::build(&view(&g, &["A"], false), &community, &cpu);
+        assert_eq!(sums(&c), (vec![3, 7, 9], vec![1.0, 2.0, 1.0], vec![6.0, 5.0, 3.0], vec![4.0, 1.0, 1.0]));
+        assert_eq!(c.modularity(), [-4.0 / 256.0, 39.0 / 256.0, 23.0 / 256.0]);
+        assert_eq!(c.conductance(), [Some(4.0 / 6.0), Some(0.2), Some(1.0 / 3.0)]);
+        // In every community: d = 2 L + cut.
+        for i in 0..3 {
+            assert_eq!(c.strength()[i], 2.0 * c.internal()[i] + c.cut()[i]);
+        }
+    }
+
+    #[test]
+    fn communities_without_relationships() {
+        let mut g = MemoryGraph::new();
+        fill(&mut g, 5, &[(0, 1, "A", w(2)), (1, 0, "B", w(0))]);
+        let community = [Some(u64::MAX >> 1), Some(u64::MAX >> 1), Some(4), Some(4), Some(0)];
+        let cpu = CpuKernels::new();
+        // One community holds every relationship: no share of modularity, no cut. The
+        // others have none: no share either, and no conductance.
+        let c = CommunityWeights::build(&view(&g, &["A", "B"], true), &community, &cpu);
+        assert_eq!(c.ids(), [0, 4, u64::MAX >> 1]);
+        assert_eq!((c.modularity(), c.conductance()), (vec![0.0; 3], vec![None, None, Some(0.0)]));
+        assert!(c.modularity().iter().all(|q| q.is_sign_positive()));
+        // Relationships weighing 0: m is 0, and every share 0.
+        let c = CommunityWeights::build(&view(&g, &["B"], true), &community, &cpu);
+        assert_eq!((c.total_weight(), c.strength()), (0.0, &[0.0; 3][..]));
+        assert_eq!((c.modularity(), c.conductance()), (vec![0.0; 3], vec![None; 3]));
+        // No relationships of the types.
+        let c = CommunityWeights::build(&view(&g, &["C"], false), &community, &cpu);
+        assert_eq!((c.modularity(), c.conductance()), (vec![0.0; 3], vec![None; 3]));
+        // No community at all, and no nodes.
+        let c = CommunityWeights::build(&view(&g, &["A"], false), &[None; 5], &cpu);
+        assert_eq!((c.ids(), c.total_weight()), (&[][..], 1.0));
+        assert!(c.modularity().is_empty() && c.conductance().is_empty());
+        let c = CommunityWeights::build(&view(&MemoryGraph::new(), &[], false), &[], &cpu);
+        assert_eq!(sums(&c), (vec![], vec![], vec![], vec![]));
+    }
+
+    #[test]
+    #[should_panic(expected = "one community entry per node")]
+    fn one_community_entry_per_node() {
+        let mut g = MemoryGraph::new();
+        fill(&mut g, 2, &[(0, 1, "A", None)]);
+        CommunityWeights::build(&view(&g, &["A"], false), &[Some(0)], &CpuKernels::new());
     }
 }

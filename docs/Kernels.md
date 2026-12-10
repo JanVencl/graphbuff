@@ -70,6 +70,8 @@ the call; a null value counts as left out.
 | `algo.wcc(config)` | `node, componentId` | weakly connected components; the id of the smallest node in each, or with `consecutiveIds` (false) 0, 1, 2, … in that order |
 | `algo.triangleCount(config)` | `node, triangleCount` | as an undirected simple graph |
 | `algo.k1coloring(config)` | `node, color` | distance-1 colouring as an undirected simple graph: colours 0, 1, 2, … that no two neighbours share; `randomSeed` (0), below |
+| `algo.modularity(config)` | `communityId, modularity` | each community's share of the modularity of the communities in `communityProperty` (required); `relationshipWeightProperty` (none: weight 1), below |
+| `algo.conductance(config)` | `community, conductance` | each community's conductance; `communityProperty` (required), `relationshipWeightProperty` (none: weight 1), below |
 | `algo.bfs(sourceNode, config)` | `node, depth` | from a node or a list (those outside `nodeLabels` left out); `maxDepth` (-1 = none); nearest first |
 
 Every `algo.*` procedure returns the same result on any number of CPU threads, and the
@@ -83,6 +85,33 @@ the highest degree. Nodes with more neighbours (a self-loop does not count) come
 then those with a higher draw from a generator seeded with `randomSeed` (any integer; one
 draw per node in id order), then those with a smaller id. The same graph and seed give the
 same colouring; another seed can give another one. A node without neighbours has colour 0.
+
+`algo.modularity` and `algo.conductance` score the communities that a node property
+assigns, with the names and columns of Neo4j GDS's `gds.modularity.stream` and
+`gds.conductance.stream`. They yield one row per community, by ascending id.
+
+* `communityProperty` names the property. An integer from 0 up is a community id. A node
+  with a negative value, `null` or no value is in no community and has no row, but its
+  relationships still count below. Any other value fails the call, naming the node.
+* The graph is undirected: `orientation` is accepted and ignored, and parallel
+  relationships add up. Each relationship weighs 1, or with `relationshipWeightProperty`
+  the value of that property (1 where it is missing or `null`; a negative, infinite, NaN
+  or non-numeric value fails the call).
+* For a community C: `L` is the weight of the relationships with both ends in C (a
+  self-loop once), `d` the sum of the weighted degrees of its nodes (a self-loop twice),
+  `cut` the weight of those with exactly one end in C, and `m` the weight of all
+  relationships, each once.
+* `modularity` is C's share `L/m - (d/2m)^2` (resolution 1). The rows add up to the
+  modularity of the assignment, `sum(modularity)`. If `m` is 0, every share is 0.
+* `conductance` is `cut/d`, from 0 to 1, or `null` if `d` is 0 (C's nodes have no
+  relationships, or only ones weighing 0), so `avg(conductance)` leaves C out.
+* Sums run in a fixed order, so the rows are the same on any number of threads. With
+  integer weights each value is exact up to one rounding while `4m^2` stays below 2^53.
+
+```cypher
+CALL algo.wcc() YIELD node, componentId SET node.community = componentId;
+CALL algo.modularity({communityProperty: 'community'}) YIELD modularity RETURN sum(modularity);
+```
 
 ```cypher
 CALL algo.pageRank({nodeLabels: 'Person', relationshipTypes: 'FOLLOWS'}) YIELD node, score
@@ -135,10 +164,11 @@ cargo run --release -p graphbuff-server --features gpu   # with gpu = true in [q
 `EXPLAIN` then shows `(wgpu; …)`. Walk counts (multi-hop aggregates, `walk` / `propagate`),
 BFS, connected components, triangle counts and, on devices with 64-bit floats, PageRank
 run on the GPU, with the CPU's results exactly (PageRank bit for bit). Filters, aggregates,
-Top-N, expansions and colouring stay on the CPU, as do kernels reading fewer than 262,144
-relationships (`WgpuKernels::with_min_work`) and any the device cannot hold; after a device
-error the backend runs everything on the CPU. On a Radeon RX 5700 XT against 4 CPU threads,
-13 million relationships (`cargo run --release -p graphbuff --features gpu --example gpubench`):
+Top-N, expansions, colouring, modularity and conductance stay on the CPU, as do kernels
+reading fewer than 262,144 relationships (`WgpuKernels::with_min_work`) and any the device
+cannot hold; after a device error the backend runs everything on the CPU. On a Radeon
+RX 5700 XT against 4 CPU threads, 13 million relationships
+(`cargo run --release -p graphbuff --features gpu --example gpubench`):
 three-hop walk counts 180 → 19 ms, BFS 510 → 21 ms, PageRank (20 iterations)
 1,293 → 557 ms, Cypher's two-hop `count(*)` 154 → 31 ms.
 
