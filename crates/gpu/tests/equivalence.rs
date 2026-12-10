@@ -75,65 +75,93 @@ fn type_sets(csr: &Csr) -> Vec<Vec<u32>> {
 
 const DIRS: [Direction; 3] = [Direction::Outgoing, Direction::Incoming, Direction::Both];
 
+/// Every graph kernel over `csr` on the CPU and the GPU, for each set of types and
+/// direction.
+fn compare_graph_kernels(cpu: &CpuKernels, gpu: &WgpuKernels, csr: &Csr, rng: &mut Rng) {
+    let n = csr.node_count();
+    for types in type_sets(csr) {
+        for dir in DIRS {
+            // Walk counts over three hops, from all nodes and from some.
+            for start in [vec![1u64; n], (0..n).map(|_| rng.below(3)).collect()] {
+                let (mut a, mut b) = (start.clone(), start);
+                for _ in 0..3 {
+                    a = cpu.propagate(csr, &a, dir, &types).unwrap();
+                    b = gpu.propagate(csr, &b, dir, &types).unwrap();
+                    assert_eq!(a, b, "propagate {dir:?} {types:?} on {n} nodes");
+                }
+            }
+            // Several hops at once, with masks between them.
+            let masks: Vec<Bits> = (0..3)
+                .map(|_| {
+                    let mut m = Bits::new(n);
+                    for x in 0..n as u32 {
+                        m.set(x, rng.below(4) != 0);
+                    }
+                    m
+                })
+                .collect();
+            let start: Vec<u64> = (0..n).map(|_| rng.below(2)).collect();
+            let hops: Vec<Hop> = [Direction::Outgoing, dir, Direction::Both]
+                .iter()
+                .zip(&masks)
+                .enumerate()
+                .map(|(h, (&dir, m))| Hop { dir, types: &types, mask: (h != 1).then_some(m) })
+                .collect();
+            assert_eq!(cpu.walk(csr, &start, &hops).unwrap(), gpu.walk(csr, &start, &hops).unwrap(), "walk");
+            let sources: Vec<u32> = (0..3.min(n)).map(|_| rng.below(n as u64) as u32).collect();
+            for depth in [0, 1, 3, u32::MAX] {
+                assert_eq!(
+                    cpu.bfs(csr, &sources, dir, &types, depth),
+                    gpu.bfs(csr, &sources, dir, &types, depth),
+                    "bfs {dir:?} {types:?} depth {depth}"
+                );
+            }
+            for (damping, iterations, tolerance) in [(0.85, 20, 1e-7), (0.5, 3, 0.0)] {
+                let (a, ia) = cpu.page_rank(csr, &types, dir, damping, iterations, tolerance);
+                let (b, ib) = gpu.page_rank(csr, &types, dir, damping, iterations, tolerance);
+                assert_eq!(ia, ib, "page rank iterations {dir:?} {types:?}");
+                let (a, b): (Vec<u64>, Vec<u64>) =
+                    (a.iter().map(|x| x.to_bits()).collect(), b.iter().map(|x| x.to_bits()).collect());
+                assert!(a == b, "page rank scores {dir:?} {types:?} on {n} nodes");
+            }
+        }
+        assert_eq!(cpu.wcc(csr, &types), gpu.wcc(csr, &types), "wcc {types:?}");
+        assert_eq!(cpu.triangles(csr, &types), gpu.triangles(csr, &types), "triangles {types:?}");
+    }
+}
+
 #[test]
 fn graph_kernels_match_the_cpu() {
     let Some(gpu) = gpu() else { return };
     let cpu = CpuKernels::new();
     for (seed, nodes, rels) in [(1, 1, 0), (2, 7, 30), (3, 2_000, 9_000), (4, 70_000, 400_000)] {
-        let csr = graph(seed, nodes, rels);
-        let n = csr.node_count();
-        let mut rng = Rng(seed * 31 + 7);
-        for types in type_sets(&csr) {
-            for dir in DIRS {
-                // Walk counts over three hops, from all nodes and from some.
-                for start in [vec![1u64; n], (0..n).map(|_| rng.below(3)).collect()] {
-                    let (mut a, mut b) = (start.clone(), start);
-                    for _ in 0..3 {
-                        a = cpu.propagate(&csr, &a, dir, &types).unwrap();
-                        b = gpu.propagate(&csr, &b, dir, &types).unwrap();
-                        assert_eq!(a, b, "propagate {dir:?} {types:?} on {n} nodes");
-                    }
-                }
-                // Several hops at once, with masks between them.
-                let masks: Vec<Bits> = (0..3)
-                    .map(|_| {
-                        let mut m = Bits::new(n);
-                        for x in 0..n as u32 {
-                            m.set(x, rng.below(4) != 0);
-                        }
-                        m
-                    })
-                    .collect();
-                let start: Vec<u64> = (0..n).map(|_| rng.below(2)).collect();
-                let hops: Vec<Hop> = [Direction::Outgoing, dir, Direction::Both]
-                    .iter()
-                    .zip(&masks)
-                    .enumerate()
-                    .map(|(h, (&dir, m))| Hop { dir, types: &types, mask: (h != 1).then_some(m) })
-                    .collect();
-                assert_eq!(cpu.walk(&csr, &start, &hops).unwrap(), gpu.walk(&csr, &start, &hops).unwrap(), "walk");
-                let sources: Vec<u32> = (0..3.min(n)).map(|_| rng.below(n as u64) as u32).collect();
-                for depth in [0, 1, 3, u32::MAX] {
-                    assert_eq!(
-                        cpu.bfs(&csr, &sources, dir, &types, depth),
-                        gpu.bfs(&csr, &sources, dir, &types, depth),
-                        "bfs {dir:?} {types:?} depth {depth}"
-                    );
-                }
-                for (damping, iterations, tolerance) in [(0.85, 20, 1e-7), (0.5, 3, 0.0)] {
-                    let (a, ia) = cpu.page_rank(&csr, &types, dir, damping, iterations, tolerance);
-                    let (b, ib) = gpu.page_rank(&csr, &types, dir, damping, iterations, tolerance);
-                    assert_eq!(ia, ib, "page rank iterations {dir:?} {types:?}");
-                    let (a, b): (Vec<u64>, Vec<u64>) =
-                        (a.iter().map(|x| x.to_bits()).collect(), b.iter().map(|x| x.to_bits()).collect());
-                    assert!(a == b, "page rank scores {dir:?} {types:?} on {n} nodes");
-                }
-            }
-            assert_eq!(cpu.wcc(&csr, &types), gpu.wcc(&csr, &types), "wcc {types:?}");
-            assert_eq!(cpu.triangles(&csr, &types), gpu.triangles(&csr, &types), "triangles {types:?}");
-        }
+        compare_graph_kernels(&cpu, &gpu, &graph(seed, nodes, rels), &mut Rng(seed * 31 + 7));
     }
     assert!(gpu.gpu_runs() > 100, "kernels ran on the GPU: {}", gpu.gpu_runs());
+    assert_eq!(gpu.error(), None);
+}
+
+/// An induced subgraph of an export (`Csr::induced`, as `nodeLabels` makes) is an export
+/// of its own: about three quarters of the nodes, all but the dense low ids, and none.
+#[test]
+fn induced_subgraph_kernels_match_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let cpu = CpuKernels::new();
+    let csr = graph(7, 3_000, 15_000);
+    let n = csr.node_count();
+    let mut rng = Rng(7 * 31 + 7);
+    let mut keeps = [Bits::new(n), Bits::new(n), Bits::new(n)];
+    for x in 0..n as u32 {
+        keeps[0].set(x, rng.below(4) != 0);
+        keeps[1].set(x, x as usize >= n / 8);
+    }
+    for keep in &keeps {
+        let sub = csr.induced(keep);
+        assert_eq!(sub.node_count(), keep.count_ones());
+        let before = gpu.gpu_runs();
+        compare_graph_kernels(&cpu, &gpu, &sub, &mut rng);
+        assert!(gpu.gpu_runs() > before, "kernels ran on the GPU");
+    }
     assert_eq!(gpu.error(), None);
 }
 
