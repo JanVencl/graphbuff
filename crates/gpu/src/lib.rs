@@ -8,8 +8,9 @@
 //!   each node's shares in the CPU's order with additions only (divisions and damping stay
 //!   on the CPU).
 //! * On [`CpuKernels`]: expand, filter, select, aggregates and Top-N (one pass over host
-//!   data, where the copy would cost as much as the pass), kernels below
-//!   [`WgpuKernels::with_min_work`] relationships, and anything the device cannot hold.
+//!   data, where the copy would cost as much as the pass), [`Kernels::k1_coloring`],
+//!   kernels below [`WgpuKernels::with_min_work`] relationships, and anything the device
+//!   cannot hold.
 //! * A device error (out of memory, lost device) turns the backend off; everything runs on
 //!   the CPU from then on.
 //! * The CSR adjacency is copied to the GPU once per export ([`Csr::id`]), one layout (type
@@ -22,8 +23,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
 
 use graphbuff_core::{
-    Aggregates, CmpOp, Column, CpuKernels, Csr, Direction, Error, ExpandBatch, Hop, Kernels, Mask, Result, Value, VectorRows,
-    VectorScores, VectorSimilarity, hop_degree, layouts,
+    Aggregates, CmpOp, Column, CpuKernels, Csr, Direction, Error, ExpandBatch, Hop, Kernels, Mask, Result, UndirectedGraph,
+    Value, VectorRows, VectorScores, VectorSimilarity, hop_degree, layouts,
 };
 use wgpu::util::DeviceExt;
 
@@ -344,6 +345,10 @@ impl Kernels for WgpuKernels {
             return cpu_triangles(csr.node_count(), &offsets, &targets);
         }
         self.cpu.triangles(csr, types)
+    }
+
+    fn k1_coloring(&self, graph: &UndirectedGraph, seed: u64) -> Vec<u32> {
+        self.cpu.k1_coloring(graph, seed)
     }
 }
 

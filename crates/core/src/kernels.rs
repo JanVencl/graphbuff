@@ -22,9 +22,11 @@
 
 use std::cmp::Ordering;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
+use crate::rng::SplitMix64;
 use crate::store::VectorSimilarity;
-use crate::{Csr, Direction, Error, GraphStore, RelId, Result, Value};
+use crate::{Csr, Direction, Error, GraphStore, RelId, Result, UndirectedGraph, Value};
 
 // ---------------------------------------------------------------------------------------
 // Bit sets and three-valued masks
@@ -831,6 +833,15 @@ pub trait Kernels: Send + Sync {
     /// ignored.
     fn triangles(&self, csr: &Csr, types: &[u32]) -> Vec<u64>;
 
+    /// A distance-1 colouring of `graph` with self-loops ignored: per node, a colour 0, 1,
+    /// 2, … that no neighbour has. It is the greedy colouring in priority order, where each
+    /// node takes the smallest colour that none of its neighbours before it has.
+    ///
+    /// Priority goes to the higher degree (self-loop not counted), then to the higher draw
+    /// from [`SplitMix64`] seeded with `seed` (one draw per node, in index order), then to
+    /// the lower index.
+    fn k1_coloring(&self, graph: &UndirectedGraph, seed: u64) -> Vec<u32>;
+
     /// Per row of `rows`: the dot product with `query` (cosine; `query` of unit length) or
     /// the squared distance to it (euclidean). Approximate within
     /// [`VectorScores::error_bound`]; callers needing exact scores re-score the rows near
@@ -872,18 +883,58 @@ impl CpuKernels {
         self.threads
     }
 
-    /// Splits `0..n` into contiguous ranges: one below [`PARALLEL_MIN`], else up to one per
-    /// thread, each at least a quarter of `PARALLEL_MIN`.
+    /// How many ranges `work` items of work go in: one below [`PARALLEL_MIN`], else up to
+    /// one per thread, each at least a quarter of `PARALLEL_MIN`.
+    fn parts(&self, work: usize) -> usize {
+        if work < PARALLEL_MIN { 1 } else { self.threads.min(work / (PARALLEL_MIN / 4)).max(1) }
+    }
+
+    /// Splits `0..n` into contiguous ranges, [`parts`](Self::parts) of them for `n` items.
     fn ranges(&self, n: usize) -> Vec<Range<usize>> {
-        let parts = if n < PARALLEL_MIN { 1 } else { self.threads.min(n / (PARALLEL_MIN / 4)).max(1) };
+        let parts = self.parts(n);
         let step = n.div_ceil(parts).max(1);
         (0..parts).map(|p| (p * step).min(n)..((p + 1) * step).min(n)).filter(|r| !r.is_empty()).collect()
+    }
+
+    /// Splits `0..n` into contiguous ranges by work, item `i` weighing `work(i)` plus one:
+    /// each range but the last takes items until it has an even share of the total, as
+    /// split into [`parts`](Self::parts).
+    fn ranges_by_work(&self, n: usize, work: impl Fn(usize) -> usize) -> Vec<Range<usize>> {
+        let total: usize = (0..n).map(|i| work(i) + 1).sum();
+        let each = total.div_ceil(self.parts(total)).max(1);
+        let (mut ranges, mut start, mut done) = (Vec::new(), 0, 0);
+        for i in 0..n {
+            done += work(i) + 1;
+            if done >= each {
+                ranges.push(start..i + 1);
+                (start, done) = (i + 1, 0);
+            }
+        }
+        if start < n {
+            ranges.push(start..n);
+        }
+        ranges
     }
 
     /// Runs `f` on each range of `0..n`, in parallel when there are several; results in
     /// order.
     pub(crate) fn split<T: Send>(&self, n: usize, f: impl Fn(Range<usize>) -> T + Sync) -> Vec<T> {
-        let ranges = self.ranges(n);
+        self.run(self.ranges(n), f)
+    }
+
+    /// [`split`](Self::split) into ranges of about equal work, item `i` weighing `work(i)`
+    /// plus one.
+    pub(crate) fn split_by_work<T: Send>(
+        &self,
+        n: usize,
+        work: impl Fn(usize) -> usize,
+        f: impl Fn(Range<usize>) -> T + Sync,
+    ) -> Vec<T> {
+        self.run(self.ranges_by_work(n, work), f)
+    }
+
+    /// Runs `f` on each of `ranges`, in parallel when there are several; results in order.
+    fn run<T: Send>(&self, ranges: Vec<Range<usize>>, f: impl Fn(Range<usize>) -> T + Sync) -> Vec<T> {
         if ranges.len() <= 1 {
             return ranges.into_iter().map(f).collect();
         }
@@ -1249,6 +1300,91 @@ impl Kernels for CpuKernels {
         }
         total
     }
+
+    fn k1_coloring(&self, graph: &UndirectedGraph, seed: u64) -> Vec<u32> {
+        // Jones–Plassmann in rounds: a node takes its colour once all its neighbours
+        // before it have theirs. The nodes of a round are never neighbours, and each
+        // colour depends only on earlier ones, so the result is the greedy colouring.
+        let n = graph.node_count();
+        let mut rng = SplitMix64::new(seed);
+        let draws: Vec<u64> = (0..n).map(|_| rng.next_u64()).collect();
+        let key: Vec<u128> =
+            self.split(n, |r| r.map(|i| coloring_priority(graph, i as u32, draws[i])).collect::<Vec<_>>()).concat();
+        drop(draws);
+        // Per node, how many neighbours before it have no colour yet. The work is per
+        // neighbour, and so is the split: a round of a few hundred nodes can have tens of
+        // thousands of them.
+        let degree = |i: u32| graph.neighbors(i).len();
+        let mut waiting: Vec<AtomicU32> = Vec::with_capacity(n);
+        let mut round: Vec<u32> = Vec::new();
+        let parts = self.split_by_work(n, |i| degree(i as u32), |r| {
+            let (mut counts, mut ready) = (Vec::with_capacity(r.len()), Vec::new());
+            for v in r {
+                let kv = key[v];
+                let before = graph.neighbors(v as u32).iter().filter(|&&u| key[u as usize] > kv).count();
+                if before == 0 {
+                    ready.push(v as u32);
+                }
+                counts.push(AtomicU32::new(before as u32));
+            }
+            (counts, ready)
+        });
+        for (counts, ready) in parts {
+            waiting.extend(counts);
+            round.extend(ready);
+        }
+        let mut color = vec![0u32; n];
+        while !round.is_empty() {
+            let parts = self.split_by_work(round.len(), |p| degree(round[p]), |r| {
+                // `taken[c] == stamp`: a neighbour before the node with that stamp has
+                // colour `c`.
+                let mut taken: Vec<u32> = Vec::new();
+                let (mut colors, mut ready) = (Vec::with_capacity(r.len()), Vec::new());
+                for (stamp, p) in (1..).zip(r) {
+                    let v = round[p];
+                    let (kv, nb) = (key[v as usize], graph.neighbors(v));
+                    // The smallest free colour is at most the number of neighbours.
+                    if taken.len() <= nb.len() {
+                        taken.resize(nb.len() + 1, 0);
+                    }
+                    for &u in nb {
+                        let ku = key[u as usize];
+                        if ku > kv {
+                            if let Some(t) = taken.get_mut(color[u as usize] as usize) {
+                                *t = stamp;
+                            }
+                        } else if ku < kv && waiting[u as usize].fetch_sub(1, Relaxed) == 1 {
+                            ready.push(u);
+                        }
+                    }
+                    colors.push(taken.iter().position(|&t| t != stamp).expect("a free colour") as u32);
+                }
+                (colors, ready)
+            });
+            let mut next = Vec::new();
+            let mut at = 0;
+            for (colors, ready) in parts {
+                for c in colors {
+                    color[round[at] as usize] = c;
+                    at += 1;
+                }
+                next.extend(ready);
+            }
+            // Colours do not depend on the order within a round. Sorted, it does not depend
+            // on which thread released a node either, and goes through memory in order.
+            next.sort_unstable();
+            round = next;
+        }
+        color
+    }
+}
+
+/// The priority of node `i` in [`Kernels::k1_coloring`], given its draw, as one number
+/// (higher first): its degree without a self-loop, then the draw, then the lower index.
+fn coloring_priority(graph: &UndirectedGraph, i: u32, draw: u64) -> u128 {
+    let nb = graph.neighbors(i);
+    let degree = nb.len() - usize::from(nb.binary_search(&i).is_ok());
+    ((degree as u128) << 96) | (u128::from(draw) << 32) | u128::from(!i)
 }
 
 impl CpuKernels {
@@ -1311,7 +1447,7 @@ mod tests {
     use super::*;
     use crate::rng::SplitMix64;
     use crate::{MemoryGraph, NodeId, RelWeights, UndirectedGraph};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
     fn patched_vector_rows_remember_what_changed() {
@@ -1441,6 +1577,62 @@ mod tests {
             assert_eq!(it, 1);
             // Node 0 gets 2 of node 2's 3 hops (two parallel 2 -> 0).
             assert!((one[0] - (0.15 + 0.85 * 0.15 * 2.0 / 3.0)).abs() < 1e-12);
+            // 1 and 2 have three neighbours and come first, then 0 and 3 (the self-loop
+            // aside, two each), then 4 and 5. The draws only order 1 and 2, and 4 and 5.
+            let view = UndirectedGraph::build(&csr, &all, None, &k);
+            let pair = |a: u32, b: u32| [a.min(b), a.max(b)];
+            let mut first = BTreeSet::new();
+            for seed in 0..8 {
+                let c = k.k1_coloring(&view, seed);
+                assert_eq!((c[0], c[3], c[6]), (2, 2, 0), "seed {seed}");
+                assert_eq!((pair(c[1], c[2]), pair(c[4], c[5])), ([0, 1], [0, 1]), "seed {seed}");
+                first.insert(c[1]);
+            }
+            assert_eq!(first.len(), 2, "the draws put 1 or 2 first");
+        }
+    }
+
+    /// The greedy colouring in [`Kernels::k1_coloring`]'s priority order, one node at a
+    /// time.
+    fn greedy_coloring(view: &UndirectedGraph, seed: u64) -> Vec<u32> {
+        let n = view.node_count();
+        let mut rng = SplitMix64::new(seed);
+        let draws: Vec<u64> = (0..n).map(|_| rng.next_u64()).collect();
+        let neighbours = |i: usize| view.neighbors(i as u32).iter().map(|&j| j as usize).filter(move |&j| j != i);
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| (std::cmp::Reverse((neighbours(i).count(), draws[i])), i));
+        let mut color: Vec<Option<u32>> = vec![None; n];
+        for i in order {
+            let taken: BTreeSet<u32> = neighbours(i).filter_map(|j| color[j]).collect();
+            color[i] = (0..).find(|c| !taken.contains(c));
+        }
+        color.into_iter().map(Option::unwrap).collect()
+    }
+
+    #[test]
+    fn k1_coloring_is_the_greedy_colouring_in_priority_order() {
+        let mut rng = SplitMix64::new(0xC0102);
+        for (nodes, rels) in [(0, 0), (1, 3), (40, 150), (500, 400), (3_000, 30_000), (60_000, 25_000)] {
+            let g = random_graph(&mut rng, nodes, rels);
+            let csr = Csr::build(&g).unwrap();
+            for names in [&[][..], &["A", "C"]] {
+                let types = csr.type_ids(&names.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+                let cpu = CpuKernels::new();
+                let view = UndirectedGraph::build(&csr, &types, None, &cpu);
+                let n = view.node_count() as u32;
+                let neighbours = |i: u32| view.neighbors(i).iter().copied().filter(move |&j| j != i);
+                let max_degree = (0..n).map(|i| neighbours(i).count()).max().unwrap_or(0) as u32;
+                for seed in [0, 7, u64::MAX] {
+                    let what = format!("{nodes} nodes, {rels} relationships of {names:?}, seed {seed}");
+                    let c = cpu.k1_coloring(&view, seed);
+                    assert!(c == greedy_coloring(&view, seed), "{what}: not the greedy colouring");
+                    assert!((0..n).all(|i| neighbours(i).all(|j| c[i as usize] != c[j as usize])), "{what}: not proper");
+                    let used: BTreeSet<u32> = c.iter().copied().collect();
+                    let k = used.last().copied().unwrap_or(0);
+                    assert_eq!(used.len() as u32, k + u32::from(n > 0), "{what}: gaps in {used:?}");
+                    assert!(k <= max_degree, "{what}: colour {k} above degree {max_degree}");
+                }
+            }
         }
     }
 
@@ -1523,8 +1715,26 @@ mod tests {
                 v.push(view.total_weight().to_bits());
                 out.push((format!("undirected view {names:?}, weighted: {}", w.is_some()), v));
             }
+            let view = UndirectedGraph::build(csr, &types, None, cpu);
+            for seed in [0, u64::MAX] {
+                out.push((format!("k1_coloring {names:?}, seed {seed}"), wide(cpu.k1_coloring(&view, seed))));
+            }
         }
         out
+    }
+
+    #[test]
+    fn work_is_split_by_weight() {
+        let k = CpuKernels::with_threads(4);
+        assert_eq!(k.ranges_by_work(0, |_| 5), []);
+        assert_eq!(k.ranges_by_work(100, |_| 10), [0..100]);
+        // Items of equal weight: as `ranges`.
+        assert_eq!(k.ranges_by_work(40_000, |_| 0), k.ranges(40_000));
+        // The first 1,000 items weigh as much as the 100,000 after them.
+        let heavy = |i: usize| if i < 1_000 { 99 } else { 0 };
+        assert_eq!(k.ranges_by_work(101_000, heavy), [0..500, 500..1_000, 1_000..51_000, 51_000..101_000]);
+        // One item heavier than the rest together: it and the rest.
+        assert_eq!(k.ranges_by_work(50_000, |i| if i == 3 { 1 << 20 } else { 0 }), [0..4, 4..50_000]);
     }
 
     #[test]

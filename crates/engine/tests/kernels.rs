@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use graphbuff::{
     Aggregates, CmpOp, Column, CpuKernels, Csr, Database, Direction, GraphStore, Kernels, Mask, MemoryGraph, NodeId,
-    ResultValue, Value, label_mask,
+    ResultValue, UndirectedGraph, Value, label_mask,
 };
 
 const NODES: usize = 20_000;
@@ -207,6 +207,42 @@ fn top_n_matches_order_by_limit() {
             .map(|v| v.as_int().unwrap())
             .collect();
         assert_eq!(got, want, "{q}");
+    }
+}
+
+#[test]
+fn coloring_is_the_same_on_any_number_of_threads() {
+    let f = fixture();
+    // The relationships between two nodes, by index, with their types.
+    let index = |v: &ResultValue| match *v {
+        ResultValue::Int(i) => f.csr.node_index(NodeId(i as u64)).unwrap(),
+        ref v => panic!("{v:?}"),
+    };
+    let rels: Vec<(u32, u32, String)> = rows(&f.db, "MATCH (a)-[r]->(b) WHERE a <> b RETURN id(a), id(b), type(r)")
+        .iter()
+        .map(|r| match &r[2] {
+            ResultValue::String(t) => (index(&r[0]), index(&r[1]), t.to_string()),
+            v => panic!("{v:?}"),
+        })
+        .collect();
+    for types in [vec![], vec!["A".to_string()], vec!["B".to_string()]] {
+        let ids = f.csr.type_ids(&types);
+        let one = CpuKernels::with_threads(1);
+        let view = UndirectedGraph::build(&f.csr, &ids, None, &one);
+        for seed in [0, 9] {
+            let want = one.k1_coloring(&view, seed);
+            for threads in [2, 3, 4, 8] {
+                let k = CpuKernels::with_threads(threads);
+                let got = k.k1_coloring(&UndirectedGraph::build(&f.csr, &ids, None, &k), seed);
+                assert!(got == want, "{types:?}, seed {seed}: {threads} threads and one differ");
+            }
+            // The two ends of every relationship of the types have different colours.
+            for (a, b, t) in &rels {
+                if types.is_empty() || types.contains(t) {
+                    assert_ne!(want[*a as usize], want[*b as usize], "{types:?}, seed {seed}: {a} and {b}");
+                }
+            }
+        }
     }
 }
 

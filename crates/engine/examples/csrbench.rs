@@ -192,6 +192,7 @@ fn run<S: GraphStore>(name: &str, mut store: S, cfg: &Config) -> Result<()> {
         ("algo.pageRank (20 iterations)", "CALL algo.pageRank() YIELD score RETURN max(score)"),
         ("algo.wcc", "CALL algo.wcc() YIELD componentId RETURN count(DISTINCT componentId)"),
         ("algo.triangleCount", "CALL algo.triangleCount() YIELD triangleCount RETURN sum(triangleCount) / 3"),
+        ("algo.k1coloring", "CALL algo.k1coloring() YIELD color RETURN max(color) + 1"),
         ("algo.bfs from node 0", "MATCH (p:P {id: 0}) CALL algo.bfs(p) YIELD depth RETURN max(depth), count(*)"),
     ] {
         let mut out = Vec::new();

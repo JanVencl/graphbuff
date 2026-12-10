@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 
 use graphbuff_core::{
-    Bits, CpuKernels, Csr, Direction, GraphStore, Hop, Kernels, MemoryGraph, NodeId, VectorRows, VectorSimilarity,
+    Bits, CpuKernels, Csr, Direction, GraphStore, Hop, Kernels, MemoryGraph, NodeId, UndirectedGraph, VectorRows,
+    VectorSimilarity,
 };
 use graphbuff_gpu::WgpuKernels;
 
@@ -127,6 +128,8 @@ fn compare_graph_kernels(cpu: &CpuKernels, gpu: &WgpuKernels, csr: &Csr, rng: &m
         }
         assert_eq!(cpu.wcc(csr, &types), gpu.wcc(csr, &types), "wcc {types:?}");
         assert_eq!(cpu.triangles(csr, &types), gpu.triangles(csr, &types), "triangles {types:?}");
+        let view = UndirectedGraph::build(csr, &types, None, cpu);
+        assert_eq!(cpu.k1_coloring(&view, 7), gpu.k1_coloring(&view, 7), "k1_coloring {types:?}");
     }
 }
 

@@ -24,7 +24,8 @@
 //! * `dbms.procedures()`, `dbms.components()`;
 //! * writing: `db.create.setNodeVectorProperty()`,
 //!   `db.create.setRelationshipVectorProperty()`;
-//! * graph algorithms: `algo.pageRank`, `algo.wcc`, `algo.triangleCount`, `algo.bfs`.
+//! * graph algorithms: `algo.pageRank`, `algo.wcc`, `algo.triangleCount`,
+//!   `algo.k1coloring`, `algo.bfs`.
 //!
 //! ## Graph algorithms
 //!
@@ -36,8 +37,8 @@
 //!     induced by the nodes with any of them ([`Csr::induced`], cached with the export);
 //!   * `relationshipTypes`: a type or a list; default all;
 //!   * `orientation`: `'NATURAL'`, `'REVERSE'` or `'UNDIRECTED'`;
-//!   * `maxIterations`, `dampingFactor`, `tolerance` (PageRank), `consecutiveIds` (WCC) or
-//!     `maxDepth` (BFS).
+//!   * `maxIterations`, `dampingFactor`, `tolerance` (PageRank), `consecutiveIds` (WCC),
+//!     `randomSeed` (colouring) or `maxDepth` (BFS).
 //! * Each setting has a type and a default. A value of another type, or an unknown key,
 //!   fails the call; a null value counts as left out.
 //!
@@ -62,7 +63,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use graphbuff_core::{Bits, CpuKernels, Csr, Direction, Error, GraphStore, Kernels, NodeId, Result, Value, label_mask};
+use graphbuff_core::{
+    Bits, CpuKernels, Csr, Direction, Error, GraphStore, Kernels, NodeId, Result, UndirectedGraph, Value, label_mask,
+};
 
 /// The rows a procedure returns: one value per output field, in signature order.
 pub type ProcedureRows = Vec<Vec<Value>>;
@@ -384,6 +387,16 @@ impl<'a> ProcedureContext<'a> {
             keep = keep.or(&label_mask(self.store, &csr, l)?);
         }
         Ok(crate::accel::induced(csr, &keep))
+    }
+
+    /// The unweighted undirected view of `csr` (from [`csr`](Self::csr) or
+    /// [`subgraph`](Self::subgraph)) over the relationships of `types`: cached with the
+    /// export, or (inside a transaction) built for this call.
+    pub(crate) fn undirected(&self, csr: &Csr, types: &[u32]) -> Result<Arc<UndirectedGraph>> {
+        match self.accel {
+            Some(a) => a.cache.undirected(&a.snapshot, csr, types, None),
+            None => Ok(Arc::new(UndirectedGraph::build(csr, types, None, &CpuKernels::new()))),
+        }
     }
 
     /// The kernel backend of the database ([`CpuKernels`] if none is set).
@@ -745,6 +758,18 @@ fn algo_triangles(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<Procedur
     Ok(per_node(&csr, |i| Value::Int(t[i] as i64)))
 }
 
+fn algo_k1_coloring(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
+    let cfg = AlgoConfig::parse("algo.k1coloring", &args[0], &[("randomSeed", ProcedureType::Integer, Value::Int(0))])?;
+    let csr = ctx.subgraph(&cfg.labels)?;
+    ctx.check_interrupt()?;
+    let view = ctx.undirected(&csr, &csr.type_ids(&cfg.types))?;
+    ctx.check_interrupt()?;
+    // Any integer is a seed: a negative one stands for its two's-complement bits.
+    let color = ctx.kernels().k1_coloring(&view, cfg.int("randomSeed") as u64);
+    ctx.check_interrupt()?;
+    Ok(per_node(&csr, |i| Value::Int(i64::from(color[i]))))
+}
+
 fn algo_bfs(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
     let cfg = AlgoConfig::parse("algo.bfs", &args[1], &[("maxDepth", ProcedureType::Integer, Value::Int(-1))])?;
     let csr = ctx.subgraph(&cfg.labels)?;
@@ -998,6 +1023,16 @@ fn register_builtins(p: &mut Procedures) {
                  relationshipTypes.",
             ),
         algo_triangles,
+    );
+    add(
+        ProcedureSignature::new("algo.k1coloring", NONE, ["node", "color"])
+            .optional("config", config())
+            .description(
+                "Distance-1 colouring, as an undirected simple graph: per node, a colour 0, 1, 2, … that no \
+                 neighbour has. Nodes take the smallest free colour by degree, highest first, ties broken by a \
+                 random draw, then by node id. Config: nodeLabels, relationshipTypes, randomSeed (0).",
+            ),
+        algo_k1_coloring,
     );
     add(
         ProcedureSignature::new("algo.bfs", ["sourceNode"], ["node", "depth"])
