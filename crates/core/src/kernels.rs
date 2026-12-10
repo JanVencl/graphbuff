@@ -1309,7 +1309,8 @@ pub fn hop_degree(csr: &Csr, t: u32, dir: Direction, i: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MemoryGraph, NodeId};
+    use crate::rng::SplitMix64;
+    use crate::{MemoryGraph, NodeId, RelWeights, UndirectedGraph};
     use std::collections::BTreeMap;
 
     #[test]
@@ -1441,5 +1442,119 @@ mod tests {
             // Node 0 gets 2 of node 2's 3 hops (two parallel 2 -> 0).
             assert!((one[0] - (0.15 + 0.85 * 0.15 * 2.0 / 3.0)).abs() < 1e-12);
         }
+    }
+
+    /// `nodes` nodes, a tenth of them without relationships, and `rels` relationships of
+    /// types A, B and C: self-loops, parallel and two-way relationships, a quarter of the
+    /// ends among the first 32 nodes (hubs). Most weigh `w`, an integer or a float. One node
+    /// in 97 is deleted again, so the ids have gaps.
+    fn random_graph(rng: &mut SplitMix64, nodes: usize, rels: usize) -> MemoryGraph {
+        let mut g = MemoryGraph::new();
+        let ids: Vec<NodeId> = (0..nodes).map(|_| g.create_node(&[], BTreeMap::new()).unwrap()).collect();
+        let linked: Vec<NodeId> = ids.iter().copied().filter(|_| rng.below(10) != 0).collect();
+        let pick = |rng: &mut SplitMix64| {
+            let hub = rng.below(4) == 0;
+            linked[rng.below(if hub { linked.len().min(32) } else { linked.len() })]
+        };
+        if !linked.is_empty() {
+            let (mut a, mut b) = (linked[0], linked[0]);
+            for _ in 0..rels {
+                (a, b) = match rng.below(10) {
+                    0 => {
+                        let x = pick(rng);
+                        (x, x)
+                    }
+                    1 => (a, b),
+                    2 => (b, a),
+                    _ => (pick(rng), pick(rng)),
+                };
+                let w = match rng.below(4) {
+                    0 => None,
+                    1 => Some(Value::Int(rng.below(10) as i64)),
+                    _ => Some(Value::Float(rng.below(1 << 20) as f64 / 3e3)),
+                };
+                let ty = ["A", "B", "C"][rng.below(3)];
+                g.create_relationship(a, b, ty, w.map(|w| ("w".to_string(), w)).into_iter().collect()).unwrap();
+            }
+        }
+        for &n in ids.iter().skip(5).step_by(97) {
+            g.delete_node(n, true).unwrap();
+        }
+        g
+    }
+
+    /// The results of the kernels behind the `algo.*` procedures and of the undirected view
+    /// (weights read from `store`), on `cpu`'s threads: labelled, floats as their bits.
+    fn algorithm_results(
+        cpu: &CpuKernels,
+        store: &MemoryGraph,
+        csr: &Csr,
+        sources: &[u32],
+    ) -> Vec<(String, Vec<u64>)> {
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<u64>>();
+        let wide = |v: Vec<u32>| v.into_iter().map(u64::from).collect::<Vec<u64>>();
+        let mut out = Vec::new();
+        for names in [&[][..], &["B"], &["D"]] {
+            let types = csr.type_ids(&names.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+            out.push((format!("wcc {names:?}"), wide(cpu.wcc(csr, &types))));
+            out.push((format!("triangles {names:?}"), cpu.triangles(csr, &types)));
+            for dir in [Direction::Outgoing, Direction::Incoming, Direction::Both] {
+                // `algo.pageRank`'s damping and tolerance; few iterations, as each runs the
+                // same code.
+                let (scores, ran) = cpu.page_rank(csr, &types, dir, 0.85, 5, 1e-7);
+                let mut v = bits(&scores);
+                v.push(u64::from(ran));
+                out.push((format!("page_rank {dir:?} {names:?}"), v));
+                for depth in [2, u32::MAX - 1] {
+                    let depths = cpu.bfs(csr, sources, dir, &types, depth);
+                    out.push((format!("bfs {dir:?} {names:?} {depth}"), wide(depths)));
+                }
+            }
+            let weights = RelWeights::build(store, csr, &types, "w").unwrap();
+            for w in [None, Some(&weights)] {
+                let view = UndirectedGraph::build(csr, &types, w, cpu);
+                let mut v = Vec::new();
+                for i in 0..view.node_count() as u32 {
+                    v.push(view.neighbors(i).len() as u64);
+                    v.extend(view.neighbors(i).iter().map(|&j| u64::from(j)));
+                    v.extend(bits(view.weights(i)));
+                    v.push(view.strength(i).to_bits());
+                }
+                v.push(view.total_weight().to_bits());
+                out.push((format!("undirected view {names:?}, weighted: {}", w.is_some()), v));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn algorithms_are_the_same_on_any_number_of_threads() {
+        let mut rng = SplitMix64::new(0x5EED);
+        let mut widest = 0;
+        for (nodes, rels) in [(0, 0), (1, 2), (60, 300), (36_000, 45_000)] {
+            let g = random_graph(&mut rng, nodes, rels);
+            let csr = Csr::build(&g).unwrap();
+            // Also the subgraph induced by about three quarters of the nodes, as `nodeLabels`
+            // makes.
+            let mut keep = Bits::new(csr.node_count());
+            for x in 0..csr.node_count() as u32 {
+                keep.set(x, rng.below(4) != 0);
+            }
+            for csr in [&csr, &csr.induced(&keep)] {
+                let n = csr.node_count();
+                widest = widest.max(CpuKernels::with_threads(8).ranges(n).len());
+                let sources: Vec<u32> = (0..n.min(3)).map(|_| rng.below(n) as u32).collect();
+                let one = algorithm_results(&CpuKernels::with_threads(1), &g, csr, &sources);
+                for threads in [2, 3, 8] {
+                    let other = algorithm_results(&CpuKernels::with_threads(threads), &g, csr, &sources);
+                    assert_eq!(one.len(), other.len());
+                    for ((what, a), (_, b)) in one.iter().zip(&other) {
+                        assert!(a == b, "{what} on {n} nodes: {threads} threads and one differ");
+                    }
+                }
+            }
+        }
+        // The largest graph is split eight ways.
+        assert_eq!(widest, 8);
     }
 }

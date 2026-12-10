@@ -12,6 +12,7 @@
 //!   it.
 //! * [`UndirectedGraph`] / [`RelWeights`]: a weighted undirected view of it, for community
 //!   detection.
+//! * [`rng::SplitMix64`]: a seeded random number generator.
 
 pub mod accounting;
 #[cfg(feature = "fuzzing")]
@@ -27,6 +28,7 @@ pub mod idhash;
 pub mod maintenance;
 mod memory;
 pub mod persistent;
+pub mod rng;
 pub mod spatial;
 mod storage;
 mod store;
