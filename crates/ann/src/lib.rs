@@ -4,9 +4,12 @@
 //!
 //! * [`hnsw`]: the graph an approximate vector index searches instead of every vector.
 //! * [`plaid`]: the compressed token vectors of a multi-vector index.
+//! * [`kmeans`]: k-means over vectors, which trains PLAID's centroids and runs
+//!   `algo.kmeans`.
 //!
 //! Both save to and load from their own files, so an index need not be rebuilt after a
 //! restart. The indexes themselves (what is indexed, keeping it current) are in the engine.
 
 pub mod hnsw;
+pub mod kmeans;
 pub mod plaid;

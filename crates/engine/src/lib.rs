@@ -83,7 +83,8 @@ pub use graphbuff_core::{
     SyncPolicy, Temporal, UndirectedGraph, Value, ValueRange, open_store, temporal, tz, tz::Tz,
 };
 pub use graphbuff_core::kernels::{
-    self, Aggregates, Bits, CmpOp, Column, CpuKernels, ExpandBatch, Hop, Kernels, Mask, Num, color_classes, label_mask,
+    self, Aggregates, Bits, CmpOp, Column, CpuKernels, ExpandBatch, Hop, KMeansMetric, Kernels, Mask, Num, color_classes,
+    label_mask,
 };
 pub use graphbuff_core::leiden::{self, LeidenSettings, Refinement};
 pub use graphbuff_core::louvain::{self, Levels, LocalMoving, LouvainSettings, dense_communities};

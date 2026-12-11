@@ -11,8 +11,8 @@
 //!   data, where the copy would cost as much as the pass), [`Kernels::k1_coloring`],
 //!   [`Kernels::k_core`], [`Kernels::scc`], [`Kernels::label_propagation_step`],
 //!   [`Kernels::louvain_local_moving`], [`Kernels::aggregate_communities`],
-//!   [`Kernels::leiden_refinement`], kernels below [`WgpuKernels::with_min_work`]
-//!   relationships, and anything the device cannot hold.
+//!   [`Kernels::leiden_refinement`], [`Kernels::kmeans_assign`], kernels below
+//!   [`WgpuKernels::with_min_work`] relationships, and anything the device cannot hold.
 //! * A device error (out of memory, lost device) turns the backend off; everything runs on
 //!   the CPU from then on.
 //! * The CSR adjacency is copied to the GPU once per export ([`Csr::id`]), one layout (type
@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
 
 use graphbuff_core::{
-    Aggregates, CmpOp, Column, CpuKernels, Csr, Direction, Error, ExpandBatch, Hop, Kernels, LeidenSettings, LocalMoving,
+    Aggregates, CmpOp, Column, CpuKernels, Csr, Direction, Error, ExpandBatch, Hop, KMeansMetric, Kernels, LeidenSettings, LocalMoving,
     LouvainSettings, Refinement,
     Mask, Result, UndirectedGraph, Value, VectorRows, VectorScores, VectorSimilarity, hop_degree, layouts,
 };
@@ -388,6 +388,10 @@ impl Kernels for WgpuKernels {
         seed: u64,
     ) -> Refinement {
         self.cpu.leiden_refinement(graph, community, settings, seed)
+    }
+
+    fn kmeans_assign(&self, vectors: &[f32], d: usize, centroids: &[f32], metric: KMeansMetric) -> (Vec<u32>, Vec<f64>) {
+        self.cpu.kmeans_assign(vectors, d, centroids, metric)
     }
 }
 

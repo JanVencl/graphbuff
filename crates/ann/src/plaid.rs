@@ -11,8 +11,12 @@
 //! * Search candidates are the token vectors in the cells of the centroids nearest to a
 //!   query vector.
 
-use graphbuff_core::Result;
+use std::sync::OnceLock;
+
 use graphbuff_core::rng::SplitMix64;
+use graphbuff_core::{CpuKernels, Kernels, Result};
+
+use crate::kmeans::{self, Empty, KMeans, Metric, Sampler};
 
 pub mod file;
 
@@ -48,64 +52,16 @@ const ROUNDS: usize = 8;
 /// The residual quantiles are taken from at most this many values.
 const QUANTILE_VALUES: usize = 1 << 20;
 
-fn dot32(a: &[f32], b: &[f32]) -> f32 {
-    // Four sums side by side, for the vectorizer.
-    let mut s = [0f32; 4];
-    let ((ca, ra), (cb, rb)) = (a.as_chunks::<4>(), b.as_chunks::<4>());
-    for (x, y) in ca.iter().zip(cb) {
-        for i in 0..4 {
-            s[i] += x[i] * y[i];
-        }
-    }
-    let tail: f32 = ra.iter().zip(rb).map(|(x, y)| x * y).sum();
-    s[0] + s[1] + s[2] + s[3] + tail
+/// The kernels PLAID's k-means runs on.
+fn cpu() -> &'static CpuKernels {
+    static CPU: OnceLock<CpuKernels> = OnceLock::new();
+    CPU.get_or_init(CpuKernels::new)
 }
 
-/// The nearest (largest dot product) of `centroids` to `u`.
-fn nearest(centroids: &[f32], d: usize, u: &[f32]) -> u16 {
-    let mut best = (f32::NEG_INFINITY, 0usize);
-    for (c, row) in centroids.chunks_exact(d).enumerate() {
-        let s = dot32(row, u);
-        if s > best.0 {
-            best = (s, c);
-        }
-    }
-    best.1 as u16
-}
-
-/// `f(o, u)` for each of `out` and of `units` (`d` each), on all threads if `work` (about
-/// the number of operations) is enough to.
-fn par_each<T: Send>(out: &mut [T], units: &[f32], d: usize, work: usize, f: impl Fn(&mut T, &[f32]) + Sync) {
-    let threads = if work < 1 << 22 { 1 } else { std::thread::available_parallelism().map_or(1, |t| t.get()) };
-    if threads <= 1 {
-        out.iter_mut().zip(units.chunks_exact(d)).for_each(|(o, u)| f(o, u));
-        return;
-    }
-    let per = out.len().div_ceil(threads).max(1);
-    let f = &f;
-    std::thread::scope(|s| {
-        for (part, units) in out.chunks_mut(per).zip(units.chunks(per * d)) {
-            s.spawn(move || part.iter_mut().zip(units.chunks_exact(d)).for_each(|(o, u)| f(o, u)));
-        }
-    });
-}
-
-/// `nearest` of each of `units` (`d` each).
+/// The nearest (largest dot product; the lowest on a tie) of `centroids` (`d` each) to
+/// each of `units` (`d` each).
 pub fn assign(centroids: &[f32], d: usize, units: &[f32]) -> Vec<u16> {
-    let mut out = vec![0u16; units.len() / d];
-    par_each(&mut out, units, d, units.len().saturating_mul(centroids.len() / d), |o, u| *o = nearest(centroids, d, u));
-    out
-}
-
-fn normalize(v: &mut [f32]) -> bool {
-    let n = v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
-    if n == 0.0 {
-        return false;
-    }
-    for x in v {
-        *x = (f64::from(*x) / n) as f32;
-    }
-    true
+    cpu().kmeans_assign(units, d, centroids, Metric::Cosine).0.into_iter().map(|c| c as u16).collect()
 }
 
 impl Codebook {
@@ -141,66 +97,17 @@ impl Codebook {
             .collect()
         };
         let s = sample.len() / d;
-        // k-means++: each next centroid is a vector picked with odds its squared distance
-        // to the nearest centroid so far.
-        let mut centroids: Vec<f32> = Vec::with_capacity(count * d);
-        let first = rng.below(s);
-        centroids.extend_from_slice(&sample[first * d..(first + 1) * d]);
-        let mut far: Vec<f64> = vec![f64::INFINITY; s];
-        for picked in 1..=count {
-            let last = &centroids[(picked - 1) * d..picked * d];
-            par_each(&mut far, &sample, d, sample.len(), |f, v| *f = f.min(f64::from(2.0 - 2.0 * dot32(last, v)).max(0.0)));
-            if picked == count {
-                break;
-            }
-            if picked % 64 == 0 {
-                interrupt()?;
-            }
-            let total: f64 = far.iter().sum();
-            if total <= 0.0 {
-                // No more distinct vectors.
-                break;
-            }
-            let mut at = (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64 * total;
-            let i = far.iter().position(|f| {
-                at -= f;
-                at < 0.0
-            });
-            let i = i.unwrap_or(s - 1);
-            centroids.extend_from_slice(&sample[i * d..(i + 1) * d]);
-        }
-        let count = centroids.len() / d;
-        let mut of = vec![0u16; s];
+        // Spherical k-means, from k-means++ on the sample; an empty cell starts again from
+        // a random vector.
+        let start = kmeans::seed(cpu(), &sample, d, count, Metric::Cosine, Sampler::KMeansPlusPlus, &mut rng, interrupt)?;
+        let mut lloyd = KMeans::new(&sample, d, Metric::Cosine, Empty::Random, start);
         for _ in 0..ROUNDS {
             interrupt()?;
-            of = assign(&centroids, d, &sample);
-            let mut sums = vec![0f64; count * d];
-            let mut sizes = vec![0usize; count];
-            for (v, &c) in sample.chunks_exact(d).zip(&of) {
-                sizes[c as usize] += 1;
-                for (s, x) in sums[c as usize * d..(c as usize + 1) * d].iter_mut().zip(v) {
-                    *s += f64::from(*x);
-                }
-            }
-            for c in 0..count {
-                let row = &mut centroids[c * d..(c + 1) * d];
-                if sizes[c] == 0 {
-                    // An empty cell starts again from a random vector.
-                    let i = rng.below(s);
-                    row.copy_from_slice(&sample[i * d..(i + 1) * d]);
-                    continue;
-                }
-                for (x, s) in row.iter_mut().zip(&sums[c * d..(c + 1) * d]) {
-                    *x = *s as f32;
-                }
-                if !normalize(row) {
-                    let i = rng.below(s);
-                    row.copy_from_slice(&sample[i * d..(i + 1) * d]);
-                }
-            }
+            lloyd.step(cpu(), &mut rng);
         }
+        let centroids = lloyd.centroids().to_vec();
         interrupt()?;
-        of = assign(&centroids, d, &sample);
+        let of = assign(&centroids, d, &sample);
         // The residual values' quantiles: code `i` of `2^bits` stands for the
         // `(i + ½) / 2^bits` quantile.
         let step = (s * d).div_ceil(QUANTILE_VALUES).max(1);
@@ -290,6 +197,7 @@ impl Codebook {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kmeans::normalize;
 
     #[test]
     fn centroids_and_codes() {
