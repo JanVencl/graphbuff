@@ -74,6 +74,7 @@ the call; a null value counts as left out.
 | `algo.k1coloring(config)` | `node, color` | distance-1 colouring as an undirected simple graph: colours 0, 1, 2, … that no two neighbours share; `randomSeed` (0), below |
 | `algo.kcore(config)` | `node, coreValue` | core value as an undirected simple graph: the largest `k` with the node in the k-core, below |
 | `algo.labelPropagation(config)` | `node, communityId` | label propagation communities as an undirected weighted graph; `relationshipWeightProperty` (none: weight 1), `seedProperty` (none), `maxIterations` (10), `consecutiveIds` (false), below |
+| `algo.louvain(config)` | `node, communityId, intermediateCommunityIds` | Louvain communities as an undirected weighted graph; `relationshipWeightProperty` (none: weight 1), `seedProperty` (none), `maxLevels` (10), `maxIterations` (10), `tolerance` (0.0001), `gamma` (1.0), `includeIntermediateCommunities` (false), `consecutiveIds` (false), below |
 | `algo.modularity(config)` | `communityId, modularity` | each community's share of the modularity of the communities in `communityProperty` (required); `relationshipWeightProperty` (none: weight 1), below |
 | `algo.conductance(config)` | `community, conductance` | each community's conductance; `communityProperty` (required), `relationshipWeightProperty` (none: weight 1), below |
 | `algo.bfs(sourceNode, config)` | `node, depth` | from a node or a list (those outside `nodeLabels` left out); `maxDepth` (-1 = none); nearest first |
@@ -156,6 +157,50 @@ same colouring; another seed can give another one. A node without neighbours has
   `nodeId`. Unlike GDS: the update order is fixed rather than set by GDS's threads, so the
   result is the same on every run; a seed value is not kept as the community id; and
   `nodeWeightProperty` and `minCommunitySize` are not taken.
+
+`algo.louvain` finds communities by the Louvain method, deterministically:
+
+* The graph is undirected and weighted as for `algo.labelPropagation`: `orientation` is
+  accepted and ignored, parallel relationships and the two directions between a pair add
+  up, and `relationshipWeightProperty` gives the weights (1 where missing or `null`).
+* Modularity is that of `algo.modularity`: the sum over communities of
+  `L/m - gamma (d/2m)^2`, with `L` the weight inside the community, `d` its nodes'
+  weighted degrees (a self-loop counts twice) and `m` the total weight. `algo.modularity`
+  on the result gives Louvain's modularity at `gamma` 1.
+* Start: every node in a community of its own. With `seedProperty`, nodes with the same
+  integer from 0 up start in one community; a node with a negative value, `null` or no
+  value starts alone, and any other value fails the call, naming the node.
+* Local moving: a pass visits the nodes in node-id order and moves each at once. A node
+  may join a community it has relationship weight to (its self-loop and relationships of
+  weight 0 aside). The gain of joining community C is `k_C - d_C * gamma * k / 2m`, with
+  `k_C` the node's weight to C, `d_C` the weighted degree of C without the node, `k` the
+  node's weighted degree. The node joins the community of largest gain, on a tie the
+  smallest community, if that gain is above the gain of staying.
+* Passes stop after one that moves nothing, one gaining less modularity than `tolerance`,
+  or `maxIterations` passes.
+* Aggregation: each community becomes one node of the next level's graph. Weights between
+  communities add up, and the weight inside a community becomes its self-loop, so
+  modularity carries over. Local moving then runs on that graph, every node starting
+  alone.
+* Levels stop after one that merges nothing (it is not kept, unless it is the first) or
+  after `maxLevels`.
+* Sums run in a fixed order, so the result is the same on every run and on any number of
+  threads.
+* `communityId` is the smallest node id in the community, as for `algo.wcc`, or with
+  `consecutiveIds: true` 0, 1, 2, … in the order of those smallest ids. Seed values only
+  group the start; they are not ids.
+* `intermediateCommunityIds`, with `includeIntermediateCommunities: true`, lists the
+  community after each level, by the same smallest-node-id rule; its last entry is
+  `communityId`. Otherwise it is `null`. It cannot be combined with `consecutiveIds`.
+* `gamma` above 1 gives more and smaller communities, below 1 fewer and larger ones. In a
+  ring of cliques joined by single relationships, at `gamma` 1 Louvain joins neighbouring
+  cliques once the ring has more cliques than a clique's weighted degree.
+* One kernel call per level for local moving and one for aggregation, on the CPU with the
+  GPU backend too; the call can be cancelled or time out between them and between passes.
+* Names and columns follow Neo4j GDS's `gds.louvain.stream`, with `node` for `nodeId`.
+  Unlike GDS: nodes move one at a time in a fixed order rather than in parallel, so the
+  result is the same on every run; ids are the smallest node ids, and a seed value is not
+  kept as the community id; `gamma` is taken; and `minCommunitySize` is not.
 
 `algo.triangleCount` and `algo.localClusteringCoefficient` count on the simple undirected
 graph of the chosen nodes and types: direction is ignored (`orientation` is accepted and
@@ -249,10 +294,10 @@ cargo run --release -p graphbuff-server --features gpu   # with gpu = true in [q
 BFS, weakly connected components, triangle counts and, on devices with 64-bit floats,
 PageRank run on the GPU, with the CPU's results exactly (PageRank bit for bit). Filters,
 aggregates, Top-N, expansions, strongly connected components, colouring, core values,
-label propagation, modularity and conductance stay on the CPU, as do kernels reading fewer
-than 262,144 relationships (`WgpuKernels::with_min_work`) and any the device cannot hold;
-after a device error the backend runs everything on the CPU. On a Radeon RX 5700 XT
-against 4 CPU threads, 13 million relationships
+label propagation, Louvain, modularity and conductance stay on the CPU, as do kernels
+reading fewer than 262,144 relationships (`WgpuKernels::with_min_work`) and any the device
+cannot hold; after a device error the backend runs everything on the CPU. On a Radeon RX
+5700 XT against 4 CPU threads, 13 million relationships
 (`cargo run --release -p graphbuff --features gpu --example gpubench`):
 three-hop walk counts 180 → 19 ms, BFS 510 → 21 ms, PageRank (20 iterations)
 1,293 → 557 ms, Cypher's two-hop `count(*)` 154 → 31 ms.

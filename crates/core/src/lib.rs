@@ -11,7 +11,8 @@
 //! * [`Kernels`] / [`CpuKernels`]: batched expand, filter, aggregate and Top-N kernels over
 //!   it.
 //! * [`UndirectedGraph`] / [`RelWeights`]: a weighted undirected view of it, for community
-//!   detection; [`CommunityWeights`]: the modularity and conductance of communities on it.
+//!   detection; [`CommunityWeights`]: the modularity and conductance of communities on it;
+//!   [`louvain()`]: Louvain communities of it.
 //! * [`rng::SplitMix64`]: a seeded random number generator.
 
 pub mod accounting;
@@ -23,6 +24,7 @@ mod codec;
 pub mod csr;
 mod error;
 pub mod kernels;
+pub mod louvain;
 pub mod hybrid;
 pub mod idhash;
 pub mod maintenance;
@@ -56,5 +58,6 @@ pub use store::{
 pub use spatial::{Crs, Point};
 pub use temporal::{Duration, Temporal, TemporalKind};
 pub use tz::Tz;
+pub use louvain::{LocalMoving, Louvain, LouvainSettings, dense_communities, louvain};
 pub use undirected::{CommunityWeights, RelWeights, UndirectedGraph};
 pub use value::{NodeId, Path, RelId, Value, format_float, take_items, write_quoted};

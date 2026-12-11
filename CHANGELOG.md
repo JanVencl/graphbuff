@@ -76,6 +76,22 @@ the same notes.
   Rust: `Kernels::label_propagation_step`, one iteration over an `UndirectedGraph` and the
   colour classes from `color_classes`, on the CPU with the GPU backend too. See
   [Graph algorithms](docs/Kernels.md#graph-algorithms).
+- `algo.louvain` (`node, communityId, intermediateCommunityIds`): communities by the
+  Louvain method over the undirected graph, weighted by `relationshipWeightProperty` or
+  not. Every node starts alone, or with `seedProperty` one community per seed value. A
+  pass moves the nodes in order, each to the community it has weight to with the largest
+  modularity gain at resolution `gamma` (1.0), on a tie the smallest, if that beats
+  staying; passes stop when one moves nothing, gains less than `tolerance` (0.0001) or
+  after `maxIterations` (10). The communities then become the nodes of the next level,
+  until a level merges nothing or after `maxLevels` (10). Modularity is that of
+  `algo.modularity`. The result is the same on every run and any number of threads.
+  `communityId` is the smallest node id in the community, or with `consecutiveIds: true`
+  0, 1, 2, … in that order; with `includeIntermediateCommunities: true`,
+  `intermediateCommunityIds` lists each level's community the same way (the two cannot be
+  combined). Takes `nodeLabels` and `relationshipTypes`. In Rust:
+  `Kernels::louvain_local_moving` (one level's passes) and
+  `Kernels::aggregate_communities`, with `louvain::louvain` running the levels, on the
+  CPU with the GPU backend too. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
 
 ### Changed
 

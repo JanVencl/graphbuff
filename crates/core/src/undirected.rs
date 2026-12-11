@@ -6,6 +6,8 @@
 //!   sorted by index, with the summed weight of every relationship between the two (of
 //!   the chosen types, in either direction).
 //! * A self-loop is one entry in its node's row and counts twice in the node's strength.
+//! * Communities of a view collapse into the nodes of a smaller view
+//!   ([`Kernels::aggregate_communities`](crate::Kernels::aggregate_communities)).
 //! * [`CommunityWeights`]: per community of an assignment of the nodes, the weight inside
 //!   it, its nodes' strengths and the weight leaving it, with its modularity and conductance.
 
@@ -124,27 +126,64 @@ impl UndirectedGraph {
             })
             .collect();
         let n = csr.node_count();
-        let parts = cpu.split(n, |r| rows(&layouts, r));
-        let entries = parts.iter().map(|p| p.targets.len()).sum();
-        let mut g = UndirectedGraph {
-            csr: csr.id(),
-            offsets: Vec::with_capacity(n + 1),
-            targets: Vec::with_capacity(entries),
-            weights: Vec::with_capacity(entries),
-            strengths: Vec::with_capacity(n),
-            total: 0.0,
-        };
-        g.offsets.push(0);
-        // In node order, so the total is the same however the nodes were split.
-        for p in parts {
-            let base = g.targets.len();
-            g.offsets.extend(p.ends.iter().map(|e| base + e));
-            g.targets.extend_from_slice(&p.targets);
-            g.weights.extend_from_slice(&p.weights);
-            g.strengths.extend_from_slice(&p.strengths);
-            g.total = p.upper.iter().fold(g.total, |s, w| s + w);
+        assemble(csr.id(), n, cpu.split(n, |r| rows(&layouts, r)))
+    }
+
+    /// The graph of the communities of `community` (per node, its community 0, 1, 2, …,
+    /// every one used): node `c` stands for community `c`.
+    ///
+    /// * Two communities' entry holds the weight of the entries between their nodes.
+    /// * A community's self-loop holds the weight inside it, each pair and self-loop once,
+    ///   so its strength is the sum of its nodes' strengths.
+    /// * Each entry adds its pairs' weights in (lower node, higher node) order, so both
+    ///   rows of a pair hold the same weight, bit for bit.
+    ///
+    /// Rows are built on `cpu`'s threads; the result does not depend on their number.
+    /// Panics if `community` does not hold one entry per node.
+    pub(crate) fn aggregate(&self, community: &[u32], cpu: &CpuKernels) -> UndirectedGraph {
+        let n = self.node_count();
+        assert_eq!(community.len(), n, "one community entry per node");
+        let count = community.iter().max().map_or(0, |&c| c as usize + 1);
+        // The members of each community, by index: community c's are at starts[c]..starts[c + 1].
+        let mut starts = vec![0usize; count + 1];
+        for &c in community {
+            starts[c as usize + 1] += 1;
         }
-        g
+        for c in 0..count {
+            starts[c + 1] += starts[c];
+        }
+        let mut members = vec![0u32; n];
+        let mut next = starts.clone();
+        for (u, &c) in community.iter().enumerate() {
+            members[next[c as usize]] = u as u32;
+            next[c as usize] += 1;
+        }
+        let entries = |c: usize| members[starts[c]..starts[c + 1]].iter().map(|&u| self.neighbors(u).len()).sum::<usize>();
+        let parts = cpu.split_by_work(count, entries, |range| {
+            let mut rows = Rows::default();
+            // (community, lower node, higher node, weight) of one community's pairs.
+            let mut pairs: Vec<(u32, u32, u32, f64)> = Vec::new();
+            for c in range {
+                pairs.clear();
+                for &u in &members[starts[c]..starts[c + 1]] {
+                    for (&v, &w) in self.neighbors(u).iter().zip(self.weights(u)) {
+                        let d = community[v as usize];
+                        // A pair inside the community once, at its lower node.
+                        if d as usize != c || v >= u {
+                            pairs.push((d, u.min(v), u.max(v), w));
+                        }
+                    }
+                }
+                pairs.sort_unstable_by_key(|&(d, a, b, _)| (d, a, b));
+                for run in pairs.chunk_by(|x, y| x.0 == y.0) {
+                    rows.targets.push(run[0].0);
+                    rows.weights.push(run.iter().fold(0.0, |s, p| s + p.3));
+                }
+                rows.end_row(c as u32);
+            }
+            rows
+        });
+        assemble(self.csr, count, parts)
     }
 
     /// Nodes in the view: every node of the export.
@@ -249,23 +288,55 @@ fn rows(layouts: &[Layout<'_>], range: Range<usize>) -> Rows {
         }
         // By neighbour, then id. The stable sort merges the runs, which are sorted already.
         rels.sort_by_key(|&(v, rel, _)| (v, rel));
-        let start = rows.targets.len();
         for run in rels.chunk_by(|a, b| a.0 == b.0) {
             rows.targets.push(run[0].0);
             rows.weights.push(run.iter().fold(0.0, |s, r| s + r.2));
         }
+        rows.end_row(u);
+    }
+    rows
+}
+
+impl Rows {
+    /// Ends row `u`, whose entries were pushed since the last row ended: its end, its
+    /// strength and its weight to itself and higher neighbours, each added in entry order.
+    fn end_row(&mut self, u: u32) {
+        let start = self.ends.last().copied().unwrap_or(0);
         let (mut strength, mut upper) = (0.0, 0.0);
-        for (&v, &w) in rows.targets[start..].iter().zip(&rows.weights[start..]) {
+        for (&v, &w) in self.targets[start..].iter().zip(&self.weights[start..]) {
             strength += if v == u { 2.0 * w } else { w };
             if v >= u {
                 upper += w;
             }
         }
-        rows.ends.push(rows.targets.len());
-        rows.strengths.push(strength);
-        rows.upper.push(upper);
+        self.ends.push(self.targets.len());
+        self.strengths.push(strength);
+        self.upper.push(upper);
     }
-    rows
+}
+
+/// The graph of `n` rows built in `parts`, in node order, for export `csr`.
+fn assemble(csr: u64, n: usize, parts: Vec<Rows>) -> UndirectedGraph {
+    let entries = parts.iter().map(|p| p.targets.len()).sum();
+    let mut g = UndirectedGraph {
+        csr,
+        offsets: Vec::with_capacity(n + 1),
+        targets: Vec::with_capacity(entries),
+        weights: Vec::with_capacity(entries),
+        strengths: Vec::with_capacity(n),
+        total: 0.0,
+    };
+    g.offsets.push(0);
+    // In node order, so the total is the same however the nodes were split.
+    for p in parts {
+        let base = g.targets.len();
+        g.offsets.extend(p.ends.iter().map(|e| base + e));
+        g.targets.extend_from_slice(&p.targets);
+        g.weights.extend_from_slice(&p.weights);
+        g.strengths.extend_from_slice(&p.strengths);
+        g.total = p.upper.iter().fold(g.total, |s, w| s + w);
+    }
+    g
 }
 
 /// `types` ascending, without repeats.
@@ -377,11 +448,17 @@ impl CommunityWeights {
     ///   2^53, the exact value rounded once.
     /// * If m is 0, every community has 0.
     pub fn modularity(&self) -> Vec<f64> {
+        self.modularity_at(1.0)
+    }
+
+    /// [`modularity`](Self::modularity) at resolution `gamma`: L_C / m - gamma (d_C / 2m)^2,
+    /// computed as (4 m L_C - gamma d_C^2) / (4 m^2). At 1 it is the same, bit for bit.
+    pub fn modularity_at(&self, gamma: f64) -> Vec<f64> {
         let m = self.total;
         self.internal
             .iter()
             .zip(&self.strength)
-            .map(|(&l, &d)| if m == 0.0 { 0.0 } else { (4.0 * m * l - d * d) / (4.0 * m * m) })
+            .map(|(&l, &d)| if m == 0.0 { 0.0 } else { (4.0 * m * l - gamma * (d * d)) / (4.0 * m * m) })
             .collect()
     }
 

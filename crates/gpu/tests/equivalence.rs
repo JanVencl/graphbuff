@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use graphbuff_core::{
-    Bits, CpuKernels, Csr, Direction, GraphStore, Hop, Kernels, MemoryGraph, NodeId, UndirectedGraph, VectorRows,
-    VectorSimilarity, color_classes,
+    Bits, CpuKernels, Csr, Direction, GraphStore, Hop, Kernels, LouvainSettings, MemoryGraph, NodeId, UndirectedGraph,
+    VectorRows, VectorSimilarity, color_classes, dense_communities, louvain,
 };
 use graphbuff_gpu::WgpuKernels;
 
@@ -141,6 +141,25 @@ fn compare_graph_kernels(cpu: &CpuKernels, gpu: &WgpuKernels, csr: &Csr, rng: &m
             let cb = gpu.label_propagation_step(&view, &classes, &mut b);
             assert_eq!((ca, &a), (cb, &b), "label_propagation_step {step} {types:?}");
         }
+        let settings = LouvainSettings::default();
+        let (mut a, mut b): (Vec<u32>, Vec<u32>) = ((0..n as u32).collect(), (0..n as u32).collect());
+        let ma = cpu.louvain_local_moving(&view, &mut a, &settings, &|| Ok(())).unwrap();
+        let mb = gpu.louvain_local_moving(&view, &mut b, &settings, &|| Ok(())).unwrap();
+        assert_eq!((&a, ma.passes, ma.moves), (&b, mb.passes, mb.moves), "louvain_local_moving {types:?}");
+        assert_eq!((ma.gain.to_bits(), ma.modularity.to_bits()), (mb.gain.to_bits(), mb.modularity.to_bits()));
+        dense_communities(&mut a);
+        let (ga, gb) = (cpu.aggregate_communities(&view, &a), gpu.aggregate_communities(&view, &a));
+        assert_eq!(ga.node_count(), gb.node_count(), "aggregate_communities {types:?}");
+        for c in 0..ga.node_count() as u32 {
+            assert_eq!(ga.neighbors(c), gb.neighbors(c), "aggregate_communities {types:?}");
+            let bits = |g: &UndirectedGraph| g.weights(c).iter().map(|w| w.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&ga), bits(&gb), "aggregate_communities {types:?}");
+        }
+        let start: Vec<u32> = (0..n as u32).collect();
+        let ra = louvain(cpu, &view, &start, &settings, &|| Ok(())).unwrap();
+        let rb = louvain(gpu, &view, &start, &settings, &|| Ok(())).unwrap();
+        assert_eq!(ra.levels, rb.levels, "louvain {types:?}");
+        assert_eq!(ra.modularity().to_bits(), rb.modularity().to_bits(), "louvain {types:?}");
     }
 }
 
