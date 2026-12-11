@@ -327,4 +327,58 @@ mod tests {
         assert!(worsts.windows(2).all(|w| w[1] < w[0]), "{worsts:?}");
         assert!(worsts[3] < 0.01, "{worsts:?}");
     }
+
+    /// A hash of a codebook's centroids, weights and cutoffs, bit for bit.
+    fn codebook_hash(book: &Codebook) -> u64 {
+        let mut h = crate::hnsw::file::Hash::new();
+        for x in book.centroids.iter().chain(&book.weights).chain(&book.cutoffs) {
+            h.word(u64::from(x.to_bits()));
+        }
+        h.finish((book.centroids.len() + book.weights.len() + book.cutoffs.len()) as u64)
+    }
+
+    /// `n` directions of `d` dimensions around `clusters` random ones, from `seed`.
+    fn generated(n: usize, d: usize, clusters: usize, seed: u64) -> Vec<f32> {
+        let mut rng = SplitMix64::new(seed);
+        let mut uniform = || (rng.next_u64() >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0;
+        let centers: Vec<f32> = (0..clusters * d).map(|_| uniform()).collect();
+        let mut units = Vec::with_capacity(n * d);
+        for i in 0..n {
+            let c = &centers[(i * 7 % clusters) * d..(i * 7 % clusters + 1) * d];
+            let mut v: Vec<f32> = c.iter().map(|x| x + 0.3 * uniform()).collect();
+            normalize(&mut v);
+            units.extend(v);
+        }
+        units
+    }
+
+    /// Trained codebooks stay the same bit for bit: a saved index's codes depend on them.
+    #[test]
+    fn trained_codebooks_are_fixed() {
+        let cases: [(usize, usize, usize, usize, u8, u64); 5] = [
+            // Sampled: more vectors than k-means sees.
+            (6000, 16, 64, 12, 2, 0x67DC_719D_3577_3824),
+            // All the vectors, with more centroids than clusters (empty cells).
+            (900, 8, 100, 5, 4, 0x0AD7_B093_A985_32BA),
+            // Fewer distinct vectors than centroids.
+            (300, 4, 50, 3, 1, 0x0C80_D535_413C_D75E),
+            // Lloyd rounds that leave cells empty.
+            (400, 2, 100, 7, 2, 0xAA8D_243F_32C0_9E6B),
+            // Odd dimension, eight bits.
+            (2500, 13, 37, 9, 8, 0x1A2E_C8EC_589F_1B48),
+        ];
+        let mut got = Vec::new();
+        for (n, d, count, clusters, bits, _) in cases {
+            let mut units = generated(n, d, clusters, n as u64 ^ d as u64);
+            if n == 300 {
+                // Only ten distinct vectors.
+                for i in 10..n {
+                    units.copy_within((i % 10) * d..(i % 10 + 1) * d, i * d);
+                }
+            }
+            got.push(codebook_hash(&Codebook::train(&units, d, count, bits, &|| Ok(())).unwrap()));
+        }
+        let want: Vec<u64> = cases.iter().map(|c| c.5).collect();
+        assert_eq!(got.iter().map(|h| format!("{h:#018X}")).collect::<Vec<_>>(), want.iter().map(|h| format!("{h:#018X}")).collect::<Vec<_>>());
+    }
 }
