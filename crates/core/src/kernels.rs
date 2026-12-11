@@ -842,6 +842,11 @@ pub trait Kernels: Send + Sync {
     /// the lower index.
     fn k1_coloring(&self, graph: &UndirectedGraph, seed: u64) -> Vec<u32>;
 
+    /// The core value of each node of `graph` with self-loops ignored: the largest `k` such
+    /// that the node is in the k-core, the largest subgraph in which every node has at
+    /// least `k` neighbours. A node without neighbours has 0.
+    fn k_core(&self, graph: &UndirectedGraph) -> Vec<u32>;
+
     /// Per row of `rows`: the dot product with `query` (cosine; `query` of unit length) or
     /// the squared distance to it (euclidean). Approximate within
     /// [`VectorScores::error_bound`]; callers needing exact scores re-score the rows near
@@ -1377,14 +1382,63 @@ impl Kernels for CpuKernels {
         }
         color
     }
+    fn k_core(&self, graph: &UndirectedGraph) -> Vec<u32> {
+        // Batagelj–Zaversnik bucket peeling: take nodes in order of current degree, and
+        // lower each neighbour of a higher degree by one, moving it down one bucket (never
+        // the node itself through a self-loop). A node's degree when it is taken is its core
+        // value.
+        let n = graph.node_count();
+        let mut degree: Vec<u32> =
+            self.split(n, |r| r.map(|i| simple_degree(graph, i as u32)).collect::<Vec<_>>()).concat();
+        let max = degree.iter().copied().max().unwrap_or(0) as usize;
+        // `bin[d]`: where the nodes of degree `d` start in `vert`, which holds the nodes by
+        // degree; `pos[v]`: where node `v` is in `vert`.
+        let mut bin = vec![0u32; max + 1];
+        for &d in &degree {
+            bin[d as usize] += 1;
+        }
+        let mut start = 0;
+        for b in &mut bin {
+            (*b, start) = (start, start + *b);
+        }
+        let (mut vert, mut pos) = (vec![0u32; n], vec![0u32; n]);
+        for v in 0..n {
+            let b = &mut bin[degree[v] as usize];
+            (pos[v], vert[*b as usize]) = (*b, v as u32);
+            *b += 1;
+        }
+        bin.copy_within(..max, 1);
+        bin[0] = 0;
+        for i in 0..n {
+            let v = vert[i];
+            for &u in graph.neighbors(v) {
+                let du = degree[u as usize];
+                if du > degree[v as usize] {
+                    // Swap `u` with the first node of its bucket, then start the bucket one
+                    // later: `u` is now at the end of the bucket below.
+                    let (pu, pw) = (pos[u as usize], bin[du as usize]);
+                    let w = vert[pw as usize];
+                    (vert[pu as usize], vert[pw as usize]) = (w, u);
+                    (pos[w as usize], pos[u as usize]) = (pu, pw);
+                    bin[du as usize] += 1;
+                    degree[u as usize] = du - 1;
+                }
+            }
+        }
+        degree
+    }
+}
+
+/// The number of neighbours of node `i` in `graph`, a self-loop not counted.
+fn simple_degree(graph: &UndirectedGraph, i: u32) -> u32 {
+    let nb = graph.neighbors(i);
+    (nb.len() - usize::from(nb.binary_search(&i).is_ok())) as u32
 }
 
 /// The priority of node `i` in [`Kernels::k1_coloring`], given its draw, as one number
 /// (higher first): its degree without a self-loop, then the draw, then the lower index.
 fn coloring_priority(graph: &UndirectedGraph, i: u32, draw: u64) -> u128 {
-    let nb = graph.neighbors(i);
-    let degree = nb.len() - usize::from(nb.binary_search(&i).is_ok());
-    ((degree as u128) << 96) | (u128::from(draw) << 32) | u128::from(!i)
+    (u128::from(simple_degree(graph, i)) << 96) | (u128::from(draw) << 32) | u128::from(!i)
 }
 
 impl CpuKernels {
@@ -1730,8 +1784,55 @@ mod tests {
             for seed in [0, u64::MAX] {
                 out.push((format!("k1_coloring {names:?}, seed {seed}"), wide(cpu.k1_coloring(&view, seed))));
             }
+            out.push((format!("k_core {names:?}"), wide(cpu.k_core(&view))));
         }
         out
+    }
+
+    /// Core values by peeling, one node at a time: a node of the smallest degree left goes,
+    /// with its core value the largest of those degrees so far.
+    fn peeled_cores(view: &UndirectedGraph) -> Vec<u32> {
+        let n = view.node_count();
+        let mut degree: Vec<usize> =
+            (0..n as u32).map(|i| view.neighbors(i).iter().filter(|&&j| j != i).count()).collect();
+        let mut left: BTreeSet<(usize, u32)> = (0..n as u32).map(|i| (degree[i as usize], i)).collect();
+        let (mut core, mut k) = (vec![0u32; n], 0);
+        while let Some((d, v)) = left.pop_first() {
+            k = k.max(d as u32);
+            core[v as usize] = k;
+            degree[v as usize] = usize::MAX;
+            for &u in view.neighbors(v) {
+                let du = &mut degree[u as usize];
+                if u != v && *du != usize::MAX {
+                    left.remove(&(*du, u));
+                    *du -= 1;
+                    left.insert((*du, u));
+                }
+            }
+        }
+        core
+    }
+
+    #[test]
+    fn k_core_is_the_peeling_order() {
+        let mut rng = SplitMix64::new(0xC0BE);
+        for (nodes, rels) in [(0, 0), (1, 3), (40, 150), (500, 400), (3_000, 30_000), (20_000, 25_000)] {
+            let g = random_graph(&mut rng, nodes, rels);
+            let csr = Csr::build(&g).unwrap();
+            for names in [&[][..], &["A", "C"]] {
+                let types = csr.type_ids(&names.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+                let cpu = CpuKernels::new();
+                let view = UndirectedGraph::build(&csr, &types, None, &cpu);
+                let core = cpu.k_core(&view);
+                assert!(core == peeled_cores(&view), "{nodes} nodes, {rels} relationships of {names:?}");
+                // Each node has at least its core value of neighbours with at least as high a one.
+                for i in 0..view.node_count() as u32 {
+                    let c = core[i as usize];
+                    let up = view.neighbors(i).iter().filter(|&&j| j != i && core[j as usize] >= c).count();
+                    assert!(up >= c as usize, "node {i}: core {c}, {up} neighbours as high");
+                }
+            }
+        }
     }
 
     #[test]

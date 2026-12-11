@@ -247,6 +247,30 @@ fn coloring_is_the_same_on_any_number_of_threads() {
 }
 
 #[test]
+fn core_values_are_the_same_on_any_number_of_threads() {
+    let f = fixture();
+    for types in [vec![], vec!["A".to_string()], vec!["B".to_string()]] {
+        let ids = f.csr.type_ids(&types);
+        let one = CpuKernels::with_threads(1);
+        let view = UndirectedGraph::build(&f.csr, &ids, None, &one);
+        let want = one.k_core(&view);
+        for threads in [2, 3, 4, 8] {
+            let k = CpuKernels::with_threads(threads);
+            let got = k.k_core(&UndirectedGraph::build(&f.csr, &ids, None, &k));
+            assert!(got == want, "{types:?}: {threads} threads and one differ");
+        }
+        // A node with core value c has at least c neighbours with c or more, and fewer than
+        // c + 1 with c + 1 or more.
+        for i in 0..view.node_count() as u32 {
+            let c = want[i as usize];
+            let at_least = |k: u32| view.neighbors(i).iter().filter(|&&j| j != i && want[j as usize] >= k).count();
+            assert!(at_least(c) >= c as usize && at_least(c + 1) <= c as usize, "{types:?}: node {i}, core {c}");
+        }
+        assert!(want.iter().max() > Some(&1), "{types:?}");
+    }
+}
+
+#[test]
 fn bfs_matches_variable_length_reach() {
     let f = fixture();
     let k = CpuKernels::new();

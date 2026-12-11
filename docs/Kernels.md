@@ -71,6 +71,7 @@ the call; a null value counts as left out.
 | `algo.triangleCount(config)` | `node, triangleCount` | as an undirected simple graph |
 | `algo.localClusteringCoefficient(config)` | `node, localClusteringCoefficient` | `2T / (d(d-1))` as an undirected simple graph; 0 where `d < 2`, below |
 | `algo.k1coloring(config)` | `node, color` | distance-1 colouring as an undirected simple graph: colours 0, 1, 2, … that no two neighbours share; `randomSeed` (0), below |
+| `algo.kcore(config)` | `node, coreValue` | core value as an undirected simple graph: the largest `k` with the node in the k-core, below |
 | `algo.modularity(config)` | `communityId, modularity` | each community's share of the modularity of the communities in `communityProperty` (required); `relationshipWeightProperty` (none: weight 1), below |
 | `algo.conductance(config)` | `community, conductance` | each community's conductance; `communityProperty` (required), `relationshipWeightProperty` (none: weight 1), below |
 | `algo.bfs(sourceNode, config)` | `node, depth` | from a node or a list (those outside `nodeLabels` left out); `maxDepth` (-1 = none); nearest first |
@@ -86,6 +87,22 @@ the highest degree. Nodes with more neighbours (a self-loop does not count) come
 then those with a higher draw from a generator seeded with `randomSeed` (any integer; one
 draw per node in id order), then those with a smaller id. The same graph and seed give the
 same colouring; another seed can give another one. A node without neighbours has colour 0.
+
+`algo.kcore` yields each node's core value, an integer:
+
+* The k-core is the largest subgraph in which every node has at least `k` neighbours. A
+  node's core value is the largest `k` such that it is in the k-core. The largest core
+  value is the graph's degeneracy.
+* Neighbours are counted in the simple undirected graph of the chosen nodes and types:
+  direction is ignored (`orientation` is accepted and ignored), parallel relationships and
+  the two directions between a pair count once, and self-loops do not count.
+* A node without neighbours has 0, a node of a tree 1, a node of a cycle 2, and a node of
+  a complete graph on `n` nodes `n - 1`.
+* Nodes are peeled in order of degree (Batagelj–Zaversnik, linear in nodes and
+  relationships). The core values are unique, so the result does not depend on the order
+  or on the number of threads; it runs on the CPU with the GPU backend too.
+* Names and columns follow Neo4j GDS's `gds.kcore.stream`, with `node` for `nodeId`;
+  GDS yields `coreValue` as a float, this procedure as an integer.
 
 `algo.triangleCount` and `algo.localClusteringCoefficient` count on the simple undirected
 graph of the chosen nodes and types: direction is ignored (`orientation` is accepted and
@@ -178,10 +195,10 @@ cargo run --release -p graphbuff-server --features gpu   # with gpu = true in [q
 `EXPLAIN` then shows `(wgpu; …)`. Walk counts (multi-hop aggregates, `walk` / `propagate`),
 BFS, connected components, triangle counts and, on devices with 64-bit floats, PageRank
 run on the GPU, with the CPU's results exactly (PageRank bit for bit). Filters, aggregates,
-Top-N, expansions, colouring, modularity and conductance stay on the CPU, as do kernels
-reading fewer than 262,144 relationships (`WgpuKernels::with_min_work`) and any the device
-cannot hold; after a device error the backend runs everything on the CPU. On a Radeon
-RX 5700 XT against 4 CPU threads, 13 million relationships
+Top-N, expansions, colouring, core values, modularity and conductance stay on the CPU, as
+do kernels reading fewer than 262,144 relationships (`WgpuKernels::with_min_work`) and any
+the device cannot hold; after a device error the backend runs everything on the CPU. On a
+Radeon RX 5700 XT against 4 CPU threads, 13 million relationships
 (`cargo run --release -p graphbuff --features gpu --example gpubench`):
 three-hop walk counts 180 → 19 ms, BFS 510 → 21 ms, PageRank (20 iterations)
 1,293 → 557 ms, Cypher's two-hop `count(*)` 154 → 31 ms.

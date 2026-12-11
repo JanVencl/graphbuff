@@ -105,6 +105,7 @@ fn main() -> Result<()> {
             "algo.localClusteringCoefficient",
             "CALL algo.localClusteringCoefficient() YIELD localClusteringCoefficient RETURN avg(localClusteringCoefficient)",
         ),
+        ("algo.kcore", "CALL algo.kcore() YIELD coreValue RETURN max(coreValue)"),
     ] {
         let mut outs = Vec::new();
         let mut times = Vec::new();

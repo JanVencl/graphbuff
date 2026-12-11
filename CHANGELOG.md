@@ -46,6 +46,14 @@ the same notes.
   once, self-loops not at all. Takes `nodeLabels` and `relationshipTypes`; on the GPU
   backend the triangles are counted there, with the same result. See
   [Graph algorithms](docs/Kernels.md#graph-algorithms).
+- `algo.kcore` (`node, coreValue`): per node the largest `k` such that it is in the
+  k-core, the largest subgraph in which every node has at least `k` neighbours; 0 for a
+  node without neighbours. Neighbours are counted in the simple undirected graph, as for
+  `algo.triangleCount`: direction is ignored, parallel and two-way relationships count
+  once, self-loops not at all. `coreValue` is an integer (Neo4j GDS yields a float). Takes
+  `nodeLabels` and `relationshipTypes`. In Rust: `Kernels::k_core` over an
+  `UndirectedGraph`, by bucket peeling in linear time, on the CPU with the GPU backend
+  too. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
 
 ### Changed
 
