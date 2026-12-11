@@ -4,6 +4,7 @@
 //!   ([`Kernels::louvain_local_moving`]), then collapses the communities into the nodes of
 //!   the next level's graph ([`Kernels::aggregate_communities`]).
 //! * [`LouvainSettings`]: resolution, tolerance and the pass and level limits.
+//! * [`Levels`]: the communities and modularity of each level.
 //! * [`dense_communities`]: renumbers communities 0, 1, 2, … in order of their first node.
 //! * Every step runs in a fixed order, so results are the same on every run and on any
 //!   number of threads.
@@ -44,9 +45,9 @@ pub struct LocalMoving {
     pub modularity: f64,
 }
 
-/// The result of [`louvain`].
+/// The result of [`louvain`] and [`leiden`](crate::leiden()).
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Louvain {
+pub struct Levels {
     /// Per level, per node of the input graph: its community, 0, 1, 2, … in the order of
     /// each community's smallest node index. The last level is the result.
     pub levels: Vec<Vec<u32>>,
@@ -54,7 +55,7 @@ pub struct Louvain {
     pub modularities: Vec<f64>,
 }
 
-impl Louvain {
+impl Levels {
     /// The communities of the last level.
     pub fn communities(&self) -> &[u32] {
         self.levels.last().map_or(&[], Vec::as_slice)
@@ -85,31 +86,77 @@ pub fn louvain(
     start: &[u32],
     settings: &LouvainSettings,
     interrupt: &dyn Fn() -> Result<()>,
-) -> Result<Louvain> {
+) -> Result<Levels> {
+    levels(kernels, graph, start, settings, None, interrupt)
+}
+
+/// A level's split of its local moving communities, for [`levels`]: called with the
+/// level's graph, its communities after local moving and the level's number, it returns
+/// the level's communities (per node, a node index standing for its community, each
+/// inside one local moving community) and their modularity.
+pub(crate) type Refine<'a> = &'a dyn Fn(&UndirectedGraph, &[u32], u32) -> Result<(Vec<u32>, f64)>;
+
+/// The levels of [`louvain`], or of [`leiden`](crate::leiden()) with `refine`.
+///
+/// * A level runs [`Kernels::louvain_local_moving`] from its start. Its communities are
+///   those of local moving, or with `refine` those `refine` returns.
+/// * A level whose communities leave every node of its graph alone changes nothing: the
+///   run stops, and the level is kept only if it is the first.
+/// * Otherwise its communities become the nodes of the next level's graph
+///   ([`Kernels::aggregate_communities`]), up to `max_levels` levels. The next level
+///   starts with the nodes of one local moving community together.
+pub(crate) fn levels(
+    kernels: &dyn Kernels,
+    graph: &UndirectedGraph,
+    start: &[u32],
+    settings: &LouvainSettings,
+    refine: Option<Refine<'_>>,
+    interrupt: &dyn Fn() -> Result<()>,
+) -> Result<Levels> {
     let n = graph.node_count();
     assert_eq!(start.len(), n, "one start community per node");
     assert!(start.iter().all(|&c| (c as usize) < n), "start communities are node indexes");
     // Per node of `graph`, its node in the current level's graph.
     let mut node: Vec<u32> = (0..n as u32).collect();
     let mut aggregated: Option<UndirectedGraph> = None;
-    let mut out = Louvain::default();
+    let mut next_start = start.to_vec();
+    let mut out = Levels::default();
     for level in 0..settings.max_levels.max(1) {
         let g = aggregated.as_ref().unwrap_or(graph);
-        let mut community = if level == 0 { start.to_vec() } else { (0..g.node_count() as u32).collect() };
+        let mut community = std::mem::take(&mut next_start);
         let moved = kernels.louvain_local_moving(g, &mut community, settings, interrupt)?;
         interrupt()?;
-        let merged = dense_communities(&mut community) < g.node_count();
+        let (mut part, modularity) = match refine {
+            None => (community.clone(), moved.modularity),
+            Some(refine) => {
+                let r = refine(g, &community, level)?;
+                interrupt()?;
+                r
+            }
+        };
+        let count = dense_communities(&mut part);
+        let merged = count < g.node_count();
         if level == 0 || merged {
             for x in &mut node {
-                *x = community[*x as usize];
+                *x = part[*x as usize];
             }
             out.levels.push(node.clone());
-            out.modularities.push(moved.modularity);
+            out.modularities.push(modularity);
         }
         if !merged || level + 1 >= settings.max_levels {
             break;
         }
-        let next = kernels.aggregate_communities(g, &community);
+        // Per node of the next graph, the first of them in its local moving community.
+        let mut first = vec![u32::MAX; g.node_count()];
+        next_start = vec![0; count];
+        for (&c, &p) in part.iter().zip(&community) {
+            let f = &mut first[p as usize];
+            if *f == u32::MAX {
+                *f = c;
+            }
+            next_start[c as usize] = *f;
+        }
+        let next = kernels.aggregate_communities(g, &part);
         aggregated = Some(next);
         interrupt()?;
     }
@@ -223,10 +270,16 @@ pub(crate) fn local_moving(
             }
         }
     }
-    let ids: Vec<Option<u64>> = community.iter().map(|&c| Some(u64::from(c))).collect();
-    let weights = CommunityWeights::build(graph, &ids, cpu);
-    out.modularity = weights.modularity_at(settings.gamma).iter().fold(0.0, |s, q| s + q);
+    out.modularity = modularity(cpu, graph, community, settings.gamma);
     Ok(out)
+}
+
+/// The modularity of `community` (per node, a number standing for its community) on
+/// `graph` at resolution `gamma`: the sum of [`CommunityWeights::modularity_at`], by
+/// ascending community.
+pub(crate) fn modularity(cpu: &CpuKernels, graph: &UndirectedGraph, community: &[u32], gamma: f64) -> f64 {
+    let ids: Vec<Option<u64>> = community.iter().map(|&c| Some(u64::from(c))).collect();
+    CommunityWeights::build(graph, &ids, cpu).modularity_at(gamma).iter().fold(0.0, |s, q| s + q)
 }
 
 #[cfg(test)]

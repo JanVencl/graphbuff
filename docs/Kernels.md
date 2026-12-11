@@ -75,6 +75,7 @@ the call; a null value counts as left out.
 | `algo.kcore(config)` | `node, coreValue` | core value as an undirected simple graph: the largest `k` with the node in the k-core, below |
 | `algo.labelPropagation(config)` | `node, communityId` | label propagation communities as an undirected weighted graph; `relationshipWeightProperty` (none: weight 1), `seedProperty` (none), `maxIterations` (10), `consecutiveIds` (false), below |
 | `algo.louvain(config)` | `node, communityId, intermediateCommunityIds` | Louvain communities as an undirected weighted graph; `relationshipWeightProperty` (none: weight 1), `seedProperty` (none), `maxLevels` (10), `maxIterations` (10), `tolerance` (0.0001), `gamma` (1.0), `includeIntermediateCommunities` (false), `consecutiveIds` (false), below |
+| `algo.leiden(config)` | `node, communityId, intermediateCommunityIds` | Leiden communities, each connected, as an undirected weighted graph; the settings of `algo.louvain` with `theta` (0.01) and `randomSeed` (0), below |
 | `algo.modularity(config)` | `communityId, modularity` | each community's share of the modularity of the communities in `communityProperty` (required); `relationshipWeightProperty` (none: weight 1), below |
 | `algo.conductance(config)` | `community, conductance` | each community's conductance; `communityProperty` (required), `relationshipWeightProperty` (none: weight 1), below |
 | `algo.bfs(sourceNode, config)` | `node, depth` | from a node or a list (those outside `nodeLabels` left out); `maxDepth` (-1 = none); nearest first |
@@ -202,6 +203,55 @@ same colouring; another seed can give another one. A node without neighbours has
   result is the same on every run; ids are the smallest node ids, and a seed value is not
   kept as the community id; `gamma` is taken; and `minCommunitySize` is not.
 
+`algo.leiden` finds communities by the Leiden method (Traag, Waltman and van Eck, 2019),
+deterministically for a given `randomSeed`. It is Louvain with a refinement phase, so
+every community is connected:
+
+* Graph, weights, modularity, `gamma` and the start (`seedProperty`) are those of
+  `algo.louvain`. `algo.modularity` on the result gives Leiden's modularity at `gamma` 1.
+* Each level has three phases:
+  * Local moving: as in `algo.louvain`, with the same gain, tie rule, `tolerance` and
+    `maxIterations`.
+  * Refinement: inside each community from local moving, every node starts as a refined
+    community of its own. Nodes are visited in node-id order. A node is considered only
+    while it is still alone and well connected to its community S: its weight to the rest
+    of S is at least `gamma * k * (d_S - k) / 2m` (`k` its weighted degree, `d_S` that of
+    S). It may join a refined community R of S that it has relationship weight to, that is
+    well connected to S by the same test (R's weight to the rest of S, R's weighted
+    degree), and whose gain `k_R - d_R * gamma * k / 2m` (as in local moving) is at least
+    0. Staying alone gains 0.
+  * Aggregation: each refined community becomes one node of the next level's graph, as in
+    `algo.louvain`. The next level starts with the refined communities of one local moving
+    community together.
+* Randomness: the node draws among staying and its candidates, with probability
+  proportional to `exp(gain / theta)`, the gain in weight units as above. Smaller `theta`
+  (a positive number) is closer to always taking the largest gain; larger is closer to a
+  uniform draw among gains of at least 0. When every gain is 0, staying alone is as likely
+  as any candidate. Level `l` draws from SplitMix64 seeded with `randomSeed + l` (one
+  number per draw, nodes in order), and the probabilities are added in a fixed order:
+  staying, then the candidates by refined community.
+* A level's communities are its refined communities. Levels stop after one whose
+  refinement leaves every node of its graph alone (it is not kept, unless it is the first)
+  or after `maxLevels`.
+* Connectivity: a node joins only a refined community it has relationship weight to, and
+  the next level joins only refined communities with weight between them, so every
+  community, at every level, is connected (over relationships of weight above 0). On a
+  graph where Louvain moves a bridge out of a community and leaves the rest in two
+  unconnected parts, Leiden keeps the parts apart. Nodes without relationships stay alone,
+  even when seeded together.
+* `communityId`, `consecutiveIds` and `intermediateCommunityIds` are those of
+  `algo.louvain`; the intermediate entries are each level's refined communities.
+* `randomSeed`, an integer from 0 up, defaults to 0, so repeated calls give the same
+  result. Sums run in a fixed order, so the result is the same on any number of threads.
+* One kernel call per level for local moving, one for refinement and one for aggregation,
+  on the CPU with the GPU backend too; the call can be cancelled or time out between them
+  and between passes.
+* Names and columns follow Neo4j GDS's `gds.leiden.stream`, with `node` for `nodeId`.
+  Unlike GDS: `randomSeed` defaults to 0 rather than a random seed; local moving visits the
+  nodes in a fixed order; ids are the smallest node ids, and a seed value is not kept as
+  the community id; and `minCommunitySize` is not taken. Only modularity is optimized (no
+  CPM).
+
 `algo.triangleCount` and `algo.localClusteringCoefficient` count on the simple undirected
 graph of the chosen nodes and types: direction is ignored (`orientation` is accepted and
 ignored), parallel relationships and the two directions between a pair count once, and
@@ -294,7 +344,7 @@ cargo run --release -p graphbuff-server --features gpu   # with gpu = true in [q
 BFS, weakly connected components, triangle counts and, on devices with 64-bit floats,
 PageRank run on the GPU, with the CPU's results exactly (PageRank bit for bit). Filters,
 aggregates, Top-N, expansions, strongly connected components, colouring, core values,
-label propagation, Louvain, modularity and conductance stay on the CPU, as do kernels
+label propagation, Louvain, Leiden, modularity and conductance stay on the CPU, as do kernels
 reading fewer than 262,144 relationships (`WgpuKernels::with_min_work`) and any the device
 cannot hold; after a device error the backend runs everything on the CPU. On a Radeon RX
 5700 XT against 4 CPU threads, 13 million relationships

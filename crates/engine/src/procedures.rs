@@ -26,7 +26,7 @@
 //!   `db.create.setRelationshipVectorProperty()`;
 //! * graph algorithms: `algo.pageRank`, `algo.wcc`, `algo.scc`, `algo.triangleCount`,
 //!   `algo.localClusteringCoefficient`, `algo.k1coloring`, `algo.kcore`, `algo.bfs`;
-//! * community detection: `algo.labelPropagation`, `algo.louvain`;
+//! * community detection: `algo.labelPropagation`, `algo.louvain`, `algo.leiden`;
 //! * community quality: `algo.modularity`, `algo.conductance`.
 //!
 //! ## Graph algorithms
@@ -44,7 +44,7 @@
 //!     `relationshipWeightProperty` (modularity, conductance), or
 //!     `relationshipWeightProperty`, `seedProperty`, `maxIterations` and `consecutiveIds`
 //!     (label propagation), with `maxLevels`, `tolerance`, `gamma` and
-//!     `includeIntermediateCommunities` (Louvain).
+//!     `includeIntermediateCommunities` (Louvain), and `theta` and `randomSeed` (Leiden).
 //! * Each setting has a type and a default. A value of another type, or an unknown key,
 //!   fails the call; a null value counts as left out.
 //!
@@ -70,8 +70,9 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use graphbuff_core::{
-    Bits, Column, CommunityWeights, CpuKernels, Csr, Direction, Error, GraphStore, Kernels, LouvainSettings, NodeId, Num,
-    RelWeights, Result, UndirectedGraph, Value, color_classes, label_mask, louvain,
+    Bits, Column, CommunityWeights, CpuKernels, Csr, Direction, Error, GraphStore, Kernels, LeidenSettings, Levels,
+    LouvainSettings, NodeId, Num, RelWeights, Result, UndirectedGraph, Value, color_classes, label_mask, leiden,
+    louvain,
 };
 
 /// The rows a procedure returns: one value per output field, in signature order.
@@ -960,23 +961,25 @@ fn seeded_start(ctx: &ProcedureContext<'_>, name: &str, cfg: &AlgoConfig, csr: &
     Ok(start)
 }
 
-fn algo_louvain(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
-    const NAME: &str = "algo.louvain";
-    let cfg = AlgoConfig::parse(
-        NAME,
-        &args[0],
-        &[
-            ("relationshipWeightProperty", ProcedureType::String, Value::Null),
-            ("seedProperty", ProcedureType::String, Value::Null),
-            ("maxLevels", ProcedureType::Integer, Value::Int(10)),
-            ("maxIterations", ProcedureType::Integer, Value::Int(10)),
-            ("tolerance", ProcedureType::Float, Value::Float(0.0001)),
-            ("gamma", ProcedureType::Float, Value::Float(1.0)),
-            ("includeIntermediateCommunities", ProcedureType::Boolean, Value::Bool(false)),
-            ("consecutiveIds", ProcedureType::Boolean, Value::Bool(false)),
-        ],
-    )?;
-    let bad = |m: String| Err(Error::Semantic(format!("{NAME}: {m}")));
+/// The configuration of `algo.louvain` or `algo.leiden` (`name`), with `extra` settings
+/// after `gamma`, read and checked: Louvain's settings and the flags
+/// `includeIntermediateCommunities` and `consecutiveIds`.
+fn louvain_config(name: &str, arg: &Value, extra: &[Setting]) -> Result<(AlgoConfig, LouvainSettings, bool, bool)> {
+    let mut settings = vec![
+        ("relationshipWeightProperty", ProcedureType::String, Value::Null),
+        ("seedProperty", ProcedureType::String, Value::Null),
+        ("maxLevels", ProcedureType::Integer, Value::Int(10)),
+        ("maxIterations", ProcedureType::Integer, Value::Int(10)),
+        ("tolerance", ProcedureType::Float, Value::Float(0.0001)),
+        ("gamma", ProcedureType::Float, Value::Float(1.0)),
+    ];
+    settings.extend_from_slice(extra);
+    settings.extend([
+        ("includeIntermediateCommunities", ProcedureType::Boolean, Value::Bool(false)),
+        ("consecutiveIds", ProcedureType::Boolean, Value::Bool(false)),
+    ]);
+    let cfg = AlgoConfig::parse(name, arg, &settings)?;
+    let bad = |m: String| Err(Error::Semantic(format!("{name}: {m}")));
     let (levels, iterations) = (cfg.int("maxLevels"), cfg.int("maxIterations"));
     let (tolerance, gamma) = (cfg.float("tolerance"), cfg.float("gamma"));
     let (intermediate, consecutive) = (cfg.flag("includeIntermediateCommunities"), cfg.flag("consecutiveIds"));
@@ -1001,12 +1004,24 @@ fn algo_louvain(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureR
         max_iterations: iterations.min(i64::from(u32::MAX)) as u32,
         max_levels: levels.min(i64::from(u32::MAX)) as u32,
     };
+    Ok((cfg, settings, intermediate, consecutive))
+}
+
+/// Runs `algo.louvain` or `algo.leiden` (`name`) with `run` over the weighted view and the
+/// seeded start, and yields `node, communityId, intermediateCommunityIds`.
+fn level_rows(
+    ctx: &ProcedureContext<'_>,
+    name: &str,
+    cfg: &AlgoConfig,
+    (intermediate, consecutive): (bool, bool),
+    run: impl Fn(&dyn Kernels, &UndirectedGraph, &[u32]) -> Result<Levels>,
+) -> Result<ProcedureRows> {
     let csr = ctx.subgraph(&cfg.labels)?;
     ctx.check_interrupt()?;
-    let start = seeded_start(ctx, NAME, &cfg, &csr)?;
-    let view = weighted_view(ctx, NAME, &cfg, &csr)?;
+    let start = seeded_start(ctx, name, cfg, &csr)?;
+    let view = weighted_view(ctx, name, cfg, &csr)?;
     ctx.check_interrupt()?;
-    let result = louvain(&*ctx.kernels(), &view, &start, &settings, &|| ctx.check_interrupt())?;
+    let result = run(&*ctx.kernels(), &view, &start)?;
     let ids = community_ids(&csr, result.communities(), consecutive);
     let levels: Vec<Vec<i64>> =
         if intermediate { result.levels.iter().map(|l| community_ids(&csr, l, false)).collect() } else { Vec::new() };
@@ -1019,6 +1034,32 @@ fn algo_louvain(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureR
             vec![Value::Node(*n), Value::Int(ids[i]), list]
         })
         .collect())
+}
+
+fn algo_louvain(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
+    const NAME: &str = "algo.louvain";
+    let (cfg, settings, intermediate, consecutive) = louvain_config(NAME, &args[0], &[])?;
+    level_rows(ctx, NAME, &cfg, (intermediate, consecutive), |kernels, view, start| {
+        louvain(kernels, view, start, &settings, &|| ctx.check_interrupt())
+    })
+}
+
+fn algo_leiden(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
+    const NAME: &str = "algo.leiden";
+    let extra =
+        [("theta", ProcedureType::Float, Value::Float(0.01)), ("randomSeed", ProcedureType::Integer, Value::Int(0))];
+    let (cfg, louvain, intermediate, consecutive) = louvain_config(NAME, &args[0], &extra)?;
+    let (theta, seed) = (cfg.float("theta"), cfg.int("randomSeed"));
+    if !(theta.is_finite() && theta > 0.0) {
+        return Err(Error::Semantic(format!("{NAME}: `theta` must be a finite number above 0, not {theta}")));
+    }
+    if seed < 0 {
+        return Err(Error::Semantic(format!("{NAME}: `randomSeed` must be at least 0, not {seed}")));
+    }
+    let settings = LeidenSettings { louvain, theta, random_seed: seed as u64 };
+    level_rows(ctx, NAME, &cfg, (intermediate, consecutive), |kernels, view, start| {
+        leiden(kernels, view, start, &settings, &|| ctx.check_interrupt())
+    })
 }
 
 fn algo_modularity(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
@@ -1356,6 +1397,22 @@ fn register_builtins(p: &mut Procedures) {
                  consecutiveIds (false).",
             ),
         algo_louvain,
+    );
+    add(
+        ProcedureSignature::new("algo.leiden", NONE, ["node", "communityId", "intermediateCommunityIds"])
+            .optional("config", config())
+            .description(
+                "Leiden communities, as an undirected weighted graph: each level moves nodes as algo.louvain \
+                 does, then splits each community into refined ones (nodes in node-id order, while alone and \
+                 well connected, join a well-connected refined community of their community with gain at \
+                 least 0, drawn with probability exp(gain / theta)), then the refined communities become the \
+                 nodes of the next level, starting together by community, until a level merges nothing. \
+                 Every community is connected. communityId and intermediateCommunityIds as for algo.louvain. \
+                 Config: nodeLabels, relationshipTypes, relationshipWeightProperty, seedProperty, maxLevels \
+                 (10), maxIterations (10), tolerance (0.0001), gamma (1.0), theta (0.01), randomSeed (0), \
+                 includeIntermediateCommunities (false), consecutiveIds (false).",
+            ),
+        algo_leiden,
     );
     add(
         ProcedureSignature::new("algo.modularity", NONE, ["communityId", "modularity"])

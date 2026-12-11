@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use graphbuff::{
-    Aggregates, CmpOp, Column, CpuKernels, Csr, Database, Direction, GraphStore, Kernels, LouvainSettings, Mask,
-    MemoryGraph, NodeId, ResultValue, UndirectedGraph, Value, color_classes, dense_communities, label_mask, louvain,
+    Aggregates, CmpOp, Column, CpuKernels, Csr, Database, Direction, GraphStore, Kernels, LeidenSettings,
+    LouvainSettings, Mask, MemoryGraph, NodeId, ResultValue, UndirectedGraph, Value, color_classes, dense_communities,
+    label_mask, leiden, louvain,
 };
 
 const NODES: usize = 20_000;
@@ -420,6 +421,47 @@ fn louvain_is_the_same_on_any_number_of_threads() {
         let modularity = f64::from_bits(*q.last().unwrap());
         let what = format!("{types:?}: {} communities, modularity {modularity}", communities.len());
         assert!(levels.len() > 1 && communities.len() > 1 && modularity > 0.3, "{what}");
+    }
+}
+
+#[test]
+fn leiden_is_the_same_on_any_number_of_threads() {
+    let f = fixture();
+    let n = f.csr.node_count();
+    let start: Vec<u32> = (0..n as u32).collect();
+    for types in [vec![], vec!["A".to_string()], vec!["B".to_string()]] {
+        let ids = f.csr.type_ids(&types);
+        // The levels and their modularities as bits, and the first level's refinement.
+        let run = |k: &CpuKernels| {
+            let view = UndirectedGraph::build(&f.csr, &ids, None, k);
+            let settings = LeidenSettings { theta: 0.2, random_seed: 11, ..LeidenSettings::default() };
+            let r = leiden::leiden(k, &view, &start, &settings, &|| Ok(())).unwrap();
+            let mut community = start.clone();
+            k.louvain_local_moving(&view, &mut community, &settings.louvain, &|| Ok(())).unwrap();
+            let refined = k.leiden_refinement(&view, &community, &settings, 4);
+            let q: Vec<u64> = r.modularities.iter().map(|q| q.to_bits()).collect();
+            (r.levels, q, refined.refined, refined.merges, refined.modularity.to_bits())
+        };
+        let want = run(&CpuKernels::with_threads(1));
+        for threads in [2, 3, 4, 8] {
+            assert!(run(&CpuKernels::with_threads(threads)) == want, "{types:?}: {threads} threads and one differ");
+        }
+        // Each level joins whole communities of the one before.
+        let (levels, q, _, merges, _) = &want;
+        for l in 1..levels.len() {
+            let mut joined: BTreeMap<u32, u32> = BTreeMap::new();
+            for i in 0..n {
+                assert_eq!(
+                    *joined.entry(levels[l - 1][i]).or_insert(levels[l][i]),
+                    levels[l][i],
+                    "{types:?}: level {l}"
+                );
+            }
+        }
+        let communities: BTreeSet<u32> = levels.last().unwrap().iter().copied().collect();
+        let modularity = f64::from_bits(*q.last().unwrap());
+        let what = format!("{types:?}: {} communities, modularity {modularity}, {merges} merges", communities.len());
+        assert!(levels.len() > 1 && communities.len() > 1 && modularity > 0.3 && *merges > 0, "{what}");
     }
 }
 

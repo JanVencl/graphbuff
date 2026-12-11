@@ -92,6 +92,18 @@ the same notes.
   `Kernels::louvain_local_moving` (one level's passes) and
   `Kernels::aggregate_communities`, with `louvain::louvain` running the levels, on the
   CPU with the GPU backend too. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
+- `algo.leiden` (`node, communityId, intermediateCommunityIds`): communities by the Leiden
+  method, every one connected. Each level runs `algo.louvain`'s local moving, then refines
+  each community: nodes in order, while alone and well connected to it, join a
+  well-connected refined community of it with gain at least 0, drawn with probability
+  ∝ `exp(gain / theta)` (`theta` 0.01) from a generator seeded with `randomSeed` (0) plus
+  the level. The refined communities become the nodes of the next level, starting together
+  by community, until a level's refinement merges nothing or after `maxLevels` (10). The
+  other settings, ids and intermediate communities are those of `algo.louvain`. The same
+  seed gives the same result, on any number of threads; unlike GDS, the seed defaults to 0.
+  In Rust: `Kernels::leiden_refinement`, with `leiden::leiden` running the levels on the
+  level loop of `louvain::louvain` (both return `Levels`), on the CPU with the GPU backend
+  too. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
 
 ### Changed
 
