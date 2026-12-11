@@ -76,6 +76,7 @@ the call; a null value counts as left out.
 | `algo.labelPropagation(config)` | `node, communityId` | label propagation communities as an undirected weighted graph; `relationshipWeightProperty` (none: weight 1), `seedProperty` (none), `maxIterations` (10), `consecutiveIds` (false), below |
 | `algo.louvain(config)` | `node, communityId, intermediateCommunityIds` | Louvain communities as an undirected weighted graph; `relationshipWeightProperty` (none: weight 1), `seedProperty` (none), `maxLevels` (10), `maxIterations` (10), `tolerance` (0.0001), `gamma` (1.0), `includeIntermediateCommunities` (false), `consecutiveIds` (false), below |
 | `algo.leiden(config)` | `node, communityId, intermediateCommunityIds` | Leiden communities, each connected, as an undirected weighted graph; the settings of `algo.louvain` with `theta` (0.01) and `randomSeed` (0), below |
+| `algo.kmeans(config)` | `node, communityId, distanceFromCentroid, silhouette` | k-means clusters of a vector property; `nodeProperty` (required), `k` (10), `maxIterations` (10), `deltaThreshold` (0.05), `numberOfRestarts` (1), `initialSampler` (`'uniform'`), `seedCentroids` (none), `similarity` (`'EUCLIDEAN'`), `computeSilhouette` (false), `randomSeed` (0), `consecutiveIds` (false); no relationships, below |
 | `algo.modularity(config)` | `communityId, modularity` | each community's share of the modularity of the communities in `communityProperty` (required); `relationshipWeightProperty` (none: weight 1), below |
 | `algo.conductance(config)` | `community, conductance` | each community's conductance; `communityProperty` (required), `relationshipWeightProperty` (none: weight 1), below |
 | `algo.bfs(sourceNode, config)` | `node, depth` | from a node or a list (those outside `nodeLabels` left out); `maxDepth` (-1 = none); nearest first |
@@ -255,6 +256,68 @@ every community is connected:
   the community id; and `minCommunitySize` is not taken. Only modularity is optimized (no
   CPM).
 
+`algo.kmeans` clusters the nodes by the vector in property `nodeProperty`, with Lloyd's
+method. It reads no relationships: `relationshipTypes` and `orientation` are unknown
+settings.
+
+* Vectors: every node of `nodeLabels` needs a non-empty list of numbers in `nodeProperty`,
+  all of one dimension. A missing value, an empty list, an item that is not a finite
+  number, a number outside the range of 32-bit floats or another dimension fails the call,
+  naming the node and the problem; `nodeLabels` can leave out nodes without one.
+  Vectors are rounded to 32-bit floats; with `'COSINE'` they are first scaled to unit
+  length in 64-bit floats, and an all-zero vector fails the call.
+* Vector indexes: where a vector index on a label among `nodeLabels` (any, if
+  `nodeLabels` is all) and on `nodeProperty`, with the same similarity, keeps the vectors,
+  they are read from it; it holds the same 32-bit rows, so the result is the same as
+  from the property. Inside a transaction the property is read.
+* `similarity`: `'EUCLIDEAN'` (squared distance) or `'COSINE'` (spherical k-means:
+  unit vectors, nearest by the largest dot product, centroids scaled back to unit length
+  after each update). Either in any case.
+* Start: `initialSampler` `'uniform'` takes `k` distinct nodes, each equally likely;
+  `'kmeans++'` takes the first uniformly and each next one with odds its squared distance
+  to the nearest centroid so far, stopping early when every vector is on a centroid. Draws
+  come from SplitMix64 seeded with `randomSeed` (an integer from 0 up), one generator for
+  all restarts. `seedCentroids`, a list of `k` lists of numbers of the vectors'
+  dimension, gives the start instead; it cannot be combined with `initialSampler` or with
+  `numberOfRestarts` above 1.
+* Iterations: each assigns every node to its nearest centroid (the lowest-numbered on a
+  tie) in one kernel call, then moves each centroid to the mean of its nodes, summed in
+  64-bit floats in node-id order. It stops after `maxIterations`, or after an iteration
+  in which the share of nodes that changed cluster (all of them in the first) is at most
+  `deltaThreshold`, from 0 to 1. The call can be cancelled or time out between kernel
+  calls.
+* Empty clusters: a centroid that an assignment leaves without nodes moves to the node
+  farthest from its own centroid (the smallest node id on a tie), each node taken by one
+  empty centroid at most, in centroid order. If every node left is on its centroid, it
+  stays where it is. With `'COSINE'`, a centroid whose nodes sum to zero stays where
+  it is.
+* Fewer than `k` clusters: with `k` above the number of nodes there are as many clusters
+  as nodes; k-means++ stops at the number of distinct vectors; and a cluster can end
+  empty, as above. Empty clusters have no id and no centroid.
+* `numberOfRestarts` runs from that many starts. The run with the smallest sum of
+  `distanceFromCentroid` wins, the first on a tie.
+* `distanceFromCentroid` is the distance to the final centroid of the node's cluster:
+  Euclidean, or `1 - cos` with `'COSINE'`.
+* `silhouette` is null unless `computeSilhouette` is true. Then it is the exact silhouette
+  `(b - a) / max(a, b)` with the same distance: `a` the node's mean distance to the rest
+  of its cluster, `b` its smallest mean distance to another cluster; 0 for a node alone in
+  its cluster, with only one cluster, or where `a` and `b` are both 0. It takes `n²`
+  distances of `d` dimensions (10 billion for 100,000 nodes), on every core; the call can
+  be cancelled or time out between batches.
+* `communityId` is the smallest node id in the cluster, or with `consecutiveIds` 0, 1,
+  2, … in that order.
+* The result is the same on any number of threads, and the same on the GPU backend,
+  where k-means runs on the CPU.
+* Names and columns follow Neo4j GDS's `gds.kmeans.stream`, with `node` for `nodeId`.
+  Unlike GDS: `similarity` is taken; `randomSeed` defaults to 0 rather than a random
+  seed and is at least 0; ids are the smallest node ids, not the cluster numbers 0 to
+  `k - 1`; and vectors are read from a vector index where one keeps them.
+
+```cypher
+CALL algo.kmeans({nodeLabels: 'Doc', nodeProperty: 'embedding', k: 20, similarity: 'COSINE'})
+YIELD node, communityId SET node.topic = communityId
+```
+
 `algo.triangleCount` and `algo.localClusteringCoefficient` count on the simple undirected
 graph of the chosen nodes and types: direction is ignored (`orientation` is accepted and
 ignored), parallel relationships and the two directions between a pair count once, and
@@ -325,6 +388,7 @@ setting.
 | `algo.labelPropagation` | `communityCount, ranIterations, didConverge, communityDistribution` | `communityId` |
 | `algo.louvain` | `communityCount, ranLevels, modularity, modularities, didConverge, communityDistribution` | `communityId`, or with `includeIntermediateCommunities` the list `intermediateCommunityIds` |
 | `algo.leiden` | `communityCount, ranLevels, modularity, modularities, nodeCount, didConverge, communityDistribution` | as `algo.louvain` |
+| `algo.kmeans` | `communityDistribution, centroids, averageDistanceToCentroid, averageSilhouette` | `communityId` |
 | `algo.k1coloring` | `nodeCount, colorCount, ranIterations, didConverge` | `color` |
 | `algo.kcore` | `degeneracy` | `coreValue` |
 | `algo.triangleCount` | `globalTriangleCount, nodeCount` | `triangleCount` |
@@ -352,6 +416,11 @@ The columns:
   to rounding.
 * `didConverge` (Louvain, Leiden): whether the run stopped at a level that merged nothing,
   rather than at `maxLevels`.
+* `centroids` (k-means): the centroid of each cluster, a list of floats, in the order of
+  the clusters' ids.
+* `averageDistanceToCentroid`, `averageSilhouette` (k-means): the means of
+  `distanceFromCentroid` and `silhouette`; `averageSilhouette` is null unless
+  `computeSilhouette` is true.
 * `colorCount`: the colours used. `degeneracy`: the largest core value.
 * `globalTriangleCount`: the triangles in the graph, the sum of `triangleCount` over 3.
 * `averageClusteringCoefficient`: the mean of `localClusteringCoefficient`.
@@ -441,7 +510,7 @@ cargo run --release -p graphbuff-server --features gpu   # with gpu = true in [q
 BFS, weakly connected components, triangle counts and, on devices with 64-bit floats,
 PageRank run on the GPU, with the CPU's results exactly (PageRank bit for bit). Filters,
 aggregates, Top-N, expansions, strongly connected components, colouring, core values,
-label propagation, Louvain, Leiden, modularity and conductance stay on the CPU, as do kernels
+label propagation, Louvain, Leiden, k-means, modularity and conductance stay on the CPU, as do kernels
 reading fewer than 262,144 relationships (`WgpuKernels::with_min_work`) and any the device
 cannot hold; after a device error the backend runs everything on the CPU. On a Radeon RX
 5700 XT against 4 CPU threads, 13 million relationships

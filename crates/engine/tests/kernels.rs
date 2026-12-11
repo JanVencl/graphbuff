@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use graphbuff::{
-    Aggregates, CmpOp, Column, CpuKernels, Csr, Database, Direction, GraphStore, Kernels, LeidenSettings,
+    Aggregates, CmpOp, Column, CpuKernels, Csr, Database, Direction, GraphStore, KMeansMetric, Kernels, LeidenSettings,
     LouvainSettings, Mask, MemoryGraph, NodeId, ResultValue, UndirectedGraph, Value, color_classes, dense_communities,
     label_mask, leiden, louvain,
 };
@@ -462,6 +462,44 @@ fn leiden_is_the_same_on_any_number_of_threads() {
         let modularity = f64::from_bits(*q.last().unwrap());
         let what = format!("{types:?}: {} communities, modularity {modularity}, {merges} merges", communities.len());
         assert!(levels.len() > 1 && communities.len() > 1 && modularity > 0.3 && *merges > 0, "{what}");
+    }
+}
+
+/// k-means assignments of a vector per node (its `id`, `x` and `y`), the nearest of 80
+/// centroids: the same on any number of threads, and the nearest by a scan of every
+/// centroid in f64.
+#[test]
+fn kmeans_assignment_is_the_same_on_any_number_of_threads() {
+    let f = fixture();
+    let n = f.csr.node_count();
+    let num = |c: &Column, i: u32| c.get(i).map_or(0.0, |v| match v {
+        graphbuff::Num::Int(i) => i as f64,
+        graphbuff::Num::Float(x) => x,
+    });
+    let vectors: Vec<f32> = (0..n as u32)
+        .flat_map(|i| [(i % 97) as f32, num(&f.x, i) as f32, num(&f.y, i) as f32 / 3.0])
+        .collect();
+    let mut units = vectors.clone();
+    for u in units.as_chunks_mut::<3>().0 {
+        let norm = u.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+        u.iter_mut().for_each(|x| *x = if norm > 0.0 { (f64::from(*x) / norm) as f32 } else { 1.0 });
+    }
+    for (v, metric) in [(&vectors, KMeansMetric::Euclidean), (&units, KMeansMetric::Cosine)] {
+        let centroids: Vec<f32> = v.as_chunks::<3>().0.iter().step_by(n / 80).take(80).flatten().copied().collect();
+        assert_eq!(centroids.len(), 240);
+        let want = CpuKernels::with_threads(1).kmeans_assign(v, 3, &centroids, metric);
+        for threads in [2, 3, 4, 8] {
+            let got = CpuKernels::with_threads(threads).kmeans_assign(v, 3, &centroids, metric);
+            assert!(got == want, "{metric:?}: {threads} threads and one differ");
+        }
+        if metric == KMeansMetric::Euclidean {
+            for (i, x) in v.as_chunks::<3>().0.iter().enumerate() {
+                let d = |c: &[f32]| c.iter().zip(x).map(|(c, x)| (f64::from(*x) - f64::from(*c)).powi(2)).sum::<f64>();
+                let best = centroids.as_chunks::<3>().0.iter().map(|c| d(c)).fold(f64::INFINITY, f64::min);
+                let first = centroids.as_chunks::<3>().0.iter().position(|c| d(c) == best).unwrap();
+                assert_eq!((want.0[i] as usize, want.1[i]), (first, best), "node {i}");
+            }
+        }
     }
 }
 

@@ -454,3 +454,61 @@ fn commits_patch_the_matrix() {
     db.execute("DROP INDEX v").unwrap();
     assert!(db.vector_cache.entry("v").map(|e| flat(&e).rows.clone()).is_none());
 }
+
+/// `NodeRows` gives, for each node an index keeps, the row `row_of` makes of its property:
+/// flat and approximate indexes, cosine and euclidean, only the indexes of the property,
+/// similarity and labels asked for, and none inside a transaction.
+#[test]
+fn node_rows_are_the_rows_of_the_properties() {
+    let db = crate::Database::in_memory();
+    db.register_procedure(
+        crate::ProcedureSignature::new("test.rows", ["labels", "key", "cosine"], ["id", "row", "own"]),
+        |ctx, args| {
+            let [Value::List(labels), Value::String(key), Value::Bool(cosine)] = args else { panic!("{args:?}") };
+            let labels: Vec<String> = labels.iter().map(|l| l.as_str().unwrap().to_string()).collect();
+            let similarity = if *cosine { Similarity::Cosine } else { Similarity::Euclidean };
+            let rows = NodeRows::find(ctx, &labels, key, similarity)?;
+            let mut out = Vec::new();
+            for id in ctx.store().all_nodes() {
+                let id = id?;
+                let Some(row) = rows.get(id.0) else { continue };
+                let value = ctx.store().node_property(id, key)?.unwrap();
+                let Value::List(items) = value else { panic!() };
+                let v: Vec<f64> = items.iter().map(|x| x.as_float().unwrap()).collect();
+                let own = row_of(&v, similarity);
+                let as_value = |r: &[f32]| Value::list(r.iter().map(|x| Value::Float(f64::from(*x))).collect());
+                out.push(vec![Value::Int(id.0 as i64), as_value(row), as_value(&own)]);
+            }
+            Ok(out)
+        },
+    )
+    .unwrap();
+    db.execute(
+        "UNWIND range(0, 59) AS i CREATE (n:A {v: [i * 0.37 + 1, 1.0e-3 * i - 2, i % 7, 1.0 / (i + 3)]}) \
+         WITH n, i WHERE i % 3 = 0 SET n:B",
+    )
+    .unwrap();
+    db.execute("CREATE (:A {v: [1, 2]}), (:A {v: 'not a vector'}), (:A {v: [0, 0, 0, 0]}), (:C {v: [1, 2, 3, 4]})").unwrap();
+    let rows = |q: &str| db.execute(q).unwrap().rows;
+    let count = |labels: &str, cosine: bool| {
+        let got = rows(&format!("CALL test.rows({labels}, 'v', {cosine}) YIELD id, row, own RETURN id, row = own"));
+        assert!(got.iter().all(|r| r[1] == crate::ResultValue::Bool(true)), "{labels}, cosine {cosine}");
+        got.len()
+    };
+    assert_eq!(count("[]", false), 0);
+    db.execute("CREATE VECTOR INDEX flat FOR (n:A) ON n.v OPTIONS {indexConfig: {`vector.dimensions`: 4, `vector.similarity_function`: 'euclidean'}}")
+        .unwrap();
+    // The zero vector is kept for euclidean, not for cosine.
+    assert_eq!((count("[]", false), count("['A']", false), count("['B']", false), count("[]", true)), (61, 61, 0, 0));
+    db.execute(
+        "CREATE VECTOR INDEX near FOR (n:B) ON n.v \
+         OPTIONS {indexConfig: {`vector.dimensions`: 4, `vector.similarity_function`: 'cosine', `vector.hnsw.enabled`: true}}",
+    )
+    .unwrap();
+    assert_eq!((count("[]", true), count("['B']", true), count("['A', 'C']", true)), (20, 20, 0));
+    assert_eq!(rows("CALL test.rows([], 'w', false) YIELD id RETURN count(*)")[0][0], crate::ResultValue::Int(0));
+    let mut tx = db.begin().unwrap();
+    let r = tx.execute("CALL test.rows([], 'v', false) YIELD id RETURN count(*)").unwrap();
+    assert_eq!(r.rows[0][0], crate::ResultValue::Int(0));
+    tx.rollback();
+}

@@ -1,8 +1,9 @@
 //! GPU kernel benchmark: the same kernels and Cypher queries on [`CpuKernels`] (every core)
 //! and on [`WgpuKernels`], with results checked equal.
 //!
-//! * Graph (in memory): `--people` `(:P {id})` nodes, each with 10 `:FOLLOWS` skewed
-//!   towards low ids and 3 `:LIKES` to uniformly chosen people, as in `csrbench`.
+//! * Graph (in memory): `--people` `(:P {id, v})` nodes, each with 10 `:FOLLOWS` skewed
+//!   towards low ids and 3 `:LIKES` to uniformly chosen people, as in `csrbench`; `v` is a
+//!   point for `algo.kmeans`.
 //! * The default of one million people makes 13 million relationships.
 //!
 //! ```text
@@ -104,6 +105,7 @@ fn main() -> Result<()> {
         ("algo.labelPropagation", "CALL algo.labelPropagation() YIELD communityId RETURN count(DISTINCT communityId)"),
         ("algo.louvain", "CALL algo.louvain() YIELD communityId RETURN count(DISTINCT communityId)"),
         ("algo.leiden", "CALL algo.leiden() YIELD communityId RETURN count(DISTINCT communityId)"),
+        ("algo.kmeans", "CALL algo.kmeans({nodeProperty: 'v'}) YIELD communityId RETURN count(DISTINCT communityId)"),
         ("algo.triangleCount", "CALL algo.triangleCount() YIELD triangleCount RETURN sum(triangleCount) / 3"),
         (
             "algo.localClusteringCoefficient",
@@ -146,7 +148,7 @@ fn load(s: &mut MemoryGraph, people: usize) -> Result<()> {
     s.begin()?;
     let mut ids: Vec<NodeId> = Vec::with_capacity(people);
     for i in 0..people {
-        let props = BTreeMap::from([("id".to_string(), Value::Int(i as i64))]);
+        let props = BTreeMap::from([("id".to_string(), Value::Int(i as i64)), ("v".to_string(), position(i))]);
         ids.push(s.create_node(&["P".into()], props)?);
     }
     let mut rng = 0x9E37_79B9_7F4A_7C15u64;
@@ -161,6 +163,12 @@ fn load(s: &mut MemoryGraph, people: usize) -> Result<()> {
         }
     }
     s.commit()
+}
+
+/// A point on a spiral, from the id: the `v` that `algo.kmeans` clusters.
+fn position(i: usize) -> Value {
+    let t = i as f64 * 0.001;
+    Value::list(vec![Value::Float(t.cos() * (1.0 + t)), Value::Float(t.sin() * (1.0 + t))])
 }
 
 fn next(state: &mut u64) -> u64 {

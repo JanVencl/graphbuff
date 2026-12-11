@@ -625,6 +625,36 @@ fn check<S: GraphStore>(db: &Database<S>) {
     check_louvain(db);
     check_leiden(db);
     check_quality(db);
+    check_kmeans(db);
+}
+
+/// `algo.kmeans` against the reference on the nodes of `load`, each with a vector, and with
+/// a vector index on them.
+fn check_kmeans<S: GraphStore>(db: &Database<S>) {
+    rows(db, "MATCH (n:N) SET n.v = [n.id % 13 + n.id / 1000.0, (n.id * 7) % 11 - 5, toFloat(n.id % 3)]");
+    let cases = [
+        ("", vec![], KMEANS),
+        (
+            "k: 6, initialSampler: 'kmeans++', computeSilhouette: true",
+            vec![],
+            KMeansRef { k: 6, plus_plus: true, ..KMEANS },
+        ),
+        ("k: 4, similarity: 'COSINE', nodeLabels: 'X'", vec!["X"], KMeansRef { k: 4, cosine: true, ..KMEANS }),
+        ("k: 5, numberOfRestarts: 3, nodeLabels: ['X', 'Y']", vec!["X", "Y"], KMeansRef { k: 5, restarts: 3, ..KMEANS }),
+    ];
+    let mut results = Vec::new();
+    for (cfg, labels, s) in &cases {
+        results.push(kmeans_checked(db, cfg, labels, *s, None));
+    }
+    rows(
+        db,
+        "CREATE VECTOR INDEX kv FOR (n:N) ON n.v \
+         OPTIONS {indexConfig: {`vector.dimensions`: 3, `vector.similarity_function`: 'euclidean'}}",
+    );
+    for ((cfg, labels, s), want) in cases.iter().zip(&results) {
+        assert_eq!(kmeans_checked(db, cfg, labels, *s, None), *want, "{cfg}, with an index");
+    }
+    rows(db, "DROP INDEX kv");
 }
 
 /// `algo.labelPropagation` against the reference: weights whole, fractional, 0 and missing;
@@ -1037,6 +1067,9 @@ fn composes_errors_and_transactions() {
                 "algo.kcore",
                 "algo.kcore.stats",
                 "algo.kcore.write",
+                "algo.kmeans",
+                "algo.kmeans.stats",
+                "algo.kmeans.write",
                 "algo.labelPropagation",
                 "algo.labelPropagation.stats",
                 "algo.labelPropagation.write",
@@ -1316,6 +1349,7 @@ fn composes_errors_and_transactions() {
         "CALL algo.labelPropagation()",
         "CALL algo.louvain()",
         "CALL algo.leiden()",
+        "CALL algo.kmeans({nodeProperty: 'n'})",
         "CALL algo.modularity({communityProperty: 'n'})",
         "CALL algo.conductance({communityProperty: 'n'})",
     ] {
@@ -4112,4 +4146,832 @@ fn leiden_finds_a_planted_partition() {
     assert_eq!(got.len(), NODES);
     assert_eq!(found.len(), NODES / GROUP);
     assert!(found.values().all(|groups| groups.len() == 1), "a community spans groups");
+}
+
+// ---------------------------------------------------------------------------------------
+// k-means
+// ---------------------------------------------------------------------------------------
+
+/// The settings of `algo.kmeans` that the reference takes.
+#[derive(Clone, Copy, Debug)]
+struct KMeansRef {
+    k: usize,
+    max_iterations: usize,
+    delta: f64,
+    restarts: usize,
+    plus_plus: bool,
+    cosine: bool,
+    seed: u64,
+}
+
+const KMEANS: KMeansRef =
+    KMeansRef { k: 10, max_iterations: 10, delta: 0.05, restarts: 1, plus_plus: false, cosine: false, seed: 0 };
+
+/// Node id → `communityId`, `distanceFromCentroid` and `silhouette`.
+type KMeansRows = BTreeMap<i64, (i64, f64, Option<f64>)>;
+
+fn kmeans_rows<S: GraphStore>(db: &Database<S>, cfg: &str) -> KMeansRows {
+    let q = format!(
+        "CALL algo.kmeans({cfg}) YIELD node, communityId, distanceFromCentroid, silhouette \
+         RETURN id(node), communityId, distanceFromCentroid, silhouette"
+    );
+    rows(db, &q)
+        .iter()
+        .map(|r| {
+            let silhouette = if r[3] == ResultValue::Null { None } else { Some(float(&r[3])) };
+            (int(&r[0]), (int(&r[1]), float(&r[2]), silhouette))
+        })
+        .collect()
+}
+
+/// A number of a list Cypher returns.
+fn number(v: &ResultValue) -> f64 {
+    match v {
+        ResultValue::Int(i) => *i as f64,
+        v => float(v),
+    }
+}
+
+/// Node id → vector property `v`, in id order, of the nodes with one of `labels` (all if
+/// empty).
+fn node_vectors<S: GraphStore>(db: &Database<S>, labels: &[&str]) -> Vec<(i64, Vec<f64>)> {
+    let filter = if labels.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<String> = labels.iter().map(|l| format!("'{l}'")).collect();
+        format!("WHERE any(l IN labels(n) WHERE l IN [{}])", list.join(", "))
+    };
+    rows(db, &format!("MATCH (n) {filter} RETURN id(n), n.v ORDER BY id(n)"))
+        .iter()
+        .map(|r| match &r[1] {
+            ResultValue::List(l) => (int(&r[0]), l.iter().map(number).collect()),
+            v => panic!("{v:?}"),
+        })
+        .collect()
+}
+
+/// A vector as the procedure keeps it: rounded to f32, for cosine after scaling to unit
+/// length in f64.
+fn f32_row(v: &[f64], cosine: bool) -> Vec<f32> {
+    let scale = if cosine { 1.0 / v.iter().map(|x| x * x).sum::<f64>().sqrt() } else { 1.0 };
+    v.iter().map(|x| (x * scale) as f32).collect()
+}
+
+/// The f32 dot product of the kernels: four sums side by side, then the tail.
+fn dot32_ref(a: &[f32], b: &[f32]) -> f32 {
+    let mut s = [0f32; 4];
+    let full = a.len() / 4 * 4;
+    for i in 0..full {
+        s[i % 4] += a[i] * b[i];
+    }
+    let tail: f32 = a[full..].iter().zip(&b[full..]).map(|(x, y)| x * y).sum();
+    s[0] + s[1] + s[2] + s[3] + tail
+}
+
+/// k-means' distance: squared Euclidean in f64, or `2 - 2·dot` in f32 for cosine.
+fn sq_ref(cosine: bool, c: &[f32], v: &[f32]) -> f64 {
+    if cosine {
+        f64::from(2.0f32 - 2.0 * dot32_ref(c, v)).max(0.0)
+    } else {
+        c.iter().zip(v).map(|(c, x)| (f64::from(*x) - f64::from(*c)).powi(2)).sum()
+    }
+}
+
+/// The nearest centroid (the lowest on a tie) and the distance to it.
+fn nearest_ref(cosine: bool, centroids: &[Vec<f32>], v: &[f32]) -> (usize, f64) {
+    if cosine {
+        let mut best = (0, f32::NEG_INFINITY);
+        for (c, row) in centroids.iter().enumerate() {
+            let s = dot32_ref(row, v);
+            if s > best.1 {
+                best = (c, s);
+            }
+        }
+        (best.0, f64::from(2.0f32 - 2.0 * best.1).max(0.0))
+    } else {
+        let mut best = (0, f64::INFINITY);
+        for (c, row) in centroids.iter().enumerate() {
+            let s = sq_ref(false, row, v);
+            if s < best.1 {
+                best = (c, s);
+            }
+        }
+        best
+    }
+}
+
+/// The reported distance: Euclidean, or `1 - cos` in f64.
+fn distance_ref(cosine: bool, a: &[f32], b: &[f32]) -> f64 {
+    if cosine {
+        (1.0 - a.iter().zip(b).map(|(x, y)| f64::from(*x) * f64::from(*y)).sum::<f64>()).clamp(0.0, 2.0)
+    } else {
+        a.iter().zip(b).map(|(x, y)| (f64::from(*y) - f64::from(*x)).powi(2)).sum::<f64>().sqrt()
+    }
+}
+
+/// The first centroids: `k` distinct vectors by a partial Fisher–Yates shuffle, or
+/// k-means++ (each next one drawn with odds its distance to the nearest so far).
+fn seed_ref(v: &[Vec<f32>], s: KMeansRef, state: &mut u64) -> Vec<Vec<f32>> {
+    let n = v.len();
+    let k = s.k.min(n);
+    let below = |state: &mut u64, m: usize| (splitmix64(state) % m as u64) as usize;
+    if !s.plus_plus {
+        let mut order: Vec<usize> = (0..n).collect();
+        return (0..k)
+            .map(|i| {
+                let j = i + below(state, n - i);
+                order.swap(i, j);
+                v[order[i]].clone()
+            })
+            .collect();
+    }
+    let mut c = vec![v[below(state, n)].clone()];
+    let mut far = vec![f64::INFINITY; n];
+    for picked in 1..=k {
+        let last = c[picked - 1].clone();
+        for (f, x) in far.iter_mut().zip(v) {
+            *f = f.min(sq_ref(s.cosine, &last, x));
+        }
+        if picked == k {
+            break;
+        }
+        let total: f64 = far.iter().sum();
+        if total <= 0.0 {
+            break;
+        }
+        let mut at = uniform_ref(state) * total;
+        let i = far
+            .iter()
+            .position(|f| {
+                at -= f;
+                at < 0.0
+            })
+            .unwrap_or(n - 1);
+        c.push(v[i].clone());
+    }
+    c
+}
+
+/// Lloyd's iterations from `c`: per vector its centroid, and the centroids. An empty
+/// centroid takes the vector farthest from its centroid (the lowest on a tie, each at most
+/// once, none at distance 0).
+fn lloyd_ref(v: &[Vec<f32>], mut c: Vec<Vec<f32>>, s: KMeansRef) -> (Vec<usize>, Vec<Vec<f32>>) {
+    let (n, d) = (v.len(), v[0].len());
+    let mut of: Vec<usize> = Vec::new();
+    for it in 0..s.max_iterations {
+        let (now, dist): (Vec<usize>, Vec<f64>) = v.iter().map(|x| nearest_ref(s.cosine, &c, x)).unzip();
+        let changed = if it == 0 { n } else { now.iter().zip(&of).filter(|(a, b)| a != b).count() };
+        of = now;
+        let k = c.len();
+        let mut sums = vec![vec![0f64; d]; k];
+        let mut sizes = vec![0usize; k];
+        for (x, &cl) in v.iter().zip(&of) {
+            sizes[cl] += 1;
+            for (sum, y) in sums[cl].iter_mut().zip(x) {
+                *sum += f64::from(*y);
+            }
+        }
+        let mut empty = Vec::new();
+        for cl in 0..k {
+            if sizes[cl] == 0 {
+                empty.push(cl);
+            } else if s.cosine {
+                let row: Vec<f32> = sums[cl].iter().map(|x| *x as f32).collect();
+                let norm = row.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+                if norm != 0.0 {
+                    c[cl] = row.iter().map(|x| (f64::from(*x) / norm) as f32).collect();
+                }
+            } else {
+                c[cl] = sums[cl].iter().map(|x| (x / sizes[cl] as f64) as f32).collect();
+            }
+        }
+        let mut taken = vec![false; n];
+        for cl in empty {
+            let mut best: Option<(usize, f64)> = None;
+            for i in 0..n {
+                if !taken[i] && dist[i] > 0.0 && best.is_none_or(|(_, b)| dist[i] > b) {
+                    best = Some((i, dist[i]));
+                }
+            }
+            if let Some((i, _)) = best {
+                taken[i] = true;
+                c[cl] = v[i].clone();
+            }
+        }
+        if changed as f64 / n as f64 <= s.delta {
+            break;
+        }
+    }
+    (of, c)
+}
+
+/// `algo.kmeans` over `vectors` (node id order): node id → community (smallest node id),
+/// distance to its centroid. The restart of smallest total distance wins, the first on a
+/// tie; restarts draw on from the same generator.
+fn kmeans_ref(vectors: &[(i64, Vec<f64>)], s: KMeansRef, seeds: Option<&[Vec<f64>]>) -> BTreeMap<i64, (i64, f64)> {
+    if vectors.is_empty() {
+        return BTreeMap::new();
+    }
+    let v: Vec<Vec<f32>> = vectors.iter().map(|(_, x)| f32_row(x, s.cosine)).collect();
+    let mut state = s.seed;
+    let mut best: Option<(f64, Vec<usize>, Vec<f64>)> = None;
+    for _ in 0..s.restarts {
+        let start = match seeds {
+            Some(seeds) => seeds.iter().map(|x| f32_row(x, s.cosine)).collect(),
+            None => seed_ref(&v, s, &mut state),
+        };
+        let (of, c) = lloyd_ref(&v, start, s);
+        let dist: Vec<f64> = v.iter().zip(&of).map(|(x, &cl)| distance_ref(s.cosine, &c[cl], x)).collect();
+        let total: f64 = dist.iter().sum();
+        if best.as_ref().is_none_or(|b| total < b.0) {
+            best = Some((total, of, dist));
+        }
+    }
+    let (_, of, dist) = best.unwrap();
+    let mut smallest: BTreeMap<usize, i64> = BTreeMap::new();
+    for ((id, _), &cl) in vectors.iter().zip(&of) {
+        smallest.entry(cl).or_insert(*id);
+    }
+    vectors.iter().zip(of.iter().zip(dist)).map(|((id, _), (&cl, d))| (*id, (smallest[&cl], d))).collect()
+}
+
+/// The exact silhouette of each node under `community` (node id → community), over the
+/// vectors of `vectors`: `(b - a) / max(a, b)`, 0 when alone in its community.
+fn silhouette_ref(vectors: &[(i64, Vec<f64>)], community: &BTreeMap<i64, i64>, cosine: bool) -> BTreeMap<i64, f64> {
+    let v: Vec<Vec<f32>> = vectors.iter().map(|(_, x)| f32_row(x, cosine)).collect();
+    let of: Vec<i64> = vectors.iter().map(|(id, _)| community[id]).collect();
+    let mut sizes: BTreeMap<i64, usize> = BTreeMap::new();
+    for c in &of {
+        *sizes.entry(*c).or_default() += 1;
+    }
+    let mut out = BTreeMap::new();
+    for i in 0..v.len() {
+        let mut sums: BTreeMap<i64, f64> = sizes.keys().map(|c| (*c, 0.0)).collect();
+        for j in 0..v.len() {
+            if j != i {
+                *sums.get_mut(&of[j]).unwrap() += distance_ref(cosine, &v[i], &v[j]);
+            }
+        }
+        let own = of[i];
+        let s = if sizes[&own] < 2 {
+            0.0
+        } else {
+            let a = sums[&own] / (sizes[&own] - 1) as f64;
+            match sums.iter().filter(|(c, _)| **c != own).map(|(c, s)| s / sizes[c] as f64).reduce(f64::min) {
+                Some(b) if a.max(b) > 0.0 => (b - a) / a.max(b),
+                _ => 0.0,
+            }
+        };
+        out.insert(vectors[i].0, s);
+    }
+    out
+}
+
+/// `algo.kmeans({nodeProperty: 'v', cfg})`, checked against the reference node by node
+/// (distances bit for bit), with the silhouettes too when `computeSilhouette` is set.
+fn kmeans_checked<S: GraphStore>(
+    db: &Database<S>,
+    cfg: &str,
+    labels: &[&str],
+    s: KMeansRef,
+    seeds: Option<&[Vec<f64>]>,
+) -> BTreeMap<i64, i64> {
+    let call = if cfg.is_empty() { "{nodeProperty: 'v'}".to_string() } else { format!("{{nodeProperty: 'v', {cfg}}}") };
+    let got = kmeans_rows(db, &call);
+    let vectors = node_vectors(db, labels);
+    let want = kmeans_ref(&vectors, s, seeds);
+    assert_eq!(got.len(), want.len(), "{cfg}");
+    for (n, (c, d, _)) in &got {
+        let (wc, wd) = want[n];
+        assert!(*c == wc && d.to_bits() == wd.to_bits(), "{cfg}: node {n} is ({c}, {d}), expected ({wc}, {wd})");
+    }
+    let community: BTreeMap<i64, i64> = got.iter().map(|(n, (c, _, _))| (*n, *c)).collect();
+    if cfg.contains("computeSilhouette: true") {
+        let want = silhouette_ref(&vectors, &community, s.cosine);
+        for (n, (_, _, sil)) in &got {
+            let sil = sil.unwrap_or_else(|| panic!("{cfg}: node {n} has no silhouette"));
+            assert!(sil.to_bits() == want[n].to_bits(), "{cfg}: node {n} silhouette {sil}, expected {}", want[n]);
+        }
+    } else {
+        assert!(got.values().all(|(_, _, s)| s.is_none()), "{cfg}: silhouettes");
+    }
+    community
+}
+
+/// A normal draw (Box–Muller) from SplitMix64.
+fn normal_ref(state: &mut u64) -> f64 {
+    let u1 = 1.0 - uniform_ref(state);
+    let u2 = uniform_ref(state);
+    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+}
+
+/// A database with a node `:P {v, group}` per vector of `points` (vector, group), in that
+/// order; nodes whose index is a multiple of 3 are also `:X`.
+fn vector_db(points: &[(Vec<f64>, i64)]) -> Database<MemoryGraph> {
+    let mut g = MemoryGraph::new();
+    g.begin().unwrap();
+    for (i, (v, group)) in points.iter().enumerate() {
+        let list = graphbuff::Value::list(v.iter().map(|x| graphbuff::Value::Float(*x)).collect());
+        let props = BTreeMap::from([("v".to_string(), list), ("group".to_string(), graphbuff::Value::Int(*group))]);
+        let labels: Vec<String> = if i % 3 == 0 { vec!["P".into(), "X".into()] } else { vec!["P".into()] };
+        g.create_node(&labels, props).unwrap();
+    }
+    g.commit().unwrap();
+    Database::with_store(g)
+}
+
+/// `per` points of `d` dimensions around each of `groups` random centres in [-spread,
+/// spread], normal with standard deviation `sd`; interleaved (point `i` in group `i %
+/// groups`).
+fn gaussian_points(groups: usize, per: usize, d: usize, spread: f64, sd: f64, seed: u64) -> Vec<(Vec<f64>, i64)> {
+    let mut state = seed;
+    let centres: Vec<Vec<f64>> =
+        (0..groups).map(|_| (0..d).map(|_| (uniform_ref(&mut state) * 2.0 - 1.0) * spread).collect()).collect();
+    (0..groups * per)
+        .map(|i| {
+            let g = i % groups;
+            (centres[g].iter().map(|c| c + sd * normal_ref(&mut state)).collect(), g as i64)
+        })
+        .collect()
+}
+
+/// Well-separated Gaussian blobs with k equal to their number: every blob is one community.
+#[test]
+fn kmeans_recovers_gaussian_blobs() {
+    // Five blobs on the axes (distinct directions too), 40 points each, sd 0.5 at
+    // distance 10.
+    let centres = [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0], [-10.0, 0.0, 0.0], [0.0, -10.0, 0.0]];
+    let mut state = 0xB10B_5EEDu64;
+    let points: Vec<(Vec<f64>, i64)> = (0..200)
+        .map(|i| (centres[i % 5].iter().map(|c| c + 0.5 * normal_ref(&mut state)).collect(), (i % 5) as i64))
+        .collect();
+    let db = vector_db(&points);
+    let groups = members(&int_property(&db, "group"));
+    for (cfg, s) in [
+        ("k: 5, initialSampler: 'kmeans++'", KMeansRef { k: 5, plus_plus: true, ..KMEANS }),
+        ("k: 5, numberOfRestarts: 10", KMeansRef { k: 5, restarts: 10, ..KMEANS }),
+        (
+            "k: 5, similarity: 'COSINE', initialSampler: 'kmeans++'",
+            KMeansRef { k: 5, plus_plus: true, cosine: true, ..KMEANS },
+        ),
+        (
+            "k: 5, initialSampler: 'kmeans++', randomSeed: 99, computeSilhouette: true",
+            KMeansRef { k: 5, plus_plus: true, seed: 99, ..KMEANS },
+        ),
+    ] {
+        let got = kmeans_checked(&db, cfg, &[], s, None);
+        assert_eq!(members(&got), groups, "{cfg}");
+    }
+    // Silhouettes near 1 for blobs this far apart.
+    let rows = kmeans_rows(&db, "{nodeProperty: 'v', k: 5, initialSampler: 'kmeans++', computeSilhouette: true}");
+    assert!(rows.values().all(|(_, _, s)| s.unwrap() > 0.8));
+    // Eight blobs in 16 dimensions, 400 nodes.
+    let db = vector_db(&gaussian_points(8, 50, 16, 20.0, 0.3, 0x5EED));
+    let got = kmeans_checked(&db, "k: 8, initialSampler: 'kmeans++'", &[], KMeansRef { k: 8, plus_plus: true, ..KMEANS }, None);
+    assert_eq!(members(&got), members(&int_property(&db, "group")));
+}
+
+/// The procedure against the reference on overlapping groups, setting by setting.
+#[test]
+fn kmeans_matches_a_reference() {
+    let db = vector_db(&gaussian_points(7, 37, 5, 4.0, 1.5, 0x0C1A));
+    let n = 7 * 37;
+    let k = |k: usize| KMeansRef { k, ..KMEANS };
+    let cases: Vec<(String, KMeansRef)> = vec![
+        (String::new(), KMEANS),
+        ("initialSampler: 'kmeans++'".into(), KMeansRef { plus_plus: true, ..KMEANS }),
+        ("initialSampler: 'uniform', similarity: 'euclidean'".into(), KMEANS),
+        ("similarity: 'COSINE'".into(), KMeansRef { cosine: true, ..KMEANS }),
+        (
+            "similarity: 'cosine', initialSampler: 'KMEANS++', k: 4".into(),
+            KMeansRef { k: 4, plus_plus: true, cosine: true, ..KMEANS },
+        ),
+        ("maxIterations: 1".into(), KMeansRef { max_iterations: 1, ..KMEANS }),
+        ("maxIterations: 2, k: 3".into(), KMeansRef { max_iterations: 2, k: 3, ..KMEANS }),
+        ("deltaThreshold: 0.0, maxIterations: 100".into(), KMeansRef { delta: 0.0, max_iterations: 100, ..KMEANS }),
+        ("deltaThreshold: 0.3".into(), KMeansRef { delta: 0.3, ..KMEANS }),
+        ("deltaThreshold: 1".into(), KMeansRef { delta: 1.0, ..KMEANS }),
+        ("numberOfRestarts: 5".into(), KMeansRef { restarts: 5, ..KMEANS }),
+        (
+            "numberOfRestarts: 3, initialSampler: 'kmeans++', similarity: 'COSINE', k: 6".into(),
+            KMeansRef { restarts: 3, plus_plus: true, cosine: true, k: 6, ..KMEANS },
+        ),
+        ("randomSeed: 12345".into(), KMeansRef { seed: 12345, ..KMEANS }),
+        ("randomSeed: 9223372036854775807".into(), KMeansRef { seed: i64::MAX as u64, ..KMEANS }),
+        ("k: 1".into(), k(1)),
+        (format!("k: {n}"), k(n)),
+        ("k: 1000".into(), k(1000)),
+        ("k: 1000, initialSampler: 'kmeans++'".into(), KMeansRef { k: 1000, plus_plus: true, ..KMEANS }),
+        ("computeSilhouette: true, k: 7".into(), k(7)),
+        ("computeSilhouette: true, k: 7, similarity: 'COSINE'".into(), KMeansRef { k: 7, cosine: true, ..KMEANS }),
+        ("computeSilhouette: false".into(), KMEANS),
+    ];
+    for (cfg, s) in &cases {
+        let got = kmeans_checked(&db, cfg, &[], *s, None);
+        let count = members(&got).len();
+        if s.k <= n && s.max_iterations > 0 {
+            assert!(count <= s.k, "{cfg}: {count} communities");
+        }
+    }
+    // k = 1: one community, its id the smallest node id; k >= n: every node alone, at
+    // distance 0, the same for any k from n up.
+    let one = kmeans_rows(&db, "{nodeProperty: 'v', k: 1}");
+    let smallest = *one.keys().next().unwrap();
+    assert!(one.values().all(|(c, _, _)| *c == smallest));
+    let all = kmeans_rows(&db, &format!("{{nodeProperty: 'v', k: {n}}}"));
+    assert!(all.iter().all(|(node, (c, d, _))| c == node && *d == 0.0));
+    assert_eq!(kmeans_rows(&db, "{nodeProperty: 'v', k: 100000}"), all);
+    // Restarts keep the best run: the first of them is the single run.
+    let total = |cfg: &str| kmeans_rows(&db, cfg).values().map(|(_, d, _)| d).sum::<f64>();
+    let single = total("{nodeProperty: 'v', k: 7}");
+    let best = total("{nodeProperty: 'v', k: 7, numberOfRestarts: 8}");
+    assert!(best <= single, "{best} > {single}");
+    let runs: Vec<f64> = (1..=8).map(|r| total(&format!("{{nodeProperty: 'v', k: 7, numberOfRestarts: {r}}}"))).collect();
+    assert!(runs.windows(2).all(|w| w[1] <= w[0]) && runs[7] < runs[0], "{runs:?}");
+    // deltaThreshold 1 stops after the first iteration, as maxIterations 1 does.
+    assert_eq!(kmeans_rows(&db, "{nodeProperty: 'v', deltaThreshold: 1.0}"), kmeans_rows(&db, "{nodeProperty: 'v', maxIterations: 1}"));
+    // The same call, the same result; another seed, another one here.
+    assert_eq!(kmeans_rows(&db, "{nodeProperty: 'v'}"), kmeans_rows(&db, "{nodeProperty: 'v', randomSeed: 0}"));
+    assert_ne!(kmeans_rows(&db, "{nodeProperty: 'v'}"), kmeans_rows(&db, "{nodeProperty: 'v', randomSeed: 1}"));
+    // nodeLabels: only the nodes with the label are clustered.
+    for (cfg, s) in [
+        ("nodeLabels: 'X'", KMEANS),
+        ("nodeLabels: ['X'], k: 3, similarity: 'COSINE', computeSilhouette: true", KMeansRef { k: 3, cosine: true, ..KMEANS }),
+    ] {
+        let got = kmeans_checked(&db, cfg, &["X"], s, None);
+        assert_eq!(got.len(), n.div_ceil(3), "{cfg}");
+    }
+    assert_eq!(kmeans_rows(&db, "{nodeProperty: 'v', nodeLabels: ['P', 'X']}"), kmeans_rows(&db, "{nodeProperty: 'v'}"));
+    assert!(kmeans_rows(&db, "{nodeProperty: 'v', nodeLabels: 'Missing'}").is_empty());
+    // consecutiveIds: 0, 1, 2, … in the order of the smallest node ids.
+    for cfg in ["{nodeProperty: 'v'}", "{nodeProperty: 'v', nodeLabels: 'X', k: 4}"] {
+        let plain = kmeans_rows(&db, cfg);
+        let smallest: Vec<i64> = members(&plain.iter().map(|(n, (c, _, _))| (*n, *c)).collect()).into_keys().collect();
+        let consecutive = kmeans_rows(&db, &cfg.replace('}', ", consecutiveIds: true}"));
+        for (n, (c, d, s)) in &plain {
+            assert_eq!(consecutive[n], (smallest.binary_search(c).unwrap() as i64, *d, *s), "{cfg}");
+        }
+    }
+}
+
+/// Given centroids give a known result, and the reference's.
+#[test]
+fn kmeans_seed_centroids() {
+    let db = vector_db(&[0.0, 1.0, 2.0, 10.0, 11.0, 12.0, 20.0, 21.0].map(|x| (vec![x], 0)));
+    let ids: Vec<i64> = node_vectors(&db, &[]).iter().map(|(id, _)| *id).collect();
+    // 0, 1, 2 nearest 0; 10, 11, 12 nearest 5; 20, 21 nearest 20. Then the centroids move to
+    // 1, 11 and 20.5, and nothing changes.
+    let seeds = vec![vec![0.0], vec![5.0], vec![20.0]];
+    let cfg = "k: 3, seedCentroids: [[0], [5.0], [20]]";
+    let got = kmeans_checked(&db, cfg, &[], KMeansRef { k: 3, ..KMEANS }, Some(&seeds));
+    let want: BTreeMap<i64, i64> = ids.iter().enumerate().map(|(i, id)| (*id, ids[[0, 0, 0, 3, 3, 3, 6, 6][i]])).collect();
+    assert_eq!(got, want);
+    let distances: Vec<f64> = kmeans_rows(&db, &format!("{{nodeProperty: 'v', {cfg}}}")).values().map(|r| r.1).collect();
+    assert_eq!(distances, [1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.5, 0.5]);
+    let stats = rows(&db, &format!("CALL algo.kmeans.stats({{nodeProperty: 'v', {cfg}}}) YIELD centroids RETURN centroids"));
+    let f = |x: f64| ResultValue::List(vec![ResultValue::Float(x)]);
+    assert_eq!(stats[0][0], ResultValue::List(vec![f(1.0), f(11.0), f(20.5)]));
+    // Other seeds: 0 and 1 apart, everything else with 2; then 2 moves to 12.67 and takes
+    // nothing back, so 2 stays with 1.
+    let seeds = vec![vec![0.0], vec![1.0], vec![2.0]];
+    let got = kmeans_checked(&db, "k: 3, seedCentroids: [[0], [1], [2]], maxIterations: 20", &[], KMeansRef { k: 3, max_iterations: 20, ..KMEANS }, Some(&seeds));
+    assert_eq!(members(&got).len(), 3);
+    // More seeds than nodes: the extra centroids stay empty.
+    let seeds: Vec<Vec<f64>> = (0..10).map(|i| vec![i as f64 * 3.0]).collect();
+    let list: Vec<String> = seeds.iter().map(|s| format!("[{:?}]", s[0])).collect();
+    let cfg = format!("k: 10, seedCentroids: [{}]", list.join(", "));
+    kmeans_checked(&db, &cfg, &[], KMeansRef { k: 10, ..KMEANS }, Some(&seeds));
+    // COSINE: the seeds are scaled to unit length too.
+    let db = vector_db(&[[1.0, 0.1], [2.0, 0.0], [0.1, 1.0], [0.0, 3.0], [-1.0, -1.0]].map(|v| (v.to_vec(), 0)));
+    let seeds = vec![vec![5.0, 0.0], vec![0.0, 0.5]];
+    let got = kmeans_checked(&db, "k: 2, similarity: 'COSINE', seedCentroids: [[5, 0], [0, 0.5]]", &[], KMeansRef { k: 2, cosine: true, ..KMEANS }, Some(&seeds));
+    assert_eq!(members(&got).len(), 2);
+}
+
+/// Cosine groups by direction, Euclidean by position: they differ on vectors of the same
+/// directions and different lengths.
+#[test]
+fn kmeans_cosine_and_euclidean_differ() {
+    // a, c, e point along x; b, d, f along y; a and b are short.
+    let points = [[1.0, 0.0], [0.0, 1.0], [100.0, 0.0], [0.0, 100.0], [100.0, 1.0], [1.0, 100.0]];
+    let db = vector_db(&points.map(|v| (v.to_vec(), 0)));
+    let ids: Vec<i64> = node_vectors(&db, &[]).iter().map(|(id, _)| *id).collect();
+    let by_direction = vec![vec![ids[0], ids[2], ids[4]], vec![ids[1], ids[3], ids[5]]];
+    let groups = |c: &BTreeMap<i64, i64>| members(c).into_values().collect::<Vec<_>>();
+    for seed in 0..5 {
+        let cosine = kmeans_checked(
+            &db,
+            &format!("k: 2, similarity: 'COSINE', numberOfRestarts: 4, randomSeed: {seed}"),
+            &[],
+            KMeansRef { k: 2, cosine: true, restarts: 4, seed, ..KMEANS },
+            None,
+        );
+        assert_eq!(groups(&cosine), by_direction, "seed {seed}");
+        let euclidean = kmeans_checked(
+            &db,
+            &format!("k: 2, numberOfRestarts: 4, randomSeed: {seed}"),
+            &[],
+            KMeansRef { k: 2, restarts: 4, seed, ..KMEANS },
+            None,
+        );
+        assert_ne!(groups(&euclidean), by_direction, "seed {seed}");
+    }
+    // Lengths do not matter to cosine: scaled vectors, the same clusters and distances.
+    let rows = kmeans_rows(&db, "{nodeProperty: 'v', k: 2, similarity: 'COSINE'}");
+    rows_of(&db, "MATCH (n) SET n.v = [x IN n.v | x * 7.5]");
+    assert_eq!(kmeans_rows(&db, "{nodeProperty: 'v', k: 2, similarity: 'COSINE'}").len(), rows.len());
+    let scaled = kmeans_rows(&db, "{nodeProperty: 'v', k: 2, similarity: 'COSINE'}");
+    for (n, (c, d, _)) in &rows {
+        assert_eq!(scaled[n].0, *c);
+        assert!((scaled[n].1 - d).abs() < 1e-6);
+    }
+}
+
+fn rows_of<S: GraphStore>(db: &Database<S>, q: &str) {
+    rows(db, q);
+}
+
+/// With a vector index that covers the label and property (same similarity), vectors come
+/// from it: the results are those of the property values.
+#[test]
+fn kmeans_reads_vector_indexes() {
+    let mut points = gaussian_points(5, 30, 4, 3.0, 1.0, 0x1DE);
+    // Integers, and numbers that f32 rounds.
+    points[3].0 = vec![1.0, 2.0, 3.0, 4.0];
+    points[7].0 = vec![0.1, 1.0 / 3.0, 1e-9, 123456.789];
+    let db = vector_db(&points);
+    rows(&db, "MATCH (n:P) WHERE n.group = 4 SET n.v = [x IN n.v | toInteger(x * 10)]");
+    let configs = [
+        "{nodeProperty: 'v', k: 5}",
+        "{nodeProperty: 'v', k: 5, initialSampler: 'kmeans++', computeSilhouette: true}",
+        "{nodeProperty: 'v', k: 4, similarity: 'COSINE'}",
+        "{nodeProperty: 'v', k: 3, similarity: 'COSINE', nodeLabels: 'X', initialSampler: 'kmeans++'}",
+        "{nodeProperty: 'v', nodeLabels: 'P', k: 6, numberOfRestarts: 3}",
+    ];
+    let all = |db: &Database<MemoryGraph>| configs.iter().map(|c| kmeans_rows(db, c)).collect::<Vec<_>>();
+    let without = all(&db);
+    // The reference reads the property values.
+    kmeans_checked(&db, "k: 5", &[], KMeansRef { k: 5, ..KMEANS }, None);
+    for index in [
+        "CREATE VECTOR INDEX e FOR (n:P) ON n.v OPTIONS {indexConfig: {`vector.dimensions`: 4, `vector.similarity_function`: 'euclidean'}}",
+        "CREATE VECTOR INDEX c FOR (n:P) ON n.v OPTIONS {indexConfig: {`vector.dimensions`: 4, `vector.similarity_function`: 'cosine'}}",
+        "CREATE VECTOR INDEX x FOR (n:X) ON n.v \
+         OPTIONS {indexConfig: {`vector.dimensions`: 4, `vector.similarity_function`: 'cosine', `vector.hnsw.enabled`: true}}",
+        "CREATE VECTOR INDEX h FOR (n:P) ON n.v \
+         OPTIONS {indexConfig: {`vector.dimensions`: 4, `vector.similarity_function`: 'euclidean', `vector.hnsw.enabled`: true}}",
+    ] {
+        rows(&db, index);
+        assert!(all(&db) == without, "{index}");
+        // After a change, the index follows.
+        rows(&db, "MATCH (n:P) WHERE n.group = 2 SET n.v = [x IN n.v | x + 2.5]");
+        let changed = all(&db);
+        assert!(changed != without);
+        let name = index.split(' ').nth(3).unwrap();
+        rows(&db, &format!("DROP INDEX {name}"));
+        assert!(all(&db) == changed, "{index}");
+        rows(&db, "MATCH (n:P) WHERE n.group = 2 SET n.v = [x IN n.v | x - 2.5]");
+        assert!(all(&db) == without, "{index}");
+    }
+    rows(&db, "MATCH (n:P) WHERE n.group = 2 SET n.v = [x IN n.v | x + 2.5]");
+    let changed = all(&db);
+    // Inside a transaction, vectors come from the properties as it sees them.
+    rows(&db, "CREATE VECTOR INDEX e FOR (n:P) ON n.v OPTIONS {indexConfig: {`vector.dimensions`: 4, `vector.similarity_function`: 'euclidean'}}");
+    let mut tx = db.begin().unwrap();
+    for (cfg, want) in configs.iter().zip(&changed) {
+        let q = format!(
+            "CALL algo.kmeans({cfg}) YIELD node, communityId, distanceFromCentroid, silhouette \
+             RETURN id(node), communityId, distanceFromCentroid, silhouette"
+        );
+        let got: KMeansRows = tx
+            .execute(&q)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| {
+                let s = if r[3] == ResultValue::Null { None } else { Some(float(&r[3])) };
+                (int(&r[0]), (int(&r[1]), float(&r[2]), s))
+            })
+            .collect();
+        assert!(got == *want, "{cfg} in a transaction");
+    }
+    tx.rollback();
+    // Nodes the index leaves out (another dimension, a value out of f32's range) fail as
+    // without it.
+    let errors = |db: &Database<MemoryGraph>| {
+        ["{nodeProperty: 'v'}", "{nodeProperty: 'v', similarity: 'COSINE'}"].map(|c| match db.execute(&format!("CALL algo.kmeans({c})")) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("{c} should fail"),
+        })
+    };
+    for change in ["MATCH (n:P) WHERE n.group = 1 WITH n LIMIT 1 SET n.v = [1, 2, 3]", "MATCH (n:P) WHERE n.group = 1 WITH n SKIP 1 LIMIT 1 SET n.v = [1, 2, 3, 1.0e300]"] {
+        let in_tx: Vec<String> = ["{nodeProperty: 'v'}", "{nodeProperty: 'v', similarity: 'COSINE'}"]
+            .iter()
+            .map(|c| {
+                let mut tx = db.begin().unwrap();
+                tx.execute(change).unwrap();
+                let e = tx.execute(&format!("CALL algo.kmeans({c})")).unwrap_err().to_string();
+                tx.rollback();
+                e
+            })
+            .collect();
+        rows(&db, change);
+        let indexed = errors(&db);
+        rows(&db, "DROP INDEX e");
+        assert_eq!(indexed, errors(&db), "{change}");
+        assert_eq!(in_tx, indexed, "{change}");
+        rows(&db, "CREATE VECTOR INDEX e FOR (n:P) ON n.v OPTIONS {indexConfig: {`vector.dimensions`: 4, `vector.similarity_function`: 'euclidean'}}");
+    }
+}
+
+/// Duplicate vectors, a single node, nodes without vectors in scope, and no nodes.
+#[test]
+fn kmeans_edge_cases() {
+    // Ten nodes, two distinct vectors: at most two communities, whatever k.
+    let points: Vec<(Vec<f64>, i64)> = (0..10).map(|i| (vec![(i % 2) as f64 * 4.0, 1.0], (i % 2) as i64)).collect();
+    let db = vector_db(&points);
+    for (cfg, s) in [
+        ("k: 5", KMeansRef { k: 5, ..KMEANS }),
+        ("k: 5, initialSampler: 'kmeans++'", KMeansRef { k: 5, plus_plus: true, ..KMEANS }),
+        ("k: 10, computeSilhouette: true", KMeansRef { k: 10, ..KMEANS }),
+        ("k: 2, similarity: 'COSINE', computeSilhouette: true", KMeansRef { k: 2, cosine: true, ..KMEANS }),
+        ("k: 1, computeSilhouette: true", KMeansRef { k: 1, ..KMEANS }),
+    ] {
+        let got = kmeans_checked(&db, cfg, &[], s, None);
+        let count = members(&got).len();
+        assert!(count <= 2 && (s.k == 1 || count == 2), "{cfg}: {count}");
+    }
+    // Duplicates are at distance 0, with silhouette 1 when the clusters are pure, 0 with one
+    // cluster.
+    let r = kmeans_rows(&db, "{nodeProperty: 'v', k: 2, computeSilhouette: true}");
+    assert!(r.values().all(|(_, d, s)| *d == 0.0 && *s == Some(1.0)), "{r:?}");
+    let r = kmeans_rows(&db, "{nodeProperty: 'v', k: 1, computeSilhouette: true}");
+    assert!(r.values().all(|(_, _, s)| *s == Some(0.0)), "{r:?}");
+    // One node.
+    let db = vector_db(&[(vec![3.0, 4.0], 0)]);
+    for cfg in ["{nodeProperty: 'v'}", "{nodeProperty: 'v', k: 1, computeSilhouette: true, similarity: 'COSINE'}"] {
+        let r = kmeans_rows(&db, cfg);
+        assert_eq!(r.len(), 1);
+        let (node, (c, d, _)) = r.into_iter().next().unwrap();
+        assert_eq!((c, d), (node, 0.0), "{cfg}");
+    }
+    // No nodes in scope: no rows, and the stats of nothing.
+    let db = Database::in_memory();
+    assert!(kmeans_rows(&db, "{nodeProperty: 'v'}").is_empty());
+    let stats = db.execute("CALL algo.kmeans.stats({nodeProperty: 'v', computeSilhouette: true})").unwrap();
+    assert_eq!(stats.rows[0][1..4], [ResultValue::List(Vec::new()), ResultValue::Null, ResultValue::Null]);
+    // Nodes outside nodeLabels need no vector.
+    rows(&db, "CREATE (:A {v: [1, 2]}), (:A {v: [2, 2]}), (:B), (:B {v: 'text'})");
+    assert_eq!(kmeans_rows(&db, "{nodeProperty: 'v', nodeLabels: 'A', k: 2}").len(), 2);
+}
+
+#[test]
+fn kmeans_errors() {
+    let db = Database::in_memory();
+    rows(&db, "CREATE (:A {v: [1, 2]}), (:A {v: [2.5, 2]})");
+    let err = |cfg: &str| match db.execute(&format!("CALL algo.kmeans({cfg})")) {
+        Err(e) => e,
+        Ok(r) => panic!("{cfg} should fail: {:?}", r.rows),
+    };
+    let message = |cfg: &str| err(cfg).to_string();
+    let a = |i: usize| int(&rows(&db, "MATCH (n:A) RETURN id(n) ORDER BY id(n)")[i][0]);
+    // Settings.
+    for (cfg, want) in [
+        ("{}", "`nodeProperty` is required"),
+        ("{nodeProperty: 1}", "`nodeProperty` must be a string, not INTEGER"),
+        ("{nodeProperty: 'v', k: 0}", "`k` must be at least 1, not 0"),
+        ("{nodeProperty: 'v', k: 1.5}", "`k` must be an integer, not FLOAT"),
+        ("{nodeProperty: 'v', maxIterations: 0}", "`maxIterations` must be at least 1, not 0"),
+        ("{nodeProperty: 'v', deltaThreshold: -0.1}", "`deltaThreshold` must be from 0 to 1, not -0.1"),
+        ("{nodeProperty: 'v', deltaThreshold: 1.5}", "`deltaThreshold` must be from 0 to 1, not 1.5"),
+        ("{nodeProperty: 'v', numberOfRestarts: 0}", "`numberOfRestarts` must be at least 1, not 0"),
+        ("{nodeProperty: 'v', randomSeed: -1}", "`randomSeed` must be at least 0, not -1"),
+        ("{nodeProperty: 'v', initialSampler: 'random'}", "`initialSampler` must be 'uniform' or 'kmeans++', not 'random'"),
+        ("{nodeProperty: 'v', similarity: 'MANHATTAN'}", "`similarity` must be 'EUCLIDEAN' or 'COSINE', not 'MANHATTAN'"),
+        ("{nodeProperty: 'v', computeSilhouette: 'yes'}", "`computeSilhouette` must be a boolean, not STRING"),
+        ("{nodeProperty: 'v', seedCentroids: [[1, 2]], k: 2}", "`seedCentroids` must hold k = 2 lists, not 1"),
+        ("{nodeProperty: 'v', seedCentroids: [[1, 2]], k: 1, numberOfRestarts: 2}", "`seedCentroids` cannot be combined with `numberOfRestarts` above 1"),
+        ("{nodeProperty: 'v', seedCentroids: [[1, 2]], k: 1, initialSampler: 'uniform'}", "`seedCentroids` cannot be combined with `initialSampler`"),
+        ("{nodeProperty: 'v', seedCentroids: [3], k: 1}", "`seedCentroids` entry 0 is INTEGER, not a list of numbers"),
+        ("{nodeProperty: 'v', seedCentroids: [[1, 'x']], k: 1}", "`seedCentroids` entry 0 holds STRING at index 1, not a number"),
+        ("{nodeProperty: 'v', seedCentroids: [[1, 2], []], k: 2}", "`seedCentroids` entry 1 is an empty list"),
+        ("{nodeProperty: 'v', seedCentroids: [[1, 2, 3]], k: 1}", "`seedCentroids` entry 0 has 3 dimensions, but the vectors have 2"),
+        ("{nodeProperty: 'v', seedCentroids: [[0, 0]], k: 1, similarity: 'COSINE'}", "`seedCentroids` entry 0 is all zeros, which has no direction for COSINE"),
+        ("{nodeProperty: 'v', seedCentroids: 'x', k: 1}", "`seedCentroids` must be a list, not STRING"),
+        ("{nodeProperty: 'v', relationshipTypes: 'T'}", "unknown setting `relationshipTypes` (known: nodeLabels, nodeProperty, k, maxIterations, deltaThreshold, numberOfRestarts, initialSampler, seedCentroids, similarity, computeSilhouette, randomSeed, consecutiveIds)"),
+        ("{nodeProperty: 'v', orientation: 'NATURAL'}", "unknown setting `orientation`"),
+        ("'v'", "the configuration must be a map, not STRING"),
+    ] {
+        match err(cfg) {
+            Error::Semantic(m) => assert!(m.starts_with(&format!("algo.kmeans: {want}")), "{cfg}: {m}"),
+            e => panic!("{cfg}: {e}"),
+        }
+    }
+    // Vectors: the first node with a problem is named.
+    let (a0, a1) = (a(0), a(1));
+    let mut cases: Vec<(&str, String)> = vec![
+        ("MATCH (n:A) WHERE id(n) = $a SET n.v = null", format!("`v` of node {a1} is missing")),
+        ("MATCH (n:A) WHERE id(n) = $a SET n.v = 'text'", format!("`v` of node {a1} is STRING, not a list of numbers")),
+        ("MATCH (n:A) WHERE id(n) = $a SET n.v = []", format!("`v` of node {a1} is an empty list")),
+        ("MATCH (n:A) WHERE id(n) = $a SET n.v = [1, 'x']", format!("`v` of node {a1} holds STRING at index 1, not a number")),
+        ("MATCH (n:A) WHERE id(n) = $a SET n.v = [1, 2, 3]", format!("`v` of node {a1} has 3 dimensions, but that of node {a0} has 2")),
+        ("MATCH (n:A) WHERE id(n) = $a SET n.v = [1, 1.0e300]", format!("`v` of node {a1} holds a number outside the range of 32-bit floats")),
+    ];
+    cases.push(("MATCH (n:A) WHERE id(n) = $a SET n.v = [1, 0.0 / 0.0]", format!("`v` of node {a1} holds NaN at index 1, not a finite number")));
+    for (change, want) in &cases {
+        let mut tx = db.begin().unwrap();
+        let q = change.replace("$a", &a1.to_string());
+        tx.execute(&q).unwrap();
+        let e = tx.execute("CALL algo.kmeans({nodeProperty: 'v'})").unwrap_err();
+        tx.rollback();
+        assert!(matches!(e, Error::Type(_)), "{q}: {e}");
+        assert!(e.to_string().ends_with(&format!("algo.kmeans: {want}")), "{q}: {e}");
+    }
+    // COSINE needs a direction.
+    rows(&db, &format!("MATCH (n:A) WHERE id(n) = {a1} SET n.v = [0, 0.0]"));
+    assert!(db.execute("CALL algo.kmeans({nodeProperty: 'v'})").is_ok());
+    assert!(
+        message("{nodeProperty: 'v', similarity: 'COSINE'}")
+            .ends_with(&format!("algo.kmeans: `v` of node {a1} is all zeros, which has no direction for COSINE"))
+    );
+}
+
+/// Inside a transaction the procedure sees the transaction's vectors; an expired time limit
+/// stops it, also while computing silhouettes.
+#[test]
+fn kmeans_in_transactions_and_timeouts() {
+    let db = vector_db(&gaussian_points(3, 20, 2, 5.0, 0.5, 7));
+    let committed = kmeans_rows(&db, "{nodeProperty: 'v', k: 3}");
+    let mut tx = db.begin().unwrap();
+    tx.execute("CREATE (:P {v: [100.0, 100.0]})").unwrap();
+    let r = tx
+        .execute("CALL algo.kmeans({nodeProperty: 'v', k: 3, consecutiveIds: true}) YIELD node, communityId, distanceFromCentroid \
+                  WHERE node.v = [100.0, 100.0] RETURN communityId, distanceFromCentroid")
+        .unwrap();
+    assert_eq!(r.rows.len(), 1);
+    let r = tx.execute("CALL algo.kmeans({nodeProperty: 'v', k: 3}) YIELD node RETURN count(*)").unwrap();
+    assert_eq!(r.rows[0][0], ResultValue::Int(61));
+    tx.rollback();
+    assert_eq!(kmeans_rows(&db, "{nodeProperty: 'v', k: 3}"), committed);
+    // Writing in a transaction: visible later in it.
+    let mut tx = db.begin().unwrap();
+    tx.execute("CALL algo.kmeans.write({nodeProperty: 'v', k: 3, writeProperty: 'c'})").unwrap();
+    let r = tx.execute("MATCH (n) WHERE n.c IS NOT NULL RETURN count(*)").unwrap();
+    assert_eq!(r.rows[0][0], ResultValue::Int(60));
+    tx.rollback();
+    let opts = graphbuff::QueryOptions::default().with_timeout(std::time::Duration::ZERO);
+    for q in [
+        "CALL algo.kmeans({nodeProperty: 'v'})",
+        "CALL algo.kmeans({nodeProperty: 'v', computeSilhouette: true, initialSampler: 'kmeans++'})",
+        "CALL algo.kmeans.stats({nodeProperty: 'v'})",
+        "CALL algo.kmeans.write({nodeProperty: 'v', writeProperty: 'late'})",
+    ] {
+        let e = db.execute_with_options(q, &Default::default(), &opts).unwrap_err();
+        assert!(matches!(e, Error::Timeout(_)), "{q}: {e}");
+    }
+    assert!(rows(&db, "MATCH (n) WHERE n.late IS NOT NULL RETURN n").is_empty());
+    // A limit that runs out while silhouettes are computed: 6,000 nodes take tens of millions
+    // of distances.
+    let db = vector_db(&gaussian_points(4, 1500, 8, 5.0, 1.0, 8));
+    let opts = graphbuff::QueryOptions::default().with_timeout(std::time::Duration::from_millis(50));
+    let started = std::time::Instant::now();
+    let e = db
+        .execute_with_options("CALL algo.kmeans({nodeProperty: 'v', computeSilhouette: true, maxIterations: 1})", &Default::default(), &opts)
+        .unwrap_err();
+    assert!(matches!(e, Error::Timeout(_)), "{e}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+}
+
+/// The same result on any number of CPU threads, on enough vectors for the assignment
+/// kernel to split them.
+#[test]
+fn kmeans_is_the_same_on_any_number_of_threads() {
+    let db = vector_db(&gaussian_points(12, 1700, 24, 3.0, 1.0, 0x7EAD));
+    for (cfg, s) in [
+        ("k: 12", KMeansRef { k: 12, ..KMEANS }),
+        (
+            "k: 16, similarity: 'COSINE', initialSampler: 'kmeans++', numberOfRestarts: 2",
+            KMeansRef { k: 16, cosine: true, plus_plus: true, restarts: 2, ..KMEANS },
+        ),
+    ] {
+        let call = format!("{{nodeProperty: 'v', {cfg}}}");
+        db.set_kernels(Arc::new(CpuKernels::with_threads(1)));
+        let want = kmeans_rows(&db, &call);
+        let groups = members(&want.iter().map(|(n, (c, _, _))| (*n, *c)).collect()).len();
+        assert!(groups > 1, "{cfg}");
+        kmeans_checked(&db, cfg, &[], s, None);
+        for threads in [2, 3, 8] {
+            db.set_kernels(Arc::new(CpuKernels::with_threads(threads)));
+            assert!(kmeans_rows(&db, &call) == want, "{cfg}: {threads} threads");
+        }
+    }
+    // Silhouettes, on fewer nodes.
+    let db = vector_db(&gaussian_points(5, 300, 6, 3.0, 1.0, 0x5117));
+    let call = "{nodeProperty: 'v', k: 5, computeSilhouette: true}";
+    db.set_kernels(Arc::new(CpuKernels::with_threads(1)));
+    let want = kmeans_rows(&db, call);
+    kmeans_checked(&db, "k: 5, computeSilhouette: true", &[], KMeansRef { k: 5, ..KMEANS }, None);
+    for threads in [2, 3, 8] {
+        db.set_kernels(Arc::new(CpuKernels::with_threads(threads)));
+        assert!(kmeans_rows(&db, call) == want, "silhouettes: {threads} threads");
+    }
 }

@@ -16,6 +16,7 @@
 //!   row order, equal to the engine's aggregates value for value.
 //!   [`Kernels::aggregate_counts`] does the same over walk counts.
 //! * [`Kernels::top_n`]: `ORDER BY column [DESC] LIMIT n` over rows.
+//! * [`Kernels::kmeans_assign`]: the nearest k-means centroid of each vector.
 //!
 //! Columns hold integers and floats only. A property with other values is `Unsupported`,
 //! and the caller runs the query on the row engine.
@@ -732,6 +733,74 @@ fn vector_scores_cpu(rows: &VectorRows, query: &[f64], similarity: VectorSimilar
         .collect()
 }
 
+/// How k-means measures a vector's distance to a centroid ([`Kernels::kmeans_assign`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KMeansMetric {
+    /// The squared Euclidean distance, summed in `f64` in dimension order.
+    Euclidean,
+    /// For unit vectors: `2 - 2·dot`, the squared distance on the unit sphere, with the dot
+    /// product summed in `f32` ([`dot_f32`]) and the result rounded to `f32`, then at least
+    /// 0. The nearest centroid is the one of largest dot product.
+    Cosine,
+}
+
+impl KMeansMetric {
+    /// The distance from `v` to `centroid`.
+    pub fn distance(self, centroid: &[f32], v: &[f32]) -> f64 {
+        match self {
+            KMeansMetric::Euclidean => {
+                centroid.iter().zip(v).map(|(c, x)| (f64::from(*x) - f64::from(*c)).powi(2)).sum()
+            }
+            KMeansMetric::Cosine => chord(dot_f32(centroid, v)),
+        }
+    }
+
+    /// The nearest of `centroids` (`d` each) to `v` and its distance; on a tie the lowest.
+    pub fn nearest(self, centroids: &[f32], d: usize, v: &[f32]) -> (u32, f64) {
+        match self {
+            KMeansMetric::Euclidean => {
+                let mut best = (0, f64::INFINITY);
+                for (c, row) in centroids.chunks_exact(d).enumerate() {
+                    let s = self.distance(row, v);
+                    if s < best.1 {
+                        best = (c as u32, s);
+                    }
+                }
+                best
+            }
+            KMeansMetric::Cosine => {
+                let mut best = (0, f32::NEG_INFINITY);
+                for (c, row) in centroids.chunks_exact(d).enumerate() {
+                    let s = dot_f32(row, v);
+                    if s > best.1 {
+                        best = (c as u32, s);
+                    }
+                }
+                (best.0, chord(best.1))
+            }
+        }
+    }
+}
+
+/// `2 - 2·dot` in `f32`, at least 0.
+fn chord(dot: f32) -> f64 {
+    f64::from(2.0 - 2.0 * dot).max(0.0)
+}
+
+/// The dot product of `a` and `b` in `f32`: four sums side by side (dimensions `i`, `i+4`,
+/// … each), added in order, then the dimensions past the last multiple of four.
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let mut s = [0f32; 4];
+    let ((ca, ra), (cb, rb)) = (a.as_chunks::<4>(), b.as_chunks::<4>());
+    for (x, y) in ca.iter().zip(cb) {
+        for i in 0..4 {
+            s[i] += x[i] * y[i];
+        }
+    }
+    let tail: f32 = ra.iter().zip(rb).map(|(x, y)| x * y).sum();
+    s[0] + s[1] + s[2] + s[3] + tail
+}
+
 /// One hop of a [`Kernels::walk`]: relationships of `types` in `dir`, then only the nodes
 /// set in `mask` keep their counts (`None`: all do).
 #[derive(Clone, Copy, Debug)]
@@ -932,6 +1001,12 @@ pub trait Kernels: Send + Sync {
     fn vector_scores(&self, rows: &VectorRows, query: &[f64], similarity: VectorSimilarity) -> VectorScores {
         VectorScores { values: vector_scores_cpu(rows, query, similarity, 0..rows.len()), f32_terms: 0 }
     }
+
+    /// One k-means assignment: for each of `vectors` (`d` each), the nearest of
+    /// `centroids` (`d` each, at least one) by `metric` ([`KMeansMetric::nearest`]), on a
+    /// tie the lowest, and its distance to it. Each vector's result is computed alone, so
+    /// it does not depend on how the vectors are split.
+    fn kmeans_assign(&self, vectors: &[f32], d: usize, centroids: &[f32], metric: KMeansMetric) -> (Vec<u32>, Vec<f64>);
 }
 
 /// The CPU implementation of [`Kernels`]: independent work (rows of an expand or select,
@@ -1624,7 +1699,23 @@ impl Kernels for CpuKernels {
     ) -> Refinement {
         crate::leiden::refinement(self, graph, community, settings, seed)
     }
+
+    fn kmeans_assign(&self, vectors: &[f32], d: usize, centroids: &[f32], metric: KMeansMetric) -> (Vec<u32>, Vec<f64>) {
+        let n = vectors.len() / d;
+        // Each vector weighs its operations: one per dimension and centroid.
+        let work = n.saturating_mul(centroids.len());
+        let parts = if work < KMEANS_PARALLEL_MIN { 1 } else { self.threads.min(n).max(1) };
+        let step = n.div_ceil(parts).max(1);
+        let ranges = (0..parts).map(|p| (p * step).min(n)..((p + 1) * step).min(n)).filter(|r| !r.is_empty()).collect();
+        let parts = self.run(ranges, |r| {
+            vectors[r.start * d..r.end * d].chunks_exact(d).map(|v| metric.nearest(centroids, d, v)).collect::<Vec<_>>()
+        });
+        parts.into_iter().flatten().unzip()
+    }
 }
+
+/// Operations below which [`Kernels::kmeans_assign`] stays on the calling thread.
+const KMEANS_PARALLEL_MIN: usize = 1 << 22;
 
 /// The nodes of each colour of `color` (from [`Kernels::k1_coloring`]), ascending: the
 /// classes of [`Kernels::label_propagation_step`], colour 0 first.
@@ -2070,7 +2161,37 @@ mod tests {
                 out.push((format!("leiden {what}"), v));
             }
         }
+        // k-means assignments of a vector per node to 16 centroids, both metrics.
+        let d = 24;
+        let n = csr.node_count();
+        let vectors: Vec<f32> = (0..n * d).map(|i| ((i * 7919 % 1009) as f32 - 504.0) / 97.0).collect();
+        let mut units = vectors.clone();
+        for u in units.chunks_exact_mut(d) {
+            let norm = u.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+            u.iter_mut().for_each(|x| *x = (f64::from(*x) / norm) as f32);
+        }
+        for (v, metric) in [(&vectors, KMeansMetric::Euclidean), (&units, KMeansMetric::Cosine)] {
+            let centroids: Vec<f32> = v.iter().copied().step_by(3).take(16 * d).collect();
+            if centroids.len() < d {
+                continue;
+            }
+            let (cluster, distance) = cpu.kmeans_assign(v, d, &centroids, metric);
+            let mut out_v = wide(cluster);
+            out_v.extend(bits(&distance));
+            out.push((format!("kmeans_assign {metric:?}"), out_v));
+        }
         out
+    }
+
+    #[test]
+    fn kmeans_assign_takes_the_nearest_centroid() {
+        let k = CpuKernels::with_threads(2);
+        // Ties go to the lower centroid.
+        let (c, dist) = k.kmeans_assign(&[0.0, 1.0, 2.0, 3.0], 1, &[1.0, 3.0, 1.0], KMeansMetric::Euclidean);
+        assert_eq!((c, dist), (vec![0, 0, 0, 1], vec![1.0, 0.0, 1.0, 0.0]));
+        let (c, dist) = k.kmeans_assign(&[1.0, 0.0, 0.0, 1.0, -1.0, 0.0], 2, &[0.0, 1.0, 1.0, 0.0], KMeansMetric::Cosine);
+        assert_eq!((c, dist), (vec![1, 0, 0], vec![0.0, 0.0, 2.0]));
+        assert_eq!(dot_f32(&[1.0, 2.0, 3.0, 4.0, 5.0], &[1.0; 5]), 15.0);
     }
 
     /// Core values by peeling, one node at a time: a node of the smallest degree left goes,

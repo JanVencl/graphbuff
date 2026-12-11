@@ -82,12 +82,17 @@ pub(crate) fn for_each_entity(
 /// The f32 row of a vector `value` as a [`Matrix`] keeps it (unit length for cosine), or
 /// `None` if the index skips it.
 fn matrix_row(value: &Value, dimensions: u32, similarity: Similarity) -> Option<Vec<f32>> {
-    let v = indexed_vector(value, dimensions, similarity)?;
+    Some(row_of(&indexed_vector(value, dimensions, similarity)?, similarity))
+}
+
+/// The f32 row of vector `v` (finite numbers; not all zero for cosine) as a [`Matrix`]
+/// keeps it: each number rounded to f32, for cosine after scaling to unit length.
+pub(crate) fn row_of(v: &[f64], similarity: Similarity) -> Vec<f32> {
     let scale = match similarity {
         Similarity::Cosine => 1.0 / v.iter().map(|x| x * x).sum::<f64>().sqrt(),
         Similarity::Euclidean => 1.0,
     };
-    Some(v.iter().map(|x| (x * scale) as f32).collect())
+    v.iter().map(|x| (x * scale) as f32).collect()
 }
 
 /// What a vector index keeps of an entity: its row, and its value of each filter property.

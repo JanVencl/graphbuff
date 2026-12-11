@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use graphbuff_core::{
-    Bits, CpuKernels, Csr, Direction, GraphStore, Hop, Kernels, LeidenSettings, LouvainSettings, MemoryGraph, NodeId,
+    Bits, CpuKernels, Csr, Direction, GraphStore, Hop, KMeansMetric, Kernels, LeidenSettings, LouvainSettings, MemoryGraph, NodeId,
     UndirectedGraph, VectorRows, VectorSimilarity, color_classes, dense_communities, leiden, louvain,
 };
 use graphbuff_gpu::WgpuKernels;
@@ -338,4 +338,25 @@ fn patched_vector_rows_score_as_they_are() {
     patch(&mut rows, &[3, 17]);
     patch(&mut rows, &[250]);
     check(&rows, "two patches");
+}
+
+/// k-means assignments run on the CPU with the GPU backend: the same clusters and
+/// distances, bit for bit.
+#[test]
+fn kmeans_assignments_match_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let cpu = CpuKernels::new();
+    let mut rng = Rng(0x6B6D);
+    for (n, d, k) in [(1, 3, 1), (500, 7, 9), (20_000, 32, 16)] {
+        for (metric, unit) in [(KMeansMetric::Euclidean, false), (KMeansMetric::Cosine, true)] {
+            let (rows, _) = vector_rows(&mut rng, n, d, unit, 10.0);
+            let v = rows.data();
+            let centroids: Vec<f32> = v.chunks_exact(d).step_by((n / k).max(1)).take(k).flatten().copied().collect();
+            let (ca, da) = cpu.kmeans_assign(v, d, &centroids, metric);
+            let (cb, db) = gpu.kmeans_assign(v, d, &centroids, metric);
+            let bits = |x: &[f64]| x.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!((ca, bits(&da)), (cb, bits(&db)), "{n} vectors, {metric:?}");
+        }
+    }
+    assert_eq!(gpu.error(), None);
 }
