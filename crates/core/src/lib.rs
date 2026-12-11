@@ -11,7 +11,7 @@
 //! * [`Kernels`] / [`CpuKernels`]: batched expand, filter, aggregate and Top-N kernels over
 //!   it.
 //! * [`UndirectedGraph`] / [`RelWeights`]: a weighted undirected view of it, for community
-//!   detection.
+//!   detection; [`CommunityWeights`]: the modularity and conductance of communities on it.
 //! * [`rng::SplitMix64`]: a seeded random number generator.
 
 pub mod accounting;
@@ -56,5 +56,5 @@ pub use store::{
 pub use spatial::{Crs, Point};
 pub use temporal::{Duration, Temporal, TemporalKind};
 pub use tz::Tz;
-pub use undirected::{RelWeights, UndirectedGraph};
+pub use undirected::{CommunityWeights, RelWeights, UndirectedGraph};
 pub use value::{NodeId, Path, RelId, Value, format_float, take_items, write_quoted};

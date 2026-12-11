@@ -380,6 +380,7 @@ fn check<S: GraphStore>(db: &Database<S>) {
     check_k1coloring(db, &nodes, &rels);
     check_node_labels(db, &nodes, &rels);
     check_consecutive_ids(db);
+    check_quality(db);
 }
 
 /// `algo.k1coloring`: the reference colouring of the chosen types with the chosen seed, the
@@ -473,6 +474,196 @@ fn check_node_labels<S: GraphStore>(db: &Database<S>, nodes: &[i64], rels: &Rels
     assert!(triangles > 0 && left_out > 0, "{triangles} triangles, {left_out} sources left out");
 }
 
+/// Relationships with a weight: start id, end id, type, weight (`None`: no value).
+type WeightedRels = [(i64, i64, String, Option<f64>)];
+
+/// Relationships with their property `key` as weight, from Cypher.
+fn weighted_edges<S: GraphStore>(db: &Database<S>, key: &str) -> Vec<(i64, i64, String, Option<f64>)> {
+    rows(db, &format!("MATCH (a)-[r]->(b) RETURN id(a), id(b), type(r), r.{key}"))
+        .iter()
+        .map(|r| {
+            let ResultValue::String(t) = &r[2] else { panic!() };
+            let w = match r[3] {
+                ResultValue::Null => None,
+                ResultValue::Int(i) => Some(i as f64),
+                ref v => Some(float(v)),
+            };
+            (int(&r[0]), int(&r[1]), t.to_string(), w)
+        })
+        .collect()
+}
+
+/// Node id → property `key`, for the nodes where it is an integer, from Cypher.
+fn int_property<S: GraphStore>(db: &Database<S>, key: &str) -> BTreeMap<i64, i64> {
+    rows(db, &format!("MATCH (n) RETURN id(n), n.{key}"))
+        .iter()
+        .filter_map(|r| match r[1] {
+            ResultValue::Int(c) => Some((int(&r[0]), c)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Per community id: the weight of the relationships with both ends in it (L), the sum of
+/// its nodes' strengths (d) and the weight of those with one end in it (cut).
+type CommunitySums = BTreeMap<i64, [f64; 3]>;
+
+/// The sums for `community` (node id → community; negative, or no entry: none) over `rels`
+/// of `types` (empty = all), each weighing its weight (1 without one, or without
+/// `weighted`), and the total weight m.
+fn quality_ref(community: &BTreeMap<i64, i64>, rels: &WeightedRels, types: &[&str], weighted: bool) -> (CommunitySums, f64) {
+    let mut sums: CommunitySums = community.values().filter(|c| **c >= 0).map(|c| (*c, [0.0; 3])).collect();
+    let of = |n: &i64| community.get(n).copied().filter(|c| *c >= 0);
+    let mut m = 0.0;
+    for (a, b, t, w) in rels {
+        if !types.is_empty() && !types.contains(&t.as_str()) {
+            continue;
+        }
+        let w = if weighted { w.unwrap_or(1.0) } else { 1.0 };
+        m += w;
+        let ends = [of(a), of(b)];
+        for c in ends.iter().flatten() {
+            sums.get_mut(c).unwrap()[1] += w;
+        }
+        match ends {
+            // Both ends in one community; a self-loop once.
+            [Some(x), Some(y)] if x == y => sums.get_mut(&x).unwrap()[0] += w,
+            _ => {
+                for c in ends.iter().flatten() {
+                    sums.get_mut(c).unwrap()[2] += w;
+                }
+            }
+        }
+    }
+    (sums, m)
+}
+
+/// L/m - (d/2m)^2 as (4 m L - d^2) / 4 m^2, from whole numbers: the exact value rounded
+/// once. 0 if m is 0.
+fn exact_modularity(l: f64, d: f64, m: f64) -> f64 {
+    assert!([l, d, m].iter().all(|x| x.fract() == 0.0 && *x < 1e6), "{l}, {d}, {m}");
+    let (l, d, m) = (l as i128, d as i128, m as i128);
+    if m == 0 { 0.0 } else { (4 * m * l - d * d) as f64 / (4 * m * m) as f64 }
+}
+
+/// (communityId, modularity) of `algo.modularity(cfg)`, in its order.
+fn modularity_rows<S: GraphStore>(db: &Database<S>, cfg: &str) -> Vec<(i64, f64)> {
+    rows(db, &format!("CALL algo.modularity({cfg}) YIELD communityId, modularity RETURN communityId, modularity"))
+        .iter()
+        .map(|r| (int(&r[0]), float(&r[1])))
+        .collect()
+}
+
+/// (community, conductance) of `algo.conductance(cfg)`, in its order; `None` for null.
+fn conductance_rows<S: GraphStore>(db: &Database<S>, cfg: &str) -> Vec<(i64, Option<f64>)> {
+    rows(db, &format!("CALL algo.conductance({cfg}) YIELD community, conductance RETURN community, conductance"))
+        .iter()
+        .map(|r| (int(&r[0]), if r[1] == ResultValue::Null { None } else { Some(float(&r[1])) }))
+        .collect()
+}
+
+/// Checks both procedures with `cfg` against the reference `want`: one row per community,
+/// ascending. With `exact` (whole-number weights), modularity is the exact value rounded
+/// once and conductance cut / d, bit for bit; otherwise both to 1e-12.
+fn check_quality_rows<S: GraphStore>(db: &Database<S>, cfg: &str, want: &(CommunitySums, f64), exact: bool) {
+    let (sums, m) = want;
+    let ids: Vec<i64> = sums.keys().copied().collect();
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
+    let q = modularity_rows(db, cfg);
+    assert_eq!(q.iter().map(|r| r.0).collect::<Vec<_>>(), ids, "{cfg}: modularity rows");
+    for ((id, got), [l, d, _]) in q.iter().zip(sums.values()) {
+        if exact {
+            assert_eq!(got.to_bits(), exact_modularity(*l, *d, *m).to_bits(), "{cfg}: modularity of {id}: {got}");
+        } else {
+            assert!(close(*got, l / m - (d / (2.0 * m)).powi(2)), "{cfg}: modularity of {id}: {got}");
+        }
+    }
+    // The rows add up to the modularity of the whole assignment.
+    let total: f64 = q.iter().map(|r| r.1).sum();
+    let whole: f64 = sums.values().map(|[l, d, _]| l / m - (d / (2.0 * m)).powi(2)).sum();
+    assert!(close(total, if *m == 0.0 { 0.0 } else { whole }), "{cfg}: total {total} vs {whole}");
+    let c = conductance_rows(db, cfg);
+    assert_eq!(c.iter().map(|r| r.0).collect::<Vec<_>>(), ids, "{cfg}: conductance rows");
+    for ((id, got), [_, d, cut]) in c.iter().zip(sums.values()) {
+        let want = (*d > 0.0).then(|| cut / d);
+        match (got, want) {
+            (Some(g), Some(w)) if !exact => assert!(close(*g, w), "{cfg}: conductance of {id}: {g} vs {w}"),
+            _ => assert_eq!(got.map(f64::to_bits), want.map(f64::to_bits), "{cfg}: conductance of {id}: {got:?}"),
+        }
+    }
+}
+
+/// `algo.modularity` and `algo.conductance` against the sums over the edge list: blocks of
+/// 40 ids as communities, nodes in none (a negative id, no value, a null), a community
+/// without relationships, whole and fractional weights with some missing, labelled
+/// subgraphs; then the components of `algo.wcc` as communities.
+fn check_quality<S: GraphStore>(db: &Database<S>) {
+    rows(db, "MATCH (n:N) SET n.community = n.id / 40");
+    rows(db, "MATCH (n:N) WHERE n.id % 17 = 3 SET n.community = -1 - n.id % 3");
+    rows(db, "MATCH (n:N) WHERE n.id % 13 = 6 REMOVE n.community");
+    rows(db, "MATCH (n:N) WHERE n.id % 29 = 11 SET n.community = null");
+    // Nodes 190 to 199 have no relationships.
+    rows(db, "MATCH (n:N) WHERE n.id >= 195 SET n.community = 1000");
+    rows(db, "MATCH ()-[r]->() WHERE id(r) % 5 <> 0 SET r.weight = id(r) % 4");
+    rows(db, "MATCH ()-[r]->() WHERE id(r) % 3 <> 0 SET r.share = toFloat(id(r) % 7) / 3.0");
+    let labels = labels(db);
+    let community = int_property(db, "community");
+    let ids: BTreeSet<i64> = community.values().copied().filter(|c| *c >= 0).collect();
+    assert_eq!(ids, BTreeSet::from([0, 1, 2, 3, 4, 1000]));
+    assert!(community.values().any(|c| *c < 0) && community.len() < labels.len());
+    for (want, types, weight, cfg) in [
+        (vec![], vec![], None, "{communityProperty: 'community'}"),
+        (vec![], vec![], Some("weight"), "{communityProperty: 'community', relationshipWeightProperty: 'weight'}"),
+        (
+            vec![],
+            vec!["A"],
+            Some("weight"),
+            "{communityProperty: 'community', relationshipTypes: 'A', relationshipWeightProperty: 'weight', \
+             orientation: 'REVERSE'}",
+        ),
+        (vec![], vec!["B"], None, "{communityProperty: 'community', relationshipTypes: ['B'], relationshipWeightProperty: null}"),
+        (vec!["X"], vec![], None, "{communityProperty: 'community', nodeLabels: 'X'}"),
+        (
+            vec!["X", "Y"],
+            vec!["A"],
+            Some("weight"),
+            "{communityProperty: 'community', nodeLabels: ['Y', 'X'], relationshipTypes: 'A', relationshipWeightProperty: 'weight'}",
+        ),
+        (vec![], vec![], Some("share"), "{communityProperty: 'community', relationshipWeightProperty: 'share'}"),
+        (
+            vec!["Y"],
+            vec!["A", "B"],
+            Some("share"),
+            "{communityProperty: 'community', nodeLabels: 'Y', relationshipTypes: ['A', 'B'], relationshipWeightProperty: 'share'}",
+        ),
+        (vec!["Missing"], vec![], None, "{communityProperty: 'community', nodeLabels: 'Missing'}"),
+    ] {
+        let keep: BTreeSet<i64> =
+            labels.iter().filter(|(_, l)| want.is_empty() || l.iter().any(|l| want.contains(&l.as_str()))).map(|(n, _)| *n).collect();
+        let rels: Vec<_> =
+            weighted_edges(db, weight.unwrap_or("weight")).into_iter().filter(|r| keep.contains(&r.0) && keep.contains(&r.1)).collect();
+        let sub: BTreeMap<i64, i64> = community.iter().filter(|(n, _)| keep.contains(n)).map(|(n, c)| (*n, *c)).collect();
+        let reference = quality_ref(&sub, &rels, &types, weight.is_some());
+        check_quality_rows(db, cfg, &reference, weight != Some("share"));
+        if want.is_empty() && types.is_empty() {
+            // Community 1000 has no relationships: no share of modularity, no conductance.
+            assert!(modularity_rows(db, cfg).contains(&(1000, 0.0)), "{cfg}");
+            assert_eq!(conductance_rows(db, cfg).last(), Some(&(1000, None)), "{cfg}");
+        }
+    }
+    // Components as communities: nothing leaves them.
+    rows(db, "CALL algo.wcc() YIELD node, componentId SET node.community = componentId");
+    let component = int_property(db, "community");
+    let (nodes, rels) = edges(db);
+    assert_eq!(component, wcc_ref(&nodes, &rels, &[]));
+    let reference = quality_ref(&component, &weighted_edges(db, "weight"), &[], true);
+    let cfg = "{communityProperty: 'community', relationshipWeightProperty: 'weight'}";
+    check_quality_rows(db, cfg, &reference, true);
+    let conductance = conductance_rows(db, cfg);
+    assert!(conductance.iter().all(|(_, c)| c.is_none_or(|c| c == 0.0)), "{conductance:?}");
+    assert!(conductance.iter().any(|(_, c)| c.is_none()) && conductance.iter().any(|(_, c)| c.is_some()));
+}
+
 /// `consecutiveIds`: 0, 1, 2, … in the order of each component's smallest node id.
 fn check_consecutive_ids<S: GraphStore>(db: &Database<S>) {
     for cfg in ["relationshipTypes: 'B'", "nodeLabels: ['X', 'Y'], relationshipTypes: 'A'"] {
@@ -510,7 +701,15 @@ fn composes_errors_and_transactions() {
     assert_eq!(
         listed[0][0],
         ResultValue::List(
-            ["algo.bfs", "algo.k1coloring", "algo.pageRank", "algo.triangleCount", "algo.wcc"]
+            [
+                "algo.bfs",
+                "algo.conductance",
+                "algo.k1coloring",
+                "algo.modularity",
+                "algo.pageRank",
+                "algo.triangleCount",
+                "algo.wcc",
+            ]
                 .map(|s| ResultValue::String(s.into()))
                 .to_vec()
         )
@@ -575,7 +774,12 @@ fn composes_errors_and_transactions() {
     assert_eq!(rows(&db, all)[0], [ResultValue::Int(5), ResultValue::Int(1)]);
     // An expired time limit stops the call.
     let opts = graphbuff::QueryOptions::default().with_timeout(std::time::Duration::ZERO);
-    for q in ["CALL algo.triangleCount()", "CALL algo.k1coloring()"] {
+    for q in [
+        "CALL algo.triangleCount()",
+        "CALL algo.k1coloring()",
+        "CALL algo.modularity({communityProperty: 'n'})",
+        "CALL algo.conductance({communityProperty: 'n'})",
+    ] {
         let e = db.execute_with_options(q, &Default::default(), &opts).unwrap_err();
         assert!(matches!(e, Error::Timeout(_)), "{q}: {e}");
     }
@@ -682,4 +886,209 @@ fn gpu_backend<S: GraphStore>(db: &Database<S>) {
         Err(e) => eprintln!("GPU kernels skipped: {e}"),
     }
     let _ = db;
+}
+
+/// The example of the Neo4j GDS documentation for `gds.modularity.stream` and
+/// `gds.conductance.stream`: GDS's values, each the exact one rounded once.
+#[test]
+fn quality_of_the_gds_example() {
+    let db = Database::in_memory();
+    rows(
+        &db,
+        "CREATE (alice:User {name: 'Alice', community: 3}), (bridget:User {name: 'Bridget', community: 2}), \
+         (charles:User {name: 'Charles', community: 2}), (doug:User {name: 'Doug', community: 3}), \
+         (mark:User {name: 'Mark', community: 5}), (michael:User {name: 'Michael', community: 5}), \
+         (alice)-[:LINK {weight: 1}]->(bridget), (alice)-[:LINK {weight: 1}]->(charles), \
+         (charles)-[:LINK {weight: 1}]->(bridget), (alice)-[:LINK {weight: 5}]->(doug), \
+         (mark)-[:LINK {weight: 1}]->(doug), (mark)-[:LINK {weight: 1}]->(michael), \
+         (michael)-[:LINK {weight: 1}]->(mark)",
+    );
+    let cfg = "{communityProperty: 'community', relationshipWeightProperty: 'weight'}";
+    let q = modularity_rows(&db, cfg);
+    assert_eq!(q, [(2, 7.0 / 121.0), (3, 51.0 / 484.0), (5, 63.0 / 484.0)]);
+    let shown: Vec<String> = q.iter().map(|(_, x)| format!("{x:.15}")).collect();
+    assert_eq!(shown, ["0.057851239669421", "0.105371900826446", "0.130165289256198"]);
+    let total = rows(&db, &format!("CALL algo.modularity({cfg}) YIELD modularity RETURN sum(modularity)"));
+    assert_eq!(format!("{:.15}", float(&total[0][0])), "0.293388429752066");
+    assert_eq!(conductance_rows(&db, cfg), [(2, Some(0.5)), (3, Some(3.0 / 13.0)), (5, Some(0.2))]);
+    // Unweighted, m = 7.
+    let cfg = "{communityProperty: 'community'}";
+    assert_eq!(modularity_rows(&db, cfg), [(2, 12.0 / 196.0), (3, 3.0 / 196.0), (5, 31.0 / 196.0)]);
+    assert_eq!(conductance_rows(&db, cfg), [(2, Some(0.5)), (3, Some(0.6)), (5, Some(0.2))]);
+    // The same as the reference over Cypher's edge list.
+    let reference = quality_ref(&int_property(&db, "community"), &weighted_edges(&db, "weight"), &[], true);
+    check_quality_rows(&db, "{communityProperty: 'community', relationshipWeightProperty: 'weight'}", &reference, true);
+}
+
+/// Rings of r cliques of s nodes, each clique joined to the next by one relationship: per
+/// clique L = s(s-1)/2, cut = 2 and d = s(s-1) + 2, and m = r (s(s-1)/2 + 1). Each
+/// clique's share of modularity is L/m - 1/r^2 and its conductance 2/d.
+#[test]
+fn quality_of_rings_of_cliques() {
+    for (r, s) in [(3, 3), (4, 5), (12, 4), (30, 7)] {
+        let db = Database::in_memory();
+        rows(&db, &format!("UNWIND range(0, {}) AS i CREATE (:V {{i: i, clique: i / {s}}})", r * s - 1));
+        rows(&db, "MATCH (a:V), (b:V) WHERE a.clique = b.clique AND a.i < b.i CREATE (a)-[:IN]->(b)");
+        rows(
+            &db,
+            &format!("MATCH (a:V), (b:V) WHERE a.i % {s} = {s} - 1 AND b.i = (a.i + 1) % {} CREATE (a)-[:NEXT]->(b)", r * s),
+        );
+        let what = format!("{r} cliques of {s}");
+        let (l, d, m) = (s * (s - 1) / 2, s * (s - 1) + 2, r * (s * (s - 1) / 2 + 1));
+        // L/m - 1/r^2 as one fraction of whole numbers, rounded once.
+        let share = (l * r * r - m) as f64 / (m * r * r) as f64;
+        let q = modularity_rows(&db, "{communityProperty: 'clique'}");
+        assert_eq!(q, (0..r).map(|c| (c, share)).collect::<Vec<_>>(), "{what}");
+        let total: f64 = q.iter().map(|x| x.1).sum();
+        assert!((total - ((r * l) as f64 / m as f64 - 1.0 / r as f64)).abs() < 1e-12, "{what}: {total}");
+        let c = conductance_rows(&db, "{communityProperty: 'clique'}");
+        assert_eq!(c, (0..r).map(|c| (c, Some(2.0 / d as f64))).collect::<Vec<_>>(), "{what}");
+        // Without the joins the cliques are apart: (r - 1) / r^2 each, nothing leaves them.
+        let apart = "{communityProperty: 'clique', relationshipTypes: 'IN'}";
+        let share = (r - 1) as f64 / (r * r) as f64;
+        assert_eq!(modularity_rows(&db, apart), (0..r).map(|c| (c, share)).collect::<Vec<_>>(), "{what}");
+        assert_eq!(conductance_rows(&db, apart), (0..r).map(|c| (c, Some(0.0))).collect::<Vec<_>>(), "{what}");
+    }
+}
+
+/// Zachary's karate club, its 78 friendships among 34 members numbered from 1, split into
+/// its two factions: modularity 0.3715 to four places.
+#[test]
+fn quality_of_the_karate_club() {
+    const FRIENDS: [(i64, i64); 78] = [
+        (2, 1), (3, 1), (3, 2), (4, 1), (4, 2), (4, 3), (5, 1), (6, 1), (7, 1), (7, 5), (7, 6), (8, 1), (8, 2),
+        (8, 3), (8, 4), (9, 1), (9, 3), (10, 3), (11, 1), (11, 5), (11, 6), (12, 1), (13, 1), (13, 4), (14, 1),
+        (14, 2), (14, 3), (14, 4), (17, 6), (17, 7), (18, 1), (18, 2), (20, 1), (20, 2), (22, 1), (22, 2),
+        (26, 24), (26, 25), (28, 3), (28, 24), (28, 25), (29, 3), (30, 24), (30, 27), (31, 2), (31, 9), (32, 1),
+        (32, 25), (32, 26), (32, 29), (33, 3), (33, 9), (33, 15), (33, 16), (33, 19), (33, 21), (33, 23),
+        (33, 24), (33, 30), (33, 31), (33, 32), (34, 9), (34, 10), (34, 14), (34, 15), (34, 16), (34, 19),
+        (34, 20), (34, 21), (34, 23), (34, 24), (34, 27), (34, 28), (34, 29), (34, 30), (34, 31), (34, 32),
+        (34, 33),
+    ];
+    // The officer's faction; the others side with the instructor.
+    const OFFICER: [i64; 18] = [9, 10, 15, 16, 19, 21, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34];
+    let db = Database::in_memory();
+    rows(&db, &format!("UNWIND range(1, 34) AS i CREATE (:Member {{id: i, faction: CASE WHEN i IN {OFFICER:?} THEN 1 ELSE 0 END}})"));
+    let pairs: Vec<String> = FRIENDS.iter().map(|(a, b)| format!("[{a}, {b}]")).collect();
+    rows(
+        &db,
+        &format!(
+            "UNWIND [{}] AS p MATCH (a:Member {{id: p[0]}}), (b:Member {{id: p[1]}}) CREATE (a)-[:FRIEND]->(b)",
+            pairs.join(", ")
+        ),
+    );
+    let cfg = "{communityProperty: 'faction'}";
+    // m = 78; L = 33 and 35, d = 76 and 80: (4 m L - d^2) / 4 m^2 = 565/3042 for both.
+    let q = modularity_rows(&db, cfg);
+    assert_eq!(q, [(0, 565.0 / 3042.0), (1, 565.0 / 3042.0)]);
+    let total = rows(&db, &format!("CALL algo.modularity({cfg}) YIELD modularity RETURN sum(modularity)"));
+    assert_eq!(format!("{:.4}", float(&total[0][0])), "0.3715");
+    // 10 friendships cross the split.
+    assert_eq!(conductance_rows(&db, cfg), [(0, Some(10.0 / 76.0)), (1, Some(10.0 / 80.0))]);
+    let reference = quality_ref(&int_property(&db, "faction"), &weighted_edges(&db, "none"), &[], false);
+    check_quality_rows(&db, cfg, &reference, true);
+}
+
+/// Self-loops, parallel and two-way relationships, weights given and missing, nodes in no
+/// community, a community without relationships, restrictions, a transaction's own
+/// changes, an empty graph, and the errors.
+#[test]
+fn quality_edge_cases() {
+    let db = Database::in_memory();
+    // Communities 1 (a, b, c), 2 (d) and i64::MAX (g, alone). e has a negative id and f a
+    // null (not stored), so they are in none, but their relationships count.
+    rows(
+        &db,
+        "CREATE (a:P {n: 'a', c: 1}), (b:P {n: 'b', c: 1}), (c:P {n: 'c', c: 1}), (d:P {n: 'd', c: 2}), \
+         (e:P {n: 'e', c: -4}), (f:Q {n: 'f', c: null}), (g:Q {n: 'g', c: 9223372036854775807}), \
+         (a)-[:L {w: 2}]->(b), (b)-[:L {w: 3}]->(a), (b)-[:L]->(c), (c)-[:L {w: 0.5}]->(c), \
+         (a)-[:L {w: 4}]->(d), (d)-[:M {w: 1}]->(e), (e)-[:L {w: 2, x: -1}]->(f), (c)-[:M {w: 7}]->(f), \
+         (d)-[:L {w: 1}]->(d)",
+    );
+    let max = i64::MAX;
+    // Every relationship weighs 1, m = 9: L = 4, 1, 0; d = 10, 4, 0; cut = 2, 2, 0.
+    let cfg = "{communityProperty: 'c'}";
+    assert_eq!(modularity_rows(&db, cfg), [(1, 44.0 / 324.0), (2, 20.0 / 324.0), (max, 0.0)]);
+    assert_eq!(conductance_rows(&db, cfg), [(1, Some(0.2)), (2, Some(0.5)), (max, None)]);
+    // By `w` (1 where missing), m = 21.5: L = 6.5, 1, 0; d = 24, 7, 0; cut = 11, 5, 0.
+    let cfg = "{communityProperty: 'c', relationshipWeightProperty: 'w'}";
+    assert_eq!(modularity_rows(&db, cfg), [(1, -17.0 / 1849.0), (2, 37.0 / 1849.0), (max, 0.0)]);
+    assert_eq!(conductance_rows(&db, cfg), [(1, Some(11.0 / 24.0)), (2, Some(5.0 / 7.0)), (max, None)]);
+    // Only M, m = 2: L = 0, 0, 0; d = 1, 1, 0; cut = 1, 1, 0. Orientation is ignored.
+    for orientation in ["NATURAL", "REVERSE", "UNDIRECTED"] {
+        let cfg = format!("{{communityProperty: 'c', relationshipTypes: 'M', orientation: '{orientation}'}}");
+        assert_eq!(modularity_rows(&db, &cfg), [(1, -1.0 / 16.0), (2, -1.0 / 16.0), (max, 0.0)]);
+        assert_eq!(conductance_rows(&db, &cfg), [(1, Some(1.0)), (2, Some(1.0)), (max, None)]);
+    }
+    // Only the P nodes, m = 7: L = 4, 1; d = 9, 4; cut = 1, 2.
+    let cfg = "{communityProperty: 'c', nodeLabels: 'P'}";
+    assert_eq!(modularity_rows(&db, cfg), [(1, 31.0 / 196.0), (2, 12.0 / 196.0)]);
+    assert_eq!(conductance_rows(&db, cfg), [(1, Some(1.0 / 9.0)), (2, Some(0.5))]);
+    // A property no node has: no communities.
+    assert!(modularity_rows(&db, "{communityProperty: 'nothing'}").is_empty());
+    assert!(conductance_rows(&db, "{communityProperty: 'nothing', relationshipWeightProperty: 'w'}").is_empty());
+    // Only the relationships of the chosen types are weighed: x is -1 on an L.
+    assert_eq!(modularity_rows(&db, "{communityProperty: 'c', relationshipTypes: 'M', relationshipWeightProperty: 'x'}").len(), 3);
+
+    // Inside a transaction, the procedures see its changes: d joins community 1.
+    let mut tx = db.begin().unwrap();
+    tx.execute("MATCH (d {n: 'd'}) SET d.c = 1").unwrap();
+    for (weight, want) in [("null", 1.0 / 13.0), ("'w'", 1.0 / 24.0)] {
+        let q = format!(
+            "CALL algo.conductance({{communityProperty: 'c', nodeLabels: 'P', relationshipWeightProperty: {weight}}}) \
+             YIELD community, conductance RETURN community, conductance"
+        );
+        assert_eq!(tx.execute(&q).unwrap().rows, [[ResultValue::Int(1), ResultValue::Float(want)]], "{weight}");
+    }
+    tx.rollback();
+    assert_eq!(conductance_rows(&db, "{communityProperty: 'c', nodeLabels: 'P'}"), [(1, Some(1.0 / 9.0)), (2, Some(0.5))]);
+
+    for (q, msg) in [
+        ("CALL algo.modularity()", "algo.modularity: `communityProperty` is required"),
+        ("CALL algo.conductance({relationshipWeightProperty: 'w'})", "algo.conductance: `communityProperty` is required"),
+        ("CALL algo.modularity({communityProperty: null})", "`communityProperty` is required"),
+        ("CALL algo.modularity({communityProperty: 1})", "algo.modularity: `communityProperty` must be a string, not INTEGER"),
+        (
+            "CALL algo.conductance({communityProperty: 'c', relationshipWeightProperty: true})",
+            "algo.conductance: `relationshipWeightProperty` must be a string, not BOOLEAN",
+        ),
+        (
+            "CALL algo.modularity({communityProperty: 'c', randomSeed: 1})",
+            "algo.modularity: unknown setting `randomSeed` (known: nodeLabels, relationshipTypes, orientation, \
+             communityProperty, relationshipWeightProperty)",
+        ),
+        ("CALL algo.conductance({communityProperty: 'c', orientation: 'SIDEWAYS'})", "orientation must be"),
+        ("CALL algo.conductance({communityProperty: 'c', nodeLabels: 2})", "`nodeLabels` must be a string or a list of strings"),
+        ("CALL algo.modularity('c')", "algo.modularity: the configuration must be a map, not STRING"),
+        (
+            "CALL algo.modularity({communityProperty: 'c', relationshipWeightProperty: 'x'})",
+            "algo.modularity: a relationship weight must be a finite number of at least 0, but `x` of relationship",
+        ),
+    ] {
+        let e = db.execute(q).unwrap_err();
+        assert!(e.to_string().contains(msg), "{q}: {e}");
+    }
+    // A value that is not an integer fails, naming the node and its type; outside
+    // `nodeLabels` it is not read.
+    let h = int(&rows(&db, "CREATE (h:R {n: 'h'}) RETURN id(h)")[0][0]);
+    for (value, shown) in [("1.5", "FLOAT"), ("2.0", "FLOAT"), ("'2'", "STRING"), ("true", "BOOLEAN"), ("[1]", "LIST")] {
+        rows(&db, &format!("MATCH (h:R) SET h.c = {value}"));
+        for name in ["algo.modularity", "algo.conductance"] {
+            let e = db.execute(&format!("CALL {name}({{communityProperty: 'c'}})")).unwrap_err();
+            let msg = format!("{name}: a community id must be an integer, but `c` of node {h} is {shown}");
+            assert!(matches!(e, Error::Type(_)) && e.to_string().contains(&msg), "{value}: {e}");
+        }
+        assert_eq!(modularity_rows(&db, "{communityProperty: 'c', nodeLabels: ['P', 'Q']}").len(), 3, "{value}");
+        // The same inside a transaction, where a failing statement ends it.
+        let mut tx = db.begin().unwrap();
+        assert!(tx.execute("CALL algo.conductance({communityProperty: 'c', nodeLabels: 'P'})").is_ok(), "{value}");
+        let e = tx.execute("CALL algo.conductance({communityProperty: 'c'})").unwrap_err();
+        assert!(e.to_string().contains(&format!("`c` of node {h} is {shown}")), "{value}: {e}");
+        tx.rollback();
+    }
+
+    // No nodes: no rows.
+    let empty = Database::in_memory();
+    assert!(modularity_rows(&empty, "{communityProperty: 'c'}").is_empty());
+    assert!(conductance_rows(&empty, "{communityProperty: 'c', relationshipWeightProperty: 'w'}").is_empty());
 }
