@@ -130,6 +130,7 @@ fn compare_graph_kernels(cpu: &CpuKernels, gpu: &WgpuKernels, csr: &Csr, rng: &m
         assert_eq!(cpu.triangles(csr, &types), gpu.triangles(csr, &types), "triangles {types:?}");
         let view = UndirectedGraph::build(csr, &types, None, cpu);
         assert_eq!(cpu.k1_coloring(&view, 7), gpu.k1_coloring(&view, 7), "k1_coloring {types:?}");
+        assert_eq!(cpu.k_core(&view), gpu.k_core(&view), "k_core {types:?}");
     }
 }
 

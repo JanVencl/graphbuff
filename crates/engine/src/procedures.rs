@@ -25,7 +25,7 @@
 //! * writing: `db.create.setNodeVectorProperty()`,
 //!   `db.create.setRelationshipVectorProperty()`;
 //! * graph algorithms: `algo.pageRank`, `algo.wcc`, `algo.triangleCount`,
-//!   `algo.localClusteringCoefficient`, `algo.k1coloring`, `algo.bfs`;
+//!   `algo.localClusteringCoefficient`, `algo.k1coloring`, `algo.kcore`, `algo.bfs`;
 //! * community quality: `algo.modularity`, `algo.conductance`.
 //!
 //! ## Graph algorithms
@@ -817,6 +817,17 @@ fn algo_k1_coloring(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<Proced
     Ok(per_node(&csr, |i| Value::Int(i64::from(color[i]))))
 }
 
+fn algo_k_core(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
+    let cfg = AlgoConfig::parse("algo.kcore", &args[0], &[])?;
+    let csr = ctx.subgraph(&cfg.labels)?;
+    ctx.check_interrupt()?;
+    let view = ctx.undirected(&csr, &csr.type_ids(&cfg.types), None)?;
+    ctx.check_interrupt()?;
+    let core = ctx.kernels().k_core(&view);
+    ctx.check_interrupt()?;
+    Ok(per_node(&csr, |i| Value::Int(i64::from(core[i]))))
+}
+
 /// The communities `algo.modularity` and `algo.conductance` (`name`) score, with their
 /// weights: those of node property `communityProperty` over the undirected view of the
 /// chosen nodes and relationship types, weighted by `relationshipWeightProperty` or not.
@@ -1164,6 +1175,16 @@ fn register_builtins(p: &mut Procedures) {
                  random draw, then by node id. Config: nodeLabels, relationshipTypes, randomSeed (0).",
             ),
         algo_k1_coloring,
+    );
+    add(
+        ProcedureSignature::new("algo.kcore", NONE, ["node", "coreValue"])
+            .optional("config", config())
+            .description(
+                "Core value of each node, as an undirected simple graph: the largest k such that the node is in \
+                 the k-core, the largest subgraph in which every node has at least k neighbours; 0 for a node \
+                 without neighbours. Config: nodeLabels, relationshipTypes.",
+            ),
+        algo_k_core,
     );
     add(
         ProcedureSignature::new("algo.modularity", NONE, ["communityId", "modularity"])

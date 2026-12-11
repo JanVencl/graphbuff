@@ -285,6 +285,30 @@ fn clustering<S: GraphStore>(db: &Database<S>, cfg: &str) -> BTreeMap<i64, f64> 
     per_node(db, &call, "localClusteringCoefficient").into_iter().map(|(n, c)| (n, float(&c))).collect()
 }
 
+/// The core value of each node of the simple graph over `types`, by peeling: a node of the
+/// smallest degree left goes, its core value the largest such degree so far.
+fn kcore_ref(nodes: &[i64], rels: &Rels, types: &[&str]) -> BTreeMap<i64, i64> {
+    let mut adj = simple_graph(nodes, rels, types);
+    let mut left: BTreeSet<(usize, i64)> = adj.iter().map(|(n, nb)| (nb.len(), *n)).collect();
+    let (mut core, mut k) = (BTreeMap::new(), 0);
+    while let Some((d, v)) = left.pop_first() {
+        k = k.max(d as i64);
+        core.insert(v, k);
+        for u in adj.remove(&v).unwrap() {
+            let nb = adj.get_mut(&u).unwrap();
+            left.remove(&(nb.len(), u));
+            nb.remove(&v);
+            left.insert((nb.len(), u));
+        }
+    }
+    core
+}
+
+/// node id → core value, from `algo.kcore(cfg)`.
+fn kcore<S: GraphStore>(db: &Database<S>, cfg: &str) -> BTreeMap<i64, i64> {
+    per_node_int(db, &format!("CALL algo.kcore({cfg})"), "coreValue")
+}
+
 /// The next number of SplitMix64 (Vigna's `splitmix64.c`) from `state`.
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -403,6 +427,21 @@ fn check<S: GraphStore>(db: &Database<S>) {
         assert_eq!(clustering(db, cfg), clustering_ref(&nodes, &rels, &types), "{cfg}");
     }
 
+    // Core values, against the reference over the edge list, in any orientation.
+    let got = kcore(db, "");
+    assert_eq!(got.len(), nodes.len());
+    assert_eq!(got, kcore_ref(&nodes, &rels, &[]));
+    let values: BTreeSet<i64> = got.values().copied().collect();
+    assert!(values.len() > 3 && values.contains(&0), "{values:?}");
+    for (types, cfg) in [
+        (vec!["A"], "{relationshipTypes: 'A', orientation: 'REVERSE'}"),
+        (vec!["B", "A"], "{relationshipTypes: ['B', 'A', 'B'], orientation: 'NATURAL'}"),
+        (vec!["B"], "{relationshipTypes: 'B', orientation: 'UNDIRECTED'}"),
+        (vec!["Missing"], "{relationshipTypes: 'Missing'}"),
+    ] {
+        assert_eq!(kcore(db, cfg), kcore_ref(&nodes, &rels, &types), "{cfg}");
+    }
+
     // BFS: hop distances, against shortestPath and the reference.
     let start = nodes[1];
     let got = rows(db, &format!("MATCH (s) WHERE id(s) = {start} CALL algo.bfs(s, {{maxDepth: 3}}) YIELD node, depth RETURN id(node), depth"));
@@ -502,6 +541,9 @@ fn check_node_labels<S: GraphStore>(db: &Database<S>, nodes: &[i64], rels: &Rels
 
         let got = per_node_int(db, &format!("CALL algo.k1coloring({{{cfg}, relationshipTypes: 'A', randomSeed: 5}})"), "color");
         assert_eq!(got, coloring_ref(&sub, &sub_rels, &["A"], 5), "{cfg}: colouring");
+
+        assert_eq!(kcore(db, &format!("{{{cfg}}}")), kcore_ref(&sub, &sub_rels, &[]), "{cfg}: core values");
+        assert_eq!(kcore(db, &format!("{{{cfg}, relationshipTypes: 'B'}}")), kcore_ref(&sub, &sub_rels, &["B"]), "{cfg}: core values of B");
 
         // Sources outside the subgraph are left out.
         let inside: Vec<i64> = sources.iter().copied().filter(|s| keep.contains(s)).collect();
@@ -754,6 +796,7 @@ fn composes_errors_and_transactions() {
                 "algo.bfs",
                 "algo.conductance",
                 "algo.k1coloring",
+                "algo.kcore",
                 "algo.localClusteringCoefficient",
                 "algo.modularity",
                 "algo.pageRank",
@@ -805,6 +848,16 @@ fn composes_errors_and_transactions() {
             "algo.localClusteringCoefficient: `relationshipTypes` must be a string or a list of strings, not INTEGER",
         ),
         ("CALL algo.localClusteringCoefficient(1)", "the configuration must be a map, not INTEGER"),
+        (
+            "CALL algo.kcore({degeneracy: 3})",
+            "algo.kcore: unknown setting `degeneracy` (known: nodeLabels, relationshipTypes, orientation)",
+        ),
+        ("CALL algo.kcore({randomSeed: 1})", "unknown setting `randomSeed`"),
+        ("CALL algo.kcore({relationshipWeightProperty: 'w'})", "unknown setting `relationshipWeightProperty`"),
+        ("CALL algo.kcore({orientation: 'SIDEWAYS'})", "orientation must be"),
+        ("CALL algo.kcore({nodeLabels: 1})", "algo.kcore: `nodeLabels` must be a string or a list of strings, not INTEGER"),
+        ("CALL algo.kcore({relationshipTypes: ['L', 2]})", "algo.kcore: `relationshipTypes` holds INTEGER, not a string"),
+        ("CALL algo.kcore('L')", "algo.kcore: the configuration must be a map, not STRING"),
     ] {
         let e = db.execute(q).unwrap_err();
         assert!(e.to_string().contains(msg), "{q}: {e}");
@@ -824,7 +877,13 @@ fn composes_errors_and_transactions() {
     assert_eq!(tx.execute(colours).unwrap().rows[0], [ResultValue::Int(6), ResultValue::Int(2)]);
     let r = tx.execute("CALL algo.k1coloring() YIELD node, color WHERE node.n IN ['e', 'f'] RETURN count(DISTINCT color)").unwrap();
     assert_eq!(r.rows[0][0], ResultValue::Int(2));
+    // Core values: 2 in the triangle a, b, c, 1 at d and at e and f; e alone without f.
+    let cores = |cfg: &str| format!("CALL algo.kcore({cfg}) YIELD node, coreValue RETURN node.n + coreValue ORDER BY node.n");
+    let named = |names: &[&str]| names.iter().map(|n| vec![ResultValue::String((*n).into())]).collect::<Vec<_>>();
+    assert_eq!(tx.execute(&cores("")).unwrap().rows, named(&["a2", "b2", "c2", "d1", "e1", "f1"]));
+    assert_eq!(tx.execute(&cores("{nodeLabels: 'P'}")).unwrap().rows, named(&["a2", "b2", "c2", "d1", "e0"]));
     tx.rollback();
+    assert_eq!(rows(&db, &cores("")), named(&["a2", "b2", "c2", "d1"]));
     assert_eq!(rows(&db, colours)[0], [ResultValue::Int(4), ResultValue::Int(2)]);
     assert_eq!(rows(&db, "CALL algo.wcc() YIELD componentId RETURN count(DISTINCT componentId)")[0][0], ResultValue::Int(1));
     // The labelled subgraph of the committed state follows commits.
@@ -840,6 +899,7 @@ fn composes_errors_and_transactions() {
         "CALL algo.triangleCount()",
         "CALL algo.localClusteringCoefficient()",
         "CALL algo.k1coloring()",
+        "CALL algo.kcore()",
         "CALL algo.modularity({communityProperty: 'n'})",
         "CALL algo.conductance({communityProperty: 'n'})",
     ] {
@@ -1356,6 +1416,206 @@ fn clustering_is_the_same_on_any_number_of_threads() {
         for threads in [1, 2, 3, 8] {
             db.set_kernels(Arc::new(CpuKernels::with_threads(threads)));
             assert!(clustering(&db, cfg) == want, "{cfg}: {threads} threads");
+        }
+    }
+}
+
+/// name → core value, from `algo.kcore(cfg)` on nodes with a `name`.
+fn kcore_by_name<S: GraphStore>(db: &Database<S>, cfg: &str) -> BTreeMap<String, i64> {
+    rows(db, &format!("CALL algo.kcore({cfg}) YIELD node, coreValue RETURN node.name, coreValue"))
+        .iter()
+        .map(|r| {
+            let ResultValue::String(name) = &r[0] else { panic!("{r:?}") };
+            (name.to_string(), int(&r[1]))
+        })
+        .collect()
+}
+
+/// The example of the Neo4j GDS documentation for `gds.kcore.stream`: GDS's values, and
+/// degeneracy 3.
+#[test]
+fn kcore_of_the_gds_example() {
+    let db = Database::in_memory();
+    rows(
+        &db,
+        "CREATE (alice:User {name: 'Alice'}), (bridget:User {name: 'Bridget'}), \
+         (charles:User {name: 'Charles'}), (doug:User {name: 'Doug'}), (eli:User {name: 'Eli'}), \
+         (filip:User {name: 'Filip'}), (greg:User {name: 'Greg'}), (harry:User {name: 'Harry'}), \
+         (ian:User {name: 'Ian'}), (james:User {name: 'James'}), \
+         (alice)-[:FRIEND]->(bridget), (bridget)-[:FRIEND]->(charles), (charles)-[:FRIEND]->(doug), \
+         (charles)-[:FRIEND]->(harry), (doug)-[:FRIEND]->(eli), (doug)-[:FRIEND]->(filip), \
+         (doug)-[:FRIEND]->(greg), (eli)-[:FRIEND]->(filip), (eli)-[:FRIEND]->(greg), \
+         (filip)-[:FRIEND]->(greg), (greg)-[:FRIEND]->(harry), (ian)-[:FRIEND]->(james)",
+    );
+    let got = kcore_by_name(&db, "");
+    let want = [
+        ("Alice", 1),
+        ("Bridget", 1),
+        ("Charles", 2),
+        ("Doug", 3),
+        ("Eli", 3),
+        ("Filip", 3),
+        ("Greg", 3),
+        ("Harry", 2),
+        ("Ian", 1),
+        ("James", 1),
+    ];
+    assert_eq!(got, want.map(|(n, c)| (n.to_string(), c)).into_iter().collect());
+    let degeneracy = rows(&db, "CALL algo.kcore() YIELD coreValue RETURN max(coreValue)");
+    assert_eq!(degeneracy, [[ResultValue::Int(3)]]);
+    // As GDS's undirected projection of FRIEND, in any orientation.
+    for orientation in ["NATURAL", "REVERSE", "UNDIRECTED"] {
+        let cfg = format!("{{nodeLabels: 'User', relationshipTypes: 'FRIEND', orientation: '{orientation}'}}");
+        assert_eq!(kcore_by_name(&db, &cfg), got, "{orientation}");
+    }
+    let (nodes, rels) = edges(&db);
+    assert_eq!(kcore(&db, ""), kcore_ref(&nodes, &rels, &[]));
+}
+
+/// Graphs whose core values are known: n - 1 in K_n, 1 in a tree, 2 in a cycle, 0 without
+/// relationships.
+#[test]
+fn kcore_known_answers() {
+    let nodes = |n: i64| format!("UNWIND range(0, {}) AS i CREATE (:V {{i: i}})", n - 1);
+    let complete = |n: i64| vec![nodes(n), "MATCH (a:V), (b:V) WHERE a.i < b.i CREATE (a)-[:E]->(b)".into()];
+    let cycle = |n: i64| vec![nodes(n), format!("MATCH (a:V), (b:V) WHERE b.i = (a.i + 1) % {n} CREATE (a)-[:E]->(b)")];
+    let mut cases: Vec<(String, Vec<String>, i64)> = (2..=7).map(|n| (format!("K{n}"), complete(n), n - 1)).collect();
+    cases.extend([
+        ("K2 one way".to_string(), vec![nodes(2), "MATCH (a:V {i: 1}), (b:V {i: 0}) CREATE (a)-[:E]->(b)".into()], 1),
+        ("K9 both ways".to_string(), vec![nodes(9), "MATCH (a:V), (b:V) WHERE a.i <> b.i CREATE (a)-[:E]->(b)".into()], 8),
+        (
+            "a star".to_string(),
+            vec!["CREATE (h:V {i: 0}) WITH h UNWIND range(1, 9) AS i CREATE (h)<-[:E]-(:V {i: i})".into()],
+            1,
+        ),
+        ("a path".to_string(), vec![nodes(10), "MATCH (a:V), (b:V) WHERE b.i = a.i + 1 CREATE (a)-[:E]->(b)".into()], 1),
+        (
+            "a binary tree".to_string(),
+            vec![nodes(31), "MATCH (a:V), (b:V) WHERE b.i = 2 * a.i + 1 OR b.i = 2 * a.i + 2 CREATE (a)-[:E]->(b)".into()],
+            1,
+        ),
+        ("a triangle".to_string(), cycle(3), 2),
+        ("a cycle of 4".to_string(), cycle(4), 2),
+        ("a cycle of 11".to_string(), cycle(11), 2),
+        ("a node".to_string(), vec![nodes(1)], 0),
+        ("no relationships".to_string(), vec![nodes(6)], 0),
+    ]);
+    for (what, statements, want) in cases {
+        let db = Database::in_memory();
+        for s in &statements {
+            rows(&db, s);
+        }
+        let got = kcore(&db, "");
+        assert!(!got.is_empty() && got.values().all(|c| *c == want), "{what}: {got:?}");
+        let (nodes, rels) = edges(&db);
+        assert_eq!(got, kcore_ref(&nodes, &rels, &[]), "{what}");
+    }
+    assert!(kcore(&Database::in_memory(), "").is_empty());
+}
+
+/// Self-loops, parallel and two-way relationships, nodes without neighbours,
+/// `nodeLabels` and `relationshipTypes`, and a transaction's own changes.
+#[test]
+fn kcore_edge_cases() {
+    let db = Database::in_memory();
+    // L: the complete graph on a, b, c, d, with two-way and parallel relationships and
+    // self-loops at a and f. M: the triangle b, c, g, with a two-way pair, parallel
+    // relationships and a self-loop at g, and e joined to a, with a self-loop at e.
+    rows(
+        &db,
+        "CREATE (a:P {name: 'a'}), (b:P {name: 'b'}), (c:P {name: 'c'}), (d:P {name: 'd'}), \
+         (e:P {name: 'e'}), (f:P {name: 'f'}), (g:Q {name: 'g'}), \
+         (a)-[:L]->(b), (b)-[:L]->(a), (a)-[:L]->(c), (c)-[:L]->(a), (c)-[:L]->(a), (a)-[:L]->(d), \
+         (b)-[:L]->(c), (b)-[:L]->(c), (b)-[:L]->(d), (d)-[:L]->(c), (a)-[:L]->(a), (f)-[:L]->(f), \
+         (f)-[:L]->(f), \
+         (b)-[:M]->(c), (c)-[:M]->(b), (g)-[:M]->(b), (g)-[:M]->(b), (c)-[:M]->(g), (g)-[:M]->(g), \
+         (e)-[:M]->(a), (e)-[:M]->(e)",
+    );
+    let (nodes, rels) = edges(&db);
+    for (cfg, types, want) in [
+        ("", vec![], [("a", 3), ("b", 3), ("c", 3), ("d", 3), ("e", 1), ("f", 0), ("g", 2)]),
+        (
+            "{relationshipTypes: 'L', orientation: 'REVERSE'}",
+            vec!["L"],
+            [("a", 3), ("b", 3), ("c", 3), ("d", 3), ("e", 0), ("f", 0), ("g", 0)],
+        ),
+        ("{relationshipTypes: ['M']}", vec!["M"], [("a", 1), ("b", 2), ("c", 2), ("d", 0), ("e", 1), ("f", 0), ("g", 2)]),
+        (
+            "{relationshipTypes: '*', orientation: 'UNDIRECTED'}",
+            vec![],
+            [("a", 3), ("b", 3), ("c", 3), ("d", 3), ("e", 1), ("f", 0), ("g", 2)],
+        ),
+        (
+            "{relationshipTypes: ['M', 'L'], orientation: 'NATURAL'}",
+            vec!["L", "M"],
+            [("a", 3), ("b", 3), ("c", 3), ("d", 3), ("e", 1), ("f", 0), ("g", 2)],
+        ),
+    ] {
+        let want: BTreeMap<String, i64> = want.into_iter().map(|(n, c)| (n.to_string(), c)).collect();
+        assert_eq!(kcore_by_name(&db, cfg), want, "{cfg}");
+        assert_eq!(kcore(&db, cfg), kcore_ref(&nodes, &rels, &types), "{cfg}");
+    }
+    // Without g, only the complete graph and e's relationship are left.
+    let want = [("a", 3), ("b", 3), ("c", 3), ("d", 3), ("e", 1), ("f", 0)];
+    assert_eq!(kcore_by_name(&db, "{nodeLabels: 'P'}"), want.map(|(n, c)| (n.to_string(), c)).into_iter().collect());
+    let both = "{nodeLabels: ['Q', 'P'], relationshipTypes: 'M'}";
+    assert_eq!(kcore_by_name(&db, both), kcore_by_name(&db, "{relationshipTypes: 'M'}"));
+    assert_eq!(kcore_by_name(&db, "{nodeLabels: 'Q'}"), [("g".to_string(), 0)].into_iter().collect());
+    assert!(kcore_by_name(&db, "{nodeLabels: 'Missing'}").is_empty());
+
+    // Inside a transaction, the procedure sees its changes: h joins a, b, c and d, which
+    // makes the complete graph on five nodes.
+    let q = "CALL algo.kcore({nodeLabels: 'P'}) YIELD node, coreValue \
+             WHERE node.name IN ['a', 'h'] RETURN node.name, coreValue ORDER BY node.name";
+    let mut tx = db.begin().unwrap();
+    tx.execute(
+        "MATCH (a {name: 'a'}), (b {name: 'b'}), (c {name: 'c'}), (d {name: 'd'}) \
+         CREATE (h:P {name: 'h'}), (h)-[:L]->(a), (b)-[:L]->(h), (h)-[:M]->(c), (d)-[:M]->(h), (h)-[:M]->(h)",
+    )
+    .unwrap();
+    let got = tx.execute(q).unwrap().rows;
+    assert_eq!(
+        got,
+        [[ResultValue::String("a".into()), ResultValue::Int(4)], [ResultValue::String("h".into()), ResultValue::Int(4)]]
+    );
+    tx.rollback();
+    assert_eq!(rows(&db, q), [[ResultValue::String("a".into()), ResultValue::Int(3)]]);
+}
+
+/// `algo.kcore` gives the same core values on any number of CPU threads, on a graph large
+/// enough for the undirected view to be split over them.
+#[test]
+fn kcore_is_the_same_on_any_number_of_threads() {
+    let mut g = MemoryGraph::new();
+    let mut state = 0xbb67_ae85_84ca_a73bu64;
+    g.begin().unwrap();
+    let ids: Vec<NodeId> = (0..40_000).map(|_| g.create_node(&[], BTreeMap::new()).unwrap()).collect();
+    for k in 0..90_000 {
+        // Mostly inside blocks of 12 nodes, the lower blocks far denser than the higher, so
+        // core values range widely; some self-loops, some parallel or two-way relationships.
+        let mut uniform = || splitmix64(&mut state) as usize % ids.len();
+        let a = uniform() * uniform() / ids.len() * uniform() / ids.len();
+        let b = match k % 25 {
+            0 => a,
+            1 => uniform(),
+            _ => (a / 12 * 12 + uniform() % 12).min(ids.len() - 1),
+        };
+        let t = ["A", "B"][k % 2];
+        g.create_relationship(ids[a], ids[b], t, BTreeMap::new()).unwrap();
+        if k % 10 == 0 {
+            g.create_relationship(ids[b], ids[a], t, BTreeMap::new()).unwrap();
+        }
+    }
+    g.commit().unwrap();
+    let db = Database::with_store(g);
+    let (nodes, rels) = edges(&db);
+    for (types, cfg) in [(vec![], ""), (vec!["B"], "{relationshipTypes: 'B'}")] {
+        let want = kcore_ref(&nodes, &rels, &types);
+        let values: BTreeSet<i64> = want.values().copied().collect();
+        assert!(values.len() > 8, "{cfg}: {values:?}");
+        for threads in [1, 2, 3, 8] {
+            db.set_kernels(Arc::new(CpuKernels::with_threads(threads)));
+            assert!(kcore(&db, cfg) == want, "{cfg}: {threads} threads");
         }
     }
 }
