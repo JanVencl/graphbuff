@@ -24,6 +24,7 @@ use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
+use crate::louvain::{LocalMoving, LouvainSettings};
 use crate::rng::SplitMix64;
 use crate::store::VectorSimilarity;
 use crate::{Csr, CsrAdjacency, Direction, Error, GraphStore, RelId, Result, UndirectedGraph, Value};
@@ -866,6 +867,37 @@ pub trait Kernels: Send + Sync {
     /// Returns how many nodes changed label.
     fn label_propagation_step(&self, graph: &UndirectedGraph, classes: &[Vec<u32>], labels: &mut [u32]) -> usize;
 
+    /// One level of Louvain's local moving over `graph`, updating `community` (per node,
+    /// a node index standing for its community) in place.
+    ///
+    /// * A pass visits the nodes in index order, each move taking effect at once. A node
+    ///   may join a community it has relationship weight to (its self-loop and entries of
+    ///   weight 0 aside); it joins the one of largest modularity gain at resolution
+    ///   `settings.gamma`, on a tie the smallest, if that gain over staying is above 0.
+    /// * The gain of joining community C is `k_C - d_C * gamma * k / 2m`: `k_C` the node's
+    ///   weight to C, added in neighbour order; `d_C` the strength of C without the node,
+    ///   totals added by node index at the start, then updated on each move; `k` the
+    ///   node's strength; `m` the graph's total weight.
+    /// * Passes stop after one that moves nothing, one gaining less modularity than
+    ///   `settings.tolerance`, or `settings.max_iterations` of them. `interrupt` is called
+    ///   between passes; its error ends the call.
+    fn louvain_local_moving(
+        &self,
+        graph: &UndirectedGraph,
+        community: &mut [u32],
+        settings: &LouvainSettings,
+        interrupt: &dyn Fn() -> Result<()>,
+    ) -> Result<LocalMoving>;
+
+    /// The graph of the communities of `community` (per node, its community 0, 1, 2, …,
+    /// every one used, as from [`dense_communities`](crate::dense_communities)).
+    ///
+    /// * Node `c` stands for community `c`.
+    /// * Entries between communities hold the weight between their nodes, and a self-loop
+    ///   the weight inside one, so strengths and the total weight carry over.
+    /// * Each entry adds its node pairs' weights in (lower, higher) order.
+    fn aggregate_communities(&self, graph: &UndirectedGraph, community: &[u32]) -> UndirectedGraph;
+
     /// Per row of `rows`: the dot product with `query` (cosine; `query` of unit length) or
     /// the squared distance to it (euclidean). Approximate within
     /// [`VectorScores::error_bound`]; callers needing exact scores re-score the rows near
@@ -1541,6 +1573,20 @@ impl Kernels for CpuKernels {
         }
         changed
     }
+
+    fn louvain_local_moving(
+        &self,
+        graph: &UndirectedGraph,
+        community: &mut [u32],
+        settings: &LouvainSettings,
+        interrupt: &dyn Fn() -> Result<()>,
+    ) -> Result<LocalMoving> {
+        crate::louvain::local_moving(self, graph, community, settings, interrupt)
+    }
+
+    fn aggregate_communities(&self, graph: &UndirectedGraph, community: &[u32]) -> UndirectedGraph {
+        graph.aggregate(community, self)
+    }
 }
 
 /// The nodes of each colour of `color` (from [`Kernels::k1_coloring`]), ascending: the
@@ -1649,6 +1695,7 @@ pub fn hop_degree(csr: &Csr, t: u32, dir: Direction, i: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::louvain::{dense_communities, louvain};
     use crate::rng::SplitMix64;
     use crate::{CommunityWeights, MemoryGraph, NodeId, RelWeights, UndirectedGraph};
     use std::collections::{BTreeMap, BTreeSet};
@@ -1948,6 +1995,32 @@ mod tests {
                     v.push(changed as u64);
                     out.push((format!("label_propagation_step {step} {names:?}, weighted: {}", w.is_some()), v));
                 }
+            }
+            for w in [None, Some(&weights)] {
+                let view = UndirectedGraph::build(csr, &types, w, cpu);
+                let what = format!("{names:?}, weighted: {}", w.is_some());
+                let start: Vec<u32> = (0..view.node_count() as u32).collect();
+                let settings = LouvainSettings::default();
+                let mut community = start.clone();
+                let moved = cpu.louvain_local_moving(&view, &mut community, &settings, &|| Ok(())).unwrap();
+                let mut v = wide(community.clone());
+                v.extend([u64::from(moved.passes), moved.moves as u64, moved.gain.to_bits(), moved.modularity.to_bits()]);
+                out.push((format!("louvain_local_moving {what}"), v));
+                dense_communities(&mut community);
+                let g = cpu.aggregate_communities(&view, &community);
+                let mut v = Vec::new();
+                for c in 0..g.node_count() as u32 {
+                    v.extend(g.neighbors(c).iter().map(|&j| u64::from(j)));
+                    v.extend(bits(g.weights(c)));
+                    v.push(g.strength(c).to_bits());
+                }
+                v.push(g.total_weight().to_bits());
+                out.push((format!("aggregate_communities {what}"), v));
+                let settings = LouvainSettings { gamma: 1.5, ..settings };
+                let r = louvain(cpu, &view, &start, &settings, &|| Ok(())).unwrap();
+                let mut v = wide(r.levels.concat());
+                v.extend(bits(&r.modularities));
+                out.push((format!("louvain {what}"), v));
             }
         }
         out

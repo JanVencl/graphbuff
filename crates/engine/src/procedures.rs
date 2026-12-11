@@ -26,7 +26,7 @@
 //!   `db.create.setRelationshipVectorProperty()`;
 //! * graph algorithms: `algo.pageRank`, `algo.wcc`, `algo.scc`, `algo.triangleCount`,
 //!   `algo.localClusteringCoefficient`, `algo.k1coloring`, `algo.kcore`, `algo.bfs`;
-//! * community detection: `algo.labelPropagation`;
+//! * community detection: `algo.labelPropagation`, `algo.louvain`;
 //! * community quality: `algo.modularity`, `algo.conductance`.
 //!
 //! ## Graph algorithms
@@ -43,7 +43,8 @@
 //!     `randomSeed` (colouring), `maxDepth` (BFS), `communityProperty` and
 //!     `relationshipWeightProperty` (modularity, conductance), or
 //!     `relationshipWeightProperty`, `seedProperty`, `maxIterations` and `consecutiveIds`
-//!     (label propagation).
+//!     (label propagation), with `maxLevels`, `tolerance`, `gamma` and
+//!     `includeIntermediateCommunities` (Louvain).
 //! * Each setting has a type and a default. A value of another type, or an unknown key,
 //!   fails the call; a null value counts as left out.
 //!
@@ -69,8 +70,8 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use graphbuff_core::{
-    Bits, Column, CommunityWeights, CpuKernels, Csr, Direction, Error, GraphStore, Kernels, NodeId, Num, RelWeights,
-    Result, UndirectedGraph, Value, color_classes, label_mask,
+    Bits, Column, CommunityWeights, CpuKernels, Csr, Direction, Error, GraphStore, Kernels, LouvainSettings, NodeId, Num,
+    RelWeights, Result, UndirectedGraph, Value, color_classes, label_mask, louvain,
 };
 
 /// The rows a procedure returns: one value per output field, in signature order.
@@ -926,18 +927,7 @@ fn algo_label_propagation(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<
     }
     let csr = ctx.subgraph(&cfg.labels)?;
     ctx.check_interrupt()?;
-    // A label is a node index: every node starts with its own, or with that of the first
-    // node with the same seed.
-    let mut labels: Vec<u32> = (0..csr.node_count() as u32).collect();
-    if let Some(key) = cfg.get("seedProperty").as_str() {
-        let mut first: HashMap<u64, u32> = HashMap::new();
-        for (i, seed) in node_groups(ctx, NAME, "seed", &csr, key)?.into_iter().enumerate() {
-            if let Some(seed) = seed {
-                labels[i] = *first.entry(seed).or_insert(i as u32);
-            }
-        }
-        ctx.check_interrupt()?;
-    }
+    let mut labels = seeded_start(ctx, NAME, &cfg, &csr)?;
     let view = weighted_view(ctx, NAME, &cfg, &csr)?;
     ctx.check_interrupt()?;
     let kernels = ctx.kernels();
@@ -952,6 +942,83 @@ fn algo_label_propagation(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<
     }
     let ids = community_ids(&csr, &labels, cfg.flag("consecutiveIds"));
     Ok(per_node(&csr, |i| Value::Int(ids[i])))
+}
+
+/// Per node index of `csr`, the node index standing for its starting community: its own,
+/// or with `seedProperty` that of the first node with the same seed ([`node_groups`]).
+fn seeded_start(ctx: &ProcedureContext<'_>, name: &str, cfg: &AlgoConfig, csr: &Csr) -> Result<Vec<u32>> {
+    let mut start: Vec<u32> = (0..csr.node_count() as u32).collect();
+    if let Some(key) = cfg.get("seedProperty").as_str() {
+        let mut first: HashMap<u64, u32> = HashMap::new();
+        for (i, seed) in node_groups(ctx, name, "seed", csr, key)?.into_iter().enumerate() {
+            if let Some(seed) = seed {
+                start[i] = *first.entry(seed).or_insert(i as u32);
+            }
+        }
+        ctx.check_interrupt()?;
+    }
+    Ok(start)
+}
+
+fn algo_louvain(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
+    const NAME: &str = "algo.louvain";
+    let cfg = AlgoConfig::parse(
+        NAME,
+        &args[0],
+        &[
+            ("relationshipWeightProperty", ProcedureType::String, Value::Null),
+            ("seedProperty", ProcedureType::String, Value::Null),
+            ("maxLevels", ProcedureType::Integer, Value::Int(10)),
+            ("maxIterations", ProcedureType::Integer, Value::Int(10)),
+            ("tolerance", ProcedureType::Float, Value::Float(0.0001)),
+            ("gamma", ProcedureType::Float, Value::Float(1.0)),
+            ("includeIntermediateCommunities", ProcedureType::Boolean, Value::Bool(false)),
+            ("consecutiveIds", ProcedureType::Boolean, Value::Bool(false)),
+        ],
+    )?;
+    let bad = |m: String| Err(Error::Semantic(format!("{NAME}: {m}")));
+    let (levels, iterations) = (cfg.int("maxLevels"), cfg.int("maxIterations"));
+    let (tolerance, gamma) = (cfg.float("tolerance"), cfg.float("gamma"));
+    let (intermediate, consecutive) = (cfg.flag("includeIntermediateCommunities"), cfg.flag("consecutiveIds"));
+    if levels < 1 {
+        return bad(format!("`maxLevels` must be at least 1, not {levels}"));
+    }
+    if iterations < 1 {
+        return bad(format!("`maxIterations` must be at least 1, not {iterations}"));
+    }
+    if tolerance.is_nan() || tolerance < 0.0 {
+        return bad(format!("`tolerance` must be at least 0, not {tolerance}"));
+    }
+    if !(gamma.is_finite() && gamma > 0.0) {
+        return bad(format!("`gamma` must be a finite number above 0, not {gamma}"));
+    }
+    if intermediate && consecutive {
+        return bad("`consecutiveIds` cannot be combined with `includeIntermediateCommunities`".into());
+    }
+    let settings = LouvainSettings {
+        gamma,
+        tolerance,
+        max_iterations: iterations.min(i64::from(u32::MAX)) as u32,
+        max_levels: levels.min(i64::from(u32::MAX)) as u32,
+    };
+    let csr = ctx.subgraph(&cfg.labels)?;
+    ctx.check_interrupt()?;
+    let start = seeded_start(ctx, NAME, &cfg, &csr)?;
+    let view = weighted_view(ctx, NAME, &cfg, &csr)?;
+    ctx.check_interrupt()?;
+    let result = louvain(&*ctx.kernels(), &view, &start, &settings, &|| ctx.check_interrupt())?;
+    let ids = community_ids(&csr, result.communities(), consecutive);
+    let levels: Vec<Vec<i64>> =
+        if intermediate { result.levels.iter().map(|l| community_ids(&csr, l, false)).collect() } else { Vec::new() };
+    Ok(csr
+        .nodes()
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let list = if intermediate { Value::list(levels.iter().map(|l| Value::Int(l[i])).collect()) } else { Value::Null };
+            vec![Value::Node(*n), Value::Int(ids[i]), list]
+        })
+        .collect())
 }
 
 fn algo_modularity(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
@@ -1273,6 +1340,22 @@ fn register_builtins(p: &mut Procedures) {
                  consecutiveIds (false).",
             ),
         algo_label_propagation,
+    );
+    add(
+        ProcedureSignature::new("algo.louvain", NONE, ["node", "communityId", "intermediateCommunityIds"])
+            .optional("config", config())
+            .description(
+                "Louvain communities, as an undirected weighted graph: every node starts alone (or with the \
+                 nodes of its seed); nodes in node-id order join the neighbouring community of largest \
+                 modularity gain (on a tie the smallest) while a pass gains at least tolerance, then the \
+                 communities become the nodes of the next level, until a level merges nothing. communityId: \
+                 the smallest node id in the community, or with consecutiveIds 0, 1, 2, … in that order; \
+                 intermediateCommunityIds: the communityId after each level, or null. Config: nodeLabels, \
+                 relationshipTypes, relationshipWeightProperty, seedProperty, maxLevels (10), maxIterations \
+                 (10), tolerance (0.0001), gamma (1.0), includeIntermediateCommunities (false), \
+                 consecutiveIds (false).",
+            ),
+        algo_louvain,
     );
     add(
         ProcedureSignature::new("algo.modularity", NONE, ["communityId", "modularity"])

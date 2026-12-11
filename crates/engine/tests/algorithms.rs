@@ -622,6 +622,7 @@ fn check<S: GraphStore>(db: &Database<S>) {
     check_node_labels(db, &nodes, &rels);
     check_consecutive_ids(db);
     check_label_propagation(db);
+    check_louvain(db);
     check_quality(db);
 }
 
@@ -981,7 +982,13 @@ fn check_quality<S: GraphStore>(db: &Database<S>) {
 
 /// `consecutiveIds`: 0, 1, 2, … in the order of each component's smallest node id.
 fn check_consecutive_ids<S: GraphStore>(db: &Database<S>) {
-    for (name, field) in [("algo.wcc", "componentId"), ("algo.scc", "componentId"), ("algo.labelPropagation", "communityId")] {
+    let procedures = [
+        ("algo.wcc", "componentId"),
+        ("algo.scc", "componentId"),
+        ("algo.labelPropagation", "communityId"),
+        ("algo.louvain", "communityId"),
+    ];
+    for (name, field) in procedures {
         let cfgs = ["relationshipTypes: 'B'", "nodeLabels: ['X', 'Y'], relationshipTypes: 'A'", "orientation: 'REVERSE'"];
         for cfg in cfgs {
             let plain = per_node_int(db, &format!("CALL {name}({{{cfg}}})"), field);
@@ -1026,6 +1033,7 @@ fn composes_errors_and_transactions() {
                 "algo.kcore",
                 "algo.labelPropagation",
                 "algo.localClusteringCoefficient",
+                "algo.louvain",
                 "algo.modularity",
                 "algo.pageRank",
                 "algo.scc",
@@ -1126,6 +1134,42 @@ fn composes_errors_and_transactions() {
             "CALL algo.labelPropagation({seedProperty: 'n'})",
             "algo.labelPropagation: a seed must be an integer, but `n` of node",
         ),
+        (
+            "CALL algo.louvain({minCommunitySize: 2})",
+            "algo.louvain: unknown setting `minCommunitySize` (known: nodeLabels, relationshipTypes, orientation, \
+             relationshipWeightProperty, seedProperty, maxLevels, maxIterations, tolerance, gamma, \
+             includeIntermediateCommunities, consecutiveIds)",
+        ),
+        ("CALL algo.louvain({theta: 0.01})", "unknown setting `theta`"),
+        ("CALL algo.louvain({randomSeed: 1})", "unknown setting `randomSeed`"),
+        ("CALL algo.louvain({maxLevels: 0})", "algo.louvain: `maxLevels` must be at least 1, not 0"),
+        ("CALL algo.louvain({maxLevels: -1})", "`maxLevels` must be at least 1, not -1"),
+        ("CALL algo.louvain({maxLevels: 1.5})", "algo.louvain: `maxLevels` must be an integer, not FLOAT"),
+        ("CALL algo.louvain({maxIterations: 0})", "algo.louvain: `maxIterations` must be at least 1, not 0"),
+        ("CALL algo.louvain({maxIterations: '10'})", "algo.louvain: `maxIterations` must be an integer, not STRING"),
+        ("CALL algo.louvain({tolerance: -0.1})", "algo.louvain: `tolerance` must be at least 0, not -0.1"),
+        ("CALL algo.louvain({tolerance: 0.0 / 0.0})", "algo.louvain: `tolerance` must be at least 0, not NaN"),
+        ("CALL algo.louvain({tolerance: 'low'})", "algo.louvain: `tolerance` must be a number, not STRING"),
+        ("CALL algo.louvain({gamma: 0})", "algo.louvain: `gamma` must be a finite number above 0, not 0"),
+        ("CALL algo.louvain({gamma: -1.0})", "`gamma` must be a finite number above 0, not -1"),
+        ("CALL algo.louvain({gamma: 1.0 / 0.0})", "`gamma` must be a finite number above 0, not inf"),
+        ("CALL algo.louvain({gamma: true})", "algo.louvain: `gamma` must be a number, not BOOLEAN"),
+        (
+            "CALL algo.louvain({includeIntermediateCommunities: 1})",
+            "algo.louvain: `includeIntermediateCommunities` must be a boolean, not INTEGER",
+        ),
+        ("CALL algo.louvain({consecutiveIds: 'yes'})", "algo.louvain: `consecutiveIds` must be a boolean, not STRING"),
+        (
+            "CALL algo.louvain({consecutiveIds: true, includeIntermediateCommunities: true})",
+            "algo.louvain: `consecutiveIds` cannot be combined with `includeIntermediateCommunities`",
+        ),
+        ("CALL algo.louvain({seedProperty: 2})", "algo.louvain: `seedProperty` must be a string, not INTEGER"),
+        ("CALL algo.louvain({relationshipWeightProperty: 1})", "`relationshipWeightProperty` must be a string, not INTEGER"),
+        ("CALL algo.louvain({orientation: 'SIDEWAYS'})", "orientation must be"),
+        ("CALL algo.louvain({nodeLabels: 1})", "algo.louvain: `nodeLabels` must be a string or a list of strings, not INTEGER"),
+        ("CALL algo.louvain({relationshipTypes: ['L', 2]})", "algo.louvain: `relationshipTypes` holds INTEGER, not a string"),
+        ("CALL algo.louvain([])", "algo.louvain: the configuration must be a map, not LIST"),
+        ("CALL algo.louvain({seedProperty: 'n'})", "algo.louvain: a seed must be an integer, but `n` of node"),
     ] {
         let e = db.execute(q).unwrap_err();
         assert!(e.to_string().contains(msg), "{q}: {e}");
@@ -1160,7 +1204,20 @@ fn composes_errors_and_transactions() {
     assert_eq!(tx.execute(communities).unwrap().rows, named(&["a0", "b0", "c0", "d0", "e1", "f1"]));
     let r = tx.execute("CALL algo.labelPropagation({nodeLabels: 'Q'}) YIELD node, communityId RETURN node.n, communityId = id(node)");
     assert_eq!(r.unwrap().rows, [[ResultValue::String("f".into()), ResultValue::Bool(true)]]);
+    // Louvain: the triangle a, b, c with d, and e with f. Without f (m = 4), b joins d
+    // rather than a and c, which a joined first (gain 1 - 1 * 3/8 against 2 - 4 * 3/8), and
+    // no move gains from there.
+    let louvain = |cfg: &str| {
+        format!("CALL algo.louvain({cfg}) YIELD node, communityId RETURN node.n + communityId ORDER BY node.n")
+    };
+    assert_eq!(tx.execute(&louvain("{consecutiveIds: true}")).unwrap().rows, named(&["a0", "b0", "c0", "d0", "e1", "f1"]));
+    let p = tx.execute(&louvain("{consecutiveIds: true, nodeLabels: 'P'}")).unwrap().rows;
+    assert_eq!(p, named(&["a0", "b1", "c0", "d1", "e2"]));
+    let levels = "CALL algo.louvain({includeIntermediateCommunities: true}) YIELD node, communityId, intermediateCommunityIds \
+                  WHERE node.n = 'f' RETURN intermediateCommunityIds[-1] = communityId, communityId = id(node)";
+    assert_eq!(tx.execute(levels).unwrap().rows, [[ResultValue::Bool(true), ResultValue::Bool(false)]]);
     tx.rollback();
+    assert_eq!(rows(&db, &louvain("{consecutiveIds: true}")), named(&["a0", "b1", "c0", "d1"]));
     assert_eq!(rows(&db, communities), named(&["a0", "b0", "c0", "d0"]));
     assert_eq!(rows(&db, strong), named(&["a0", "b0", "c0", "d1"]));
     assert_eq!(rows(&db, &cores("")), named(&["a2", "b2", "c2", "d1"]));
@@ -1182,6 +1239,7 @@ fn composes_errors_and_transactions() {
         "CALL algo.kcore()",
         "CALL algo.scc()",
         "CALL algo.labelPropagation()",
+        "CALL algo.louvain()",
         "CALL algo.modularity({communityProperty: 'n'})",
         "CALL algo.conductance({communityProperty: 'n'})",
     ] {
@@ -2438,4 +2496,741 @@ fn label_propagation_is_the_same_on_any_number_of_threads() {
             assert!(lpa(&db, cfg) == want, "{cfg}: {threads} threads");
         }
     }
+}
+
+/// A weighted undirected graph over nodes 0, 1, 2, …, summed as `UndirectedGraph` sums:
+/// per node its neighbours ascending with each pair's weight (a self-loop as its own
+/// entry), its strength (the self-loop twice) and the total weight, each added in entry
+/// order, the total by node.
+struct RefGraph {
+    rows: Vec<Vec<(usize, f64)>>,
+    strength: Vec<f64>,
+    total: f64,
+}
+
+impl RefGraph {
+    fn new(rows: Vec<Vec<(usize, f64)>>) -> RefGraph {
+        let (mut strength, mut total) = (Vec::new(), 0.0);
+        for (u, row) in rows.iter().enumerate() {
+            let (mut s, mut upper) = (0.0, 0.0);
+            for &(v, w) in row {
+                s += if v == u { 2.0 * w } else { w };
+                if v >= u {
+                    upper += w;
+                }
+            }
+            strength.push(s);
+            total += upper;
+        }
+        RefGraph { rows, strength, total }
+    }
+
+    /// The graph of `nodes` (ascending ids) over `rels` of `types` (empty = all), each
+    /// weighing its weight (1 without one, or without `weighted`), added by relationship id.
+    fn of(nodes: &[i64], rels: &WeightedRels, types: &[&str], weighted: bool) -> RefGraph {
+        let index: BTreeMap<i64, usize> = nodes.iter().enumerate().map(|(i, n)| (*n, i)).collect();
+        let mut rows: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); nodes.len()];
+        for (a, b, t, w) in rels {
+            if types.is_empty() || types.contains(&t.as_str()) {
+                let w = if weighted { w.unwrap_or(1.0) } else { 1.0 };
+                let (a, b) = (index[a], index[b]);
+                *rows[a].entry(b).or_default() += w;
+                if a != b {
+                    *rows[b].entry(a).or_default() += w;
+                }
+            }
+        }
+        RefGraph::new(rows.into_iter().map(|r| r.into_iter().collect()).collect())
+    }
+}
+
+/// The settings of `louvain_ref`.
+#[derive(Clone, Copy)]
+struct LouvainRef {
+    gamma: f64,
+    tolerance: f64,
+    max_iterations: usize,
+    max_levels: usize,
+}
+
+const LOUVAIN: LouvainRef = LouvainRef { gamma: 1.0, tolerance: 0.0001, max_iterations: 10, max_levels: 10 };
+
+/// One level's local moving over `g`, changing `community` (per node, a node standing for
+/// its community): passes over the nodes in order, each node joining the community it has
+/// weight to (not counting its self-loop or weights of 0) with the largest gain
+/// `k_C - d_C * gamma * k / 2m`, the smallest on a tie, if that beats staying. Returns the
+/// modularity at the end, its communities' shares (4 m L - gamma d^2) / 4 m^2 added by
+/// community.
+fn local_moving_ref(g: &RefGraph, community: &mut [usize], s: LouvainRef) -> f64 {
+    let (n, m) = (g.rows.len(), g.total);
+    if m > 0.0 {
+        let mut totals = vec![0.0; n];
+        for i in 0..n {
+            totals[community[i]] += g.strength[i];
+        }
+        for _ in 0..s.max_iterations {
+            let (mut moves, mut gained) = (0, 0.0);
+            for i in 0..n {
+                let mut to: BTreeMap<usize, f64> = BTreeMap::new();
+                for &(v, w) in &g.rows[i] {
+                    if v != i && w > 0.0 {
+                        *to.entry(community[v]).or_default() += w;
+                    }
+                }
+                let (own, k) = (community[i], g.strength[i]);
+                let factor = s.gamma * k / (2.0 * m);
+                let stay = to.get(&own).copied().unwrap_or(0.0) - (totals[own] - k) * factor;
+                let mut best: Option<(f64, usize)> = None;
+                for (&c, &w) in &to {
+                    let gain = w - totals[c] * factor;
+                    if c != own && best.is_none_or(|(b, _)| gain > b) {
+                        best = Some((gain, c));
+                    }
+                }
+                if let Some((gain, c)) = best
+                    && gain > stay
+                {
+                    totals[own] -= k;
+                    totals[c] += k;
+                    community[i] = c;
+                    moves += 1;
+                    gained += gain - stay;
+                }
+            }
+            if moves == 0 || gained / m < s.tolerance {
+                break;
+            }
+        }
+    }
+    // L (pairs inside once, at their lower node) and d, by community, node by node.
+    let mut sums: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
+    for u in 0..n {
+        let inside = g.rows[u].iter().filter(|(v, _)| community[*v] == community[u] && *v >= u).fold(0.0, |s, x| s + x.1);
+        let e = sums.entry(community[u]).or_default();
+        e.0 += inside;
+        e.1 += g.strength[u];
+    }
+    let share = |(l, d): (f64, f64)| if m == 0.0 { 0.0 } else { (4.0 * m * l - s.gamma * (d * d)) / (4.0 * m * m) };
+    sums.into_values().fold(0.0, |q, x| q + share(x))
+}
+
+/// The graph of the communities of `community` (0, 1, 2, …): per community, its nodes'
+/// entries to each other community, and those inside it once as a self-loop, each pair's
+/// weight added in (lower, higher) node order.
+fn aggregate_ref(g: &RefGraph, community: &[usize], count: usize) -> RefGraph {
+    let mut rows = Vec::new();
+    for c in 0..count {
+        let mut pairs: Vec<(usize, usize, usize, f64)> = Vec::new();
+        for u in (0..g.rows.len()).filter(|&u| community[u] == c) {
+            for &(v, w) in &g.rows[u] {
+                if community[v] != c || v >= u {
+                    pairs.push((community[v], u.min(v), u.max(v), w));
+                }
+            }
+        }
+        pairs.sort_by_key(|p| (p.0, p.1, p.2));
+        let mut row: Vec<(usize, f64)> = Vec::new();
+        for (d, _, _, w) in pairs {
+            match row.last_mut() {
+                Some((last, sum)) if *last == d => *sum += w,
+                _ => row.push((d, w)),
+            }
+        }
+        rows.push(row);
+    }
+    RefGraph::new(rows)
+}
+
+/// Renumbers `community` 0, 1, 2, … in order of first appearance; returns the count.
+fn dense_ref(community: &mut [usize]) -> usize {
+    let mut id: BTreeMap<usize, usize> = BTreeMap::new();
+    for c in community.iter_mut() {
+        let next = id.len();
+        *c = *id.entry(*c).or_insert(next);
+    }
+    id.len()
+}
+
+/// Louvain over the relationships of `types` (empty = all) among `nodes`, each weighing its
+/// weight (1 without one, or without `weighted`): every node starts in the community of
+/// the smallest node with its seed in `seeds` (a negative one or none: alone); a level
+/// runs `local_moving_ref`, then collapses its communities into the nodes of the next
+/// level, until a level merges nothing (kept only if it is the first) or `max_levels`.
+///
+/// Returns per level node id → community id (the smallest node id in it), and per level
+/// its modularity.
+fn louvain_ref(
+    nodes: &[i64],
+    rels: &WeightedRels,
+    types: &[&str],
+    weighted: bool,
+    seeds: &BTreeMap<i64, i64>,
+    s: LouvainRef,
+) -> (Vec<BTreeMap<i64, i64>>, Vec<f64>) {
+    let mut g = RefGraph::of(nodes, rels, types, weighted);
+    let mut first: BTreeMap<i64, usize> = BTreeMap::new();
+    let start: Vec<usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| match seeds.get(n) {
+            Some(&seed) if seed >= 0 => *first.entry(seed).or_insert(i),
+            _ => i,
+        })
+        .collect();
+    let mut node: Vec<usize> = (0..nodes.len()).collect();
+    let (mut levels, mut modularities) = (Vec::new(), Vec::new());
+    for level in 0..s.max_levels {
+        let mut community = if level == 0 { start.clone() } else { (0..g.rows.len()).collect() };
+        let q = local_moving_ref(&g, &mut community, s);
+        let count = dense_ref(&mut community);
+        let merged = count < g.rows.len();
+        if level == 0 || merged {
+            for x in &mut node {
+                *x = community[*x];
+            }
+            let mut smallest: BTreeMap<usize, i64> = BTreeMap::new();
+            for (i, c) in node.iter().enumerate() {
+                smallest.entry(*c).or_insert(nodes[i]);
+            }
+            levels.push(nodes.iter().zip(&node).map(|(n, c)| (*n, smallest[c])).collect());
+            modularities.push(q);
+        }
+        if !merged {
+            break;
+        }
+        g = aggregate_ref(&g, &community, count);
+    }
+    (levels, modularities)
+}
+
+/// Per node id: `communityId` and `intermediateCommunityIds` (`None` for null) of
+/// `algo.louvain(cfg)`.
+type LouvainRows = BTreeMap<i64, (i64, Option<Vec<i64>>)>;
+
+fn louvain_rows<S: GraphStore>(db: &Database<S>, cfg: &str) -> LouvainRows {
+    let q = format!(
+        "CALL algo.louvain({cfg}) YIELD node, communityId, intermediateCommunityIds \
+         RETURN id(node), communityId, intermediateCommunityIds"
+    );
+    rows(db, &q)
+        .iter()
+        .map(|r| {
+            let levels = match &r[2] {
+                ResultValue::Null => None,
+                ResultValue::List(l) => Some(l.iter().map(int).collect()),
+                v => panic!("{v:?}"),
+            };
+            (int(&r[0]), (int(&r[1]), levels))
+        })
+        .collect()
+}
+
+/// node id → community id, from `algo.louvain(cfg)`.
+fn louvain<S: GraphStore>(db: &Database<S>, cfg: &str) -> BTreeMap<i64, i64> {
+    per_node_int(db, &format!("CALL algo.louvain({cfg})"), "communityId")
+}
+
+/// `algo.louvain(cfg)`, and with `includeIntermediateCommunities: true`, against
+/// `louvain_ref` over the nodes of `db` with labels in `labels` (empty = all) and the
+/// relationships of `types` weighing property `weight` (or 1), with seeds from node property
+/// `seed` if `seeded`. Returns the communities and the reference's modularity.
+#[allow(clippy::too_many_arguments)]
+fn louvain_checked<S: GraphStore>(
+    db: &Database<S>,
+    cfg: &str,
+    labels: &[&str],
+    types: &[&str],
+    weight: Option<&str>,
+    seeded: bool,
+    s: LouvainRef,
+) -> (BTreeMap<i64, i64>, f64) {
+    let all = self::labels(db);
+    let keep: BTreeSet<i64> =
+        all.iter().filter(|(_, l)| labels.is_empty() || l.iter().any(|l| labels.contains(&l.as_str()))).map(|(n, _)| *n).collect();
+    let nodes: Vec<i64> = keep.iter().copied().collect();
+    let rels: Vec<_> =
+        weighted_edges(db, weight.unwrap_or("weight")).into_iter().filter(|r| keep.contains(&r.0) && keep.contains(&r.1)).collect();
+    let seeds = if seeded { int_property(db, "seed") } else { BTreeMap::new() };
+    let (levels, modularities) = louvain_ref(&nodes, &rels, types, weight.is_some(), &seeds, s);
+    let got = louvain_rows(db, cfg);
+    let want: LouvainRows = levels.last().unwrap().iter().map(|(n, c)| (*n, (*c, None))).collect();
+    assert_eq!(got, want, "{cfg}");
+    let with = louvain_rows(db, &with_setting(cfg, "includeIntermediateCommunities: true"));
+    let want: LouvainRows =
+        want.iter().map(|(n, (c, _))| (*n, (*c, Some(levels.iter().map(|l| l[n]).collect())))).collect();
+    assert_eq!(with, want, "{cfg}, with intermediate communities");
+    (got.into_iter().map(|(n, (c, _))| (n, c)).collect(), *modularities.last().unwrap())
+}
+
+/// The sum of `algo.modularity`'s rows for the communities in node property `key`.
+fn total_modularity<S: GraphStore>(db: &Database<S>, cfg: &str) -> f64 {
+    let q = format!("CALL algo.modularity({cfg}) YIELD modularity RETURN sum(modularity)");
+    match &rows(db, &q)[0][0] {
+        ResultValue::Null => 0.0,
+        v => float(v),
+    }
+}
+
+/// `algo.louvain` against the reference on the graph of `load`: weights whole, fractional,
+/// 0 and missing; seeds, some negative or null; types; labelled subgraphs; every setting.
+/// `orientation` changes nothing.
+fn check_louvain<S: GraphStore>(db: &Database<S>) {
+    rows(db, "MATCH ()-[r]->() WHERE id(r) % 4 <> 0 SET r.strength = toFloat(id(r) % 9) / 4.0");
+    rows(db, "MATCH ()-[r]->() WHERE id(r) % 3 <> 0 SET r.count = id(r) % 5");
+    rows(db, "MATCH (n:N) WHERE n.id % 5 = 0 SET n.seed = n.id % 3");
+    rows(db, "MATCH (n:N) WHERE n.id % 35 = 10 SET n.seed = -1 - n.id % 2");
+    rows(db, "MATCH (n:N) WHERE n.id % 7 = 5 SET n.seed = null");
+    let l = LOUVAIN;
+    type Case<'a> = (Vec<&'a str>, Vec<&'a str>, Option<&'a str>, bool, LouvainRef, &'a str);
+    let cases: [Case; 14] = [
+        (vec![], vec![], None, false, l, ""),
+        (vec![], vec![], None, false, l, "{orientation: 'REVERSE', maxLevels: 10, tolerance: 0.0001, gamma: 1}"),
+        (vec![], vec![], Some("count"), false, l, "{relationshipWeightProperty: 'count'}"),
+        (vec![], vec![], Some("strength"), false, l, "{relationshipWeightProperty: 'strength'}"),
+        (
+            vec![],
+            vec!["A"],
+            Some("strength"),
+            true,
+            l,
+            "{relationshipTypes: 'A', relationshipWeightProperty: 'strength', seedProperty: 'seed'}",
+        ),
+        (vec![], vec!["B"], None, false, l, "{relationshipTypes: ['B'], relationshipWeightProperty: null}"),
+        (vec![], vec![], None, true, l, "{seedProperty: 'seed', orientation: 'UNDIRECTED'}"),
+        (vec!["X"], vec![], None, false, l, "{nodeLabels: 'X'}"),
+        (
+            vec!["X", "Y"],
+            vec!["A"],
+            Some("count"),
+            true,
+            LouvainRef { max_iterations: 1, ..l },
+            "{nodeLabels: ['Y', 'X'], relationshipTypes: 'A', relationshipWeightProperty: 'count', \
+             seedProperty: 'seed', maxIterations: 1}",
+        ),
+        (vec![], vec![], None, false, LouvainRef { max_levels: 1, ..l }, "{maxLevels: 1}"),
+        (
+            vec![],
+            vec![],
+            Some("strength"),
+            false,
+            LouvainRef { tolerance: 0.05, ..l },
+            "{relationshipWeightProperty: 'strength', tolerance: 0.05}",
+        ),
+        (vec![], vec![], None, false, LouvainRef { tolerance: 0.0, max_iterations: 50, ..l }, "{tolerance: 0, maxIterations: 50}"),
+        (vec![], vec![], Some("count"), false, LouvainRef { gamma: 2.5, ..l }, "{relationshipWeightProperty: 'count', gamma: 2.5}"),
+        (vec!["Missing"], vec![], None, false, l, "{nodeLabels: 'Missing'}"),
+    ];
+    for (labels, types, weight, seeded, s, cfg) in cases {
+        let (got, q) = louvain_checked(db, cfg, &labels, &types, weight, seeded, s);
+        if labels.is_empty() && types.is_empty() && !seeded && cfg.is_empty() {
+            let groups = members(&got);
+            let joined = groups.values().filter(|m| m.len() > 2).count();
+            assert!(joined > 4 && groups.len() > joined, "{cfg}: {} communities, {joined} of three or more", groups.len());
+            assert!(q > 0.5, "{cfg}: modularity {q}");
+        }
+    }
+    // Weights, seeds and gamma change the result here.
+    let plain = louvain(db, "");
+    assert_ne!(plain, louvain(db, "{relationshipWeightProperty: 'strength'}"));
+    assert_ne!(plain, louvain(db, "{seedProperty: 'seed'}"));
+    let count = |cfg: &str| members(&louvain(db, cfg)).len();
+    assert!(count("{gamma: 0.01}") < count("") && count("") < count("{gamma: 3}"));
+}
+
+/// Node name → community name sets: the members of each community, by `name`, sorted.
+fn named_communities<S: GraphStore>(db: &Database<S>, community: &BTreeMap<i64, i64>) -> Vec<Vec<String>> {
+    let back: BTreeMap<i64, String> = ids_by_name(db).into_iter().map(|(n, i)| (i, n)).collect();
+    let mut out: Vec<Vec<String>> = members(community).into_values().map(|m| m.iter().map(|n| back[n].clone()).collect()).collect();
+    for m in &mut out {
+        m.sort();
+    }
+    out.sort();
+    out
+}
+
+/// `groups` as `named_communities` gives them: space-separated names.
+fn groups(groups: &[&str]) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = groups.iter().map(|g| g.split(' ').map(String::from).collect()).collect();
+    for m in &mut out {
+        m.sort();
+    }
+    out.sort();
+    out
+}
+
+/// A ring of r cliques of s nodes `V` with `i` and `clique`, each clique joined to the next
+/// by one relationship.
+fn ring_of_cliques(r: i64, s: i64) -> Database<MemoryGraph> {
+    let db = Database::in_memory();
+    rows(&db, &format!("UNWIND range(0, {}) AS i CREATE (:V {{i: i, clique: i / {s}}})", r * s - 1));
+    rows(&db, "MATCH (a:V), (b:V) WHERE a.clique = b.clique AND a.i < b.i CREATE (a)-[:IN]->(b)");
+    rows(&db, &format!("MATCH (a:V), (b:V) WHERE a.i % {s} = {s} - 1 AND b.i = (a.i + 1) % {} CREATE (a)-[:NEXT]->(b)", r * s));
+    db
+}
+
+/// Rings of cliques, two cliques joined by one relationship, separate components, nodes
+/// without relationships and nodes with only self-loops.
+#[test]
+fn louvain_known_answers() {
+    // A ring of r cliques of s: joining two neighbouring cliques gains 1/m - gamma d^2/2m^2
+    // (d = s(s-1) + 2, m = r d / 2), above 0 where r > gamma d. Below that every clique is
+    // a community; above it Louvain merges neighbouring cliques.
+    let sizes = (3..=6).flat_map(|r| (3..=7).map(move |s| (r, s)));
+    for (r, s) in sizes.chain([(12, 4), (20, 4), (30, 5), (40, 3)]) {
+        let db = ring_of_cliques(r, s);
+        let d = s * (s - 1) + 2;
+        let cliques = members(&int_property(&db, "clique"));
+        for gamma in [1.0, 2.0, 0.5] {
+            let what = format!("{r} cliques of {s}, gamma {gamma}");
+            let cfg = format!("{{gamma: {gamma:?}}}");
+            let (got, q) = louvain_checked(&db, &cfg, &[], &[], None, false, LouvainRef { gamma, ..LOUVAIN });
+            for m in cliques.values() {
+                assert!(m.iter().all(|n| got[n] == got[&m[0]]), "{what}: clique {m:?} split");
+            }
+            let found = members(&got).len() as i64;
+            if r as f64 <= gamma * d as f64 {
+                assert_eq!(found, r, "{what}");
+            } else {
+                assert!(found < r, "{what}: {found} communities");
+            }
+            if gamma == 1.0 {
+                rows(&db, "CALL algo.louvain() YIELD node, communityId SET node.community = communityId");
+                let found = total_modularity(&db, "{communityProperty: 'community'}");
+                let cliques = total_modularity(&db, "{communityProperty: 'clique'}");
+                assert!((found - q).abs() < 1e-12 && found >= cliques, "{what}: modularity {found}, {q}, cliques {cliques}");
+            }
+        }
+    }
+
+    // Two cliques of s joined by one relationship.
+    for s in 3..=8 {
+        let db = ring_of_cliques(2, s);
+        rows(&db, "MATCH (a:V {i: 0})-[r:NEXT]-() DELETE r");
+        let (got, _) = louvain_checked(&db, "", &[], &[], None, false, LOUVAIN);
+        let cliques: Vec<Vec<i64>> = members(&int_property(&db, "clique")).into_values().collect();
+        assert_eq!(members(&got).into_values().collect::<Vec<_>>(), cliques, "two cliques of {s}");
+    }
+
+    // Separate components, nodes without relationships and nodes with only self-loops.
+    let db = Database::in_memory();
+    rows(
+        &db,
+        "CREATE (a:P {name: 'a'})-[:T]->(b:P {name: 'b'})-[:T]->(c:P {name: 'c'})-[:T]->(a), \
+         (d:P {name: 'd'})-[:T]->(e:P {name: 'e'})-[:T]->(f:P {name: 'f'})-[:T]->(d), \
+         (g:P {name: 'g'})-[:T]->(h:P {name: 'h'}), (i:P {name: 'i'}), (j:P {name: 'j'}), \
+         (k:P {name: 'k'})-[:T {weight: 5}]->(k), (l:P {name: 'l'})-[:T]->(l), (l)-[:T]->(l), \
+         (z:P {name: 'z'})-[:T {weight: 0}]->(a)",
+    );
+    let want = groups(&["a b c", "d e f", "g h", "i", "j", "k", "l", "z"]);
+    for (cfg, weight) in [("", None), ("{relationshipWeightProperty: 'weight'}", Some("weight")), ("{gamma: 0.1}", None)] {
+        let s = LouvainRef { gamma: if cfg.contains("gamma") { 0.1 } else { 1.0 }, ..LOUVAIN };
+        let (got, _) = louvain_checked(&db, cfg, &[], &[], weight, false, s);
+        // Unweighted, z's relationship to a weighs 1 and z joins a, b and c.
+        let mut want = want.clone();
+        if weight.is_none() {
+            want = groups(&["a b c z", "d e f", "g h", "i", "j", "k", "l"]);
+        }
+        assert_eq!(named_communities(&db, &got), want, "{cfg}");
+    }
+    // A graph of only self-loops, and one without relationships or nodes.
+    let (got, q) = louvain_checked(&db, "{relationshipTypes: 'T', nodeLabels: 'Q'}", &["Q"], &["T"], None, false, LOUVAIN);
+    assert!(got.is_empty() && q == 0.0);
+    rows(&db, "MATCH (n) WHERE NOT n.name IN ['k', 'l'] DETACH DELETE n");
+    let (got, q) = louvain_checked(&db, "{relationshipWeightProperty: 'weight'}", &[], &[], Some("weight"), false, LOUVAIN);
+    // m = 7: k holds 5 of it, l 2, so each node's share is (4 m L - d^2) / 4 m^2 = 40/196.
+    assert_eq!((named_communities(&db, &got), q), (groups(&["k", "l"]), 80.0 / 196.0));
+    rows(&db, "MATCH (n) DETACH DELETE n");
+    assert!(louvain(&db, "").is_empty());
+}
+
+/// The examples of the Neo4j GDS documentation for `gds.louvain.stream`: the same
+/// communities (GDS's ids differ).
+#[test]
+fn louvain_of_the_gds_example() {
+    let db = Database::in_memory();
+    rows(
+        &db,
+        "CREATE (nAlice:User {name: 'Alice', seed: 42}), (nBridget:User {name: 'Bridget', seed: 42}), \
+         (nCharles:User {name: 'Charles', seed: 42}), (nDoug:User {name: 'Doug'}), \
+         (nMark:User {name: 'Mark'}), (nMichael:User {name: 'Michael'}), \
+         (nAlice)-[:LINK {weight: 1}]->(nBridget), (nAlice)-[:LINK {weight: 1}]->(nCharles), \
+         (nCharles)-[:LINK {weight: 1}]->(nBridget), (nAlice)-[:LINK {weight: 5}]->(nDoug), \
+         (nMark)-[:LINK {weight: 1}]->(nDoug), (nMark)-[:LINK {weight: 1}]->(nMichael), \
+         (nMichael)-[:LINK {weight: 1}]->(nMark)",
+    );
+    let (got, q) = louvain_checked(&db, "", &[], &[], None, false, LOUVAIN);
+    assert_eq!(named_communities(&db, &got), groups(&["Alice Bridget Charles", "Doug Mark Michael"]));
+    // GDS's modularity, 0.3571428571428571 = 5/14.
+    assert_eq!(format!("{q:.15}"), "0.357142857142857");
+    let (got, _) = louvain_checked(&db, "{relationshipWeightProperty: 'weight'}", &[], &[], Some("weight"), false, LOUVAIN);
+    assert_eq!(named_communities(&db, &got), groups(&["Alice Doug", "Bridget Charles", "Mark Michael"]));
+    let (got, _) = louvain_checked(&db, "{seedProperty: 'seed'}", &[], &[], None, true, LOUVAIN);
+    assert_eq!(named_communities(&db, &got), groups(&["Alice Bridget Charles", "Doug Mark Michael"]));
+
+    // The multi-level example: four communities after the first level, three after the
+    // second.
+    let db = Database::in_memory();
+    rows(&db, "UNWIND ['a','b','c','d','e','f','g','h','i','j','k','l','m','n','x'] AS name CREATE (:Node {name: name})");
+    let pairs = "ab ad af bd bx bg be cx cf dk ex ef eh fg gh hi hj ik jk jm jn km kl ln mn";
+    for p in pairs.split(' ') {
+        let (a, b) = (&p[..1], &p[1..]);
+        rows(&db, &format!("MATCH (a:Node {{name: '{a}'}}), (b:Node {{name: '{b}'}}) CREATE (a)-[:TYPE]->(b)"));
+    }
+    let (got, _) = louvain_checked(&db, "", &[], &[], None, false, LOUVAIN);
+    assert_eq!(named_communities(&db, &got), groups(&["a b c d e f x", "g h i", "j k l m n"]));
+    let levels = louvain_rows(&db, "{includeIntermediateCommunities: true}");
+    let first: BTreeMap<i64, i64> = levels.iter().map(|(n, (_, l))| (*n, l.as_ref().unwrap()[0])).collect();
+    assert_eq!(named_communities(&db, &first), groups(&["a b d", "c e f x", "g h i", "j k l m n"]));
+    assert!(levels.values().all(|(c, l)| l.as_ref().is_some_and(|l| l.len() == 2 && l[1] == *c)));
+}
+
+/// Zachary's karate club: the reference's communities, of modularity above 0.41 (about
+/// 0.4198 at best), equal to `algo.modularity` on them and to Louvain's own value.
+#[test]
+fn louvain_of_the_karate_club() {
+    let db = Database::in_memory();
+    load_karate(&db);
+    let (got, q) = louvain_checked(&db, "", &[], &[], None, false, LOUVAIN);
+    let groups = members(&got);
+    eprintln!("karate club: {} communities, modularity {q:.4}", groups.len());
+    assert!(q > 0.41, "modularity {q}");
+    rows(&db, "CALL algo.louvain() YIELD node, communityId SET node.community = communityId");
+    let by_algo = total_modularity(&db, "{communityProperty: 'community'}");
+    assert!((by_algo - q).abs() < 1e-12, "algo.modularity {by_algo}, Louvain {q}");
+    // Louvain's own value, from the kernels.
+    let csr = db.csr().unwrap();
+    let cpu = CpuKernels::new();
+    let view = graphbuff::UndirectedGraph::build(&csr, &csr.type_ids(&[]), None, &cpu);
+    let start: Vec<u32> = (0..view.node_count() as u32).collect();
+    let own = graphbuff::louvain::louvain(&cpu, &view, &start, &graphbuff::LouvainSettings::default(), &|| Ok(())).unwrap();
+    assert_eq!(own.modularity().to_bits(), q.to_bits());
+    assert!((by_algo - own.modularity()).abs() < 1e-12);
+    let nodes: BTreeMap<i64, i64> =
+        own.communities().iter().enumerate().map(|(i, c)| (csr.node_id(i as u32).0 as i64, i64::from(*c))).collect();
+    assert_eq!(members(&nodes).into_values().collect::<Vec<_>>(), groups.values().cloned().collect::<Vec<_>>());
+    // The two factions are known; no community mixes the two by more than one member.
+    let faction = int_property(&db, "faction");
+    for m in groups.values() {
+        let officer = m.iter().filter(|n| faction[n] == 1).count();
+        assert!(officer <= 1 || officer + 1 >= m.len(), "{m:?}");
+    }
+    for cfg in ["{maxIterations: 1}", "{maxLevels: 1}", "{tolerance: 0.01}", "{gamma: 0.5}", "{gamma: 2.0}"] {
+        let s = match cfg {
+            "{maxIterations: 1}" => LouvainRef { max_iterations: 1, ..LOUVAIN },
+            "{maxLevels: 1}" => LouvainRef { max_levels: 1, ..LOUVAIN },
+            "{tolerance: 0.01}" => LouvainRef { tolerance: 0.01, ..LOUVAIN },
+            "{gamma: 0.5}" => LouvainRef { gamma: 0.5, ..LOUVAIN },
+            _ => LouvainRef { gamma: 2.0, ..LOUVAIN },
+        };
+        louvain_checked(&db, cfg, &[], &[], None, false, s);
+    }
+    let consecutive = louvain(&db, "{consecutiveIds: true}");
+    let smallest: Vec<i64> = groups.keys().copied().collect();
+    assert_eq!(consecutive, got.iter().map(|(n, c)| (*n, smallest.binary_search(c).unwrap() as i64)).collect());
+}
+
+/// Seeds, `maxLevels`, `maxIterations`, `tolerance`, `gamma`,
+/// `includeIntermediateCommunities`, `consecutiveIds`, `nodeLabels` and
+/// `relationshipTypes` on small graphs, and the errors they give.
+#[test]
+fn louvain_settings() {
+    let db = Database::in_memory();
+    // Triangles a, b, c and d, e, f. x is tied to b and c by weight 1 each, and to d, e and
+    // f by 0.5 each; y to a by weight 0. g and h have no relationships; i is a Q.
+    rows(
+        &db,
+        "CREATE (a:P {name: 'a', side: 1}), (b:P {name: 'b', side: 1}), (c:P {name: 'c', side: 1}), \
+         (d:P {name: 'd', side: 2}), (e:P {name: 'e', side: 2}), (f:P {name: 'f', side: 2}), \
+         (x:P {name: 'x'}), (y:P {name: 'y'}), (g:P {name: 'g'}), (h:P {name: 'h'}), (i:Q {name: 'i'}), \
+         (a)-[:T]->(b), (b)-[:T]->(c), (c)-[:T]->(a), (d)-[:T]->(e), (e)-[:T]->(f), (f)-[:T]->(d), \
+         (x)-[:L]->(b), (x)-[:L {weight: 1}]->(c), (d)-[:L {weight: 0.5}]->(x), (x)-[:L {weight: 0.5}]->(e), \
+         (f)-[:L {weight: 0.5}]->(x), (y)-[:L {weight: 0}]->(a), (i)-[:T]->(f)",
+    );
+    let ids = ids_by_name(&db);
+    let l = LOUVAIN;
+    let checked = |cfg: &str, labels: &[&str], types: &[&str], weight: Option<&str>, seeded: bool| {
+        named_communities(&db, &louvain_checked(&db, cfg, labels, types, weight, seeded, l).0)
+    };
+    // Unweighted, x has three relationships to d, e and f and two to b and c; weighted, 2
+    // to b and c and 1.5 to the others. y follows a only unweighted.
+    assert_eq!(checked("", &[], &[], None, false), groups(&["a b c y", "d e f i x", "g", "h"]));
+    let weighted = checked("{relationshipWeightProperty: 'weight'}", &[], &[], Some("weight"), false);
+    assert_eq!(weighted, groups(&["a b c x", "d e f i", "g", "h", "y"]));
+    // Types: without L, x and y are alone; labels: without i, and i alone.
+    assert_eq!(checked("{relationshipTypes: 'T'}", &[], &["T"], None, false), groups(&["a b c", "d e f i", "g", "h", "x", "y"]));
+    checked("{relationshipTypes: ['L'], relationshipWeightProperty: 'weight'}", &[], &["L"], Some("weight"), false);
+    checked("{relationshipTypes: ['L', 'T', 'L'], orientation: 'REVERSE'}", &[], &["L", "T"], None, false);
+    let p = checked("{nodeLabels: 'P', relationshipWeightProperty: 'weight'}", &["P"], &[], Some("weight"), false);
+    assert_eq!(p, groups(&["a b c x", "d e f", "g", "h", "y"]));
+    assert_eq!(louvain(&db, "{nodeLabels: ['Q'], consecutiveIds: true}"), BTreeMap::from([(ids["i"], 0)]));
+    assert_eq!(louvain(&db, "{nodeLabels: ['Q', 'P']}"), louvain(&db, ""));
+    assert!(louvain(&db, "{nodeLabels: 'Missing'}").is_empty());
+
+    // Seeds: one seed starts the triangles, g and h together. A missing (i), null (x) or
+    // negative (y) seed starts alone.
+    rows(&db, "MATCH (n) WHERE n.name IN ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] SET n.seed = 7");
+    rows(&db, "MATCH (n {name: 'y'}) SET n.seed = -7");
+    rows(&db, "MATCH (n {name: 'x'}) SET n.seed = null");
+    let cfg = "{seedProperty: 'seed', relationshipWeightProperty: 'weight'}";
+    let seeded = louvain_checked(&db, cfg, &[], &[], Some("weight"), true, l).0;
+    // Moves split the start: g and h, without relationships, stay in the community of
+    // seed 7, with d, e, f and i.
+    assert_eq!(named_communities(&db, &seeded), groups(&["a b c x", "d e f g h i", "y"]));
+    assert_eq!(seeded[&ids["g"]], ids["d"], "the smallest node id, not the seed");
+    rows(&db, "MATCH (n) WHERE n.name IN ['g', 'h'] SET n.seed = 3");
+    rows(&db, "MATCH (n) WHERE n.name IN ['d', 'e', 'f'] SET n.seed = 0");
+    let seeded = named_communities(&db, &louvain_checked(&db, cfg, &[], &[], Some("weight"), true, l).0);
+    assert_eq!(seeded, groups(&["a b c x", "d e f i", "g h", "y"]));
+    louvain_checked(&db, "{seedProperty: 'seed', maxIterations: 1}", &[], &[], None, true, LouvainRef { max_iterations: 1, ..l });
+    assert_eq!(louvain(&db, "{seedProperty: 'missing'}"), louvain(&db, ""));
+    for (q, msg) in [
+        ("MATCH (n {name: 'h'}) SET n.seed = 1.5", "a seed must be an integer, but `seed` of node {h} is FLOAT"),
+        ("MATCH (n {name: 'h'}) SET n.seed = 'one'", "a seed must be an integer, but `seed` of node {h} is STRING"),
+        ("MATCH (n {name: 'h'}) SET n.seed = [1]", "a seed must be an integer, but `seed` of node {h} is LIST"),
+    ] {
+        rows(&db, q);
+        let e = db.execute("CALL algo.louvain({seedProperty: 'seed'})").unwrap_err();
+        let msg = format!("algo.louvain: {}", msg.replace("{h}", &ids["h"].to_string()));
+        assert!(e.to_string().contains(&msg), "{q}: {e}");
+        // Outside the subgraph, the value is not read.
+        assert!(db.execute("CALL algo.louvain({seedProperty: 'seed', nodeLabels: 'Q'})").is_ok(), "{q}");
+    }
+    rows(&db, "MATCH (n {name: 'h'}) SET n.seed = 3");
+    // Bad weights.
+    for (value, what) in [("-1", "-1"), ("'heavy'", "STRING")] {
+        rows(&db, &format!("MATCH (:P {{name: 'x'}})-[r]->(:P {{name: 'e'}}) SET r.weight = {value}"));
+        let e = db.execute("CALL algo.louvain({relationshipWeightProperty: 'weight'})").unwrap_err();
+        assert!(matches!(e, Error::Type(_)), "{e}");
+        let msg = "algo.louvain: a relationship weight must be a finite number of at least 0, but `weight`";
+        assert!(e.to_string().contains(msg) && e.to_string().ends_with(what), "{e}");
+    }
+
+    // Levels: in a ring of 30 cliques of 5 the first level finds the cliques, the second
+    // joins neighbouring ones (see `louvain_known_answers`).
+    let db = ring_of_cliques(30, 5);
+    let cliques = members(&int_property(&db, "clique")).into_values().collect::<Vec<_>>();
+    let levels = louvain_rows(&db, "{includeIntermediateCommunities: true}");
+    let level = |k: usize| -> BTreeMap<i64, i64> { levels.iter().map(|(n, (_, l))| (*n, l.as_ref().unwrap()[k])).collect() };
+    let depth = levels.values().next().unwrap().1.as_ref().unwrap().len();
+    assert!(depth >= 2, "{depth} levels");
+    assert_eq!(members(&level(0)).into_values().collect::<Vec<_>>(), cliques);
+    // Each entry is a level's communityId; the last is the result.
+    let last = level(depth - 1);
+    assert!(levels.iter().all(|(n, (c, _))| last[n] == *c));
+    assert!(members(&last).len() < 30);
+    let one = louvain_checked(&db, "{maxLevels: 1}", &[], &[], None, false, LouvainRef { max_levels: 1, ..l }).0;
+    assert_eq!(one, level(0));
+    let two = louvain_checked(&db, "{maxLevels: 2}", &[], &[], None, false, LouvainRef { max_levels: 2, ..l }).0;
+    assert_eq!(two, level(1));
+    assert_eq!(louvain(&db, "{maxLevels: 1000}"), last);
+    // Without intermediates, the list is null.
+    assert!(louvain_rows(&db, "{includeIntermediateCommunities: false}").values().all(|(_, l)| l.is_none()));
+    // consecutiveIds: 0, 1, 2, … in the order of the smallest ids.
+    let smallest: Vec<i64> = members(&last).into_keys().collect();
+    let consecutive = louvain(&db, "{consecutiveIds: true}");
+    assert_eq!(consecutive, last.iter().map(|(n, c)| (*n, smallest.binary_search(c).unwrap() as i64)).collect());
+
+    // Passes: in the karate club at gamma 1.5 one pass a level gives other communities. A
+    // tolerance of 1 stops after the first pass of each level, as maxIterations 1 does.
+    let db = Database::in_memory();
+    load_karate(&db);
+    let s = LouvainRef { gamma: 1.5, max_iterations: 1, ..l };
+    let once = louvain_checked(&db, "{gamma: 1.5, maxIterations: 1}", &[], &[], None, false, s).0;
+    assert_ne!(once, louvain(&db, "{gamma: 1.5}"));
+    assert_eq!(louvain(&db, "{gamma: 1.5, tolerance: 1}"), once);
+    assert_eq!(louvain(&db, "{gamma: 1.5, tolerance: 1.0e100, maxIterations: 1000}"), once);
+    let s = LouvainRef { gamma: 1.5, tolerance: 1.0, ..l };
+    louvain_checked(&db, "{gamma: 1.5, tolerance: 1}", &[], &[], None, false, s);
+    // gamma: more communities as it grows.
+    let count = |gamma: f64| members(&louvain(&db, &format!("{{gamma: {gamma:?}}}"))).len();
+    let counts: Vec<usize> = [0.1, 0.5, 1.0, 2.0, 5.0, 100.0].map(count).to_vec();
+    assert!(counts.is_sorted() && counts[0] == 1 && counts[5] == 34 && counts[2] == 4, "{counts:?}");
+}
+
+/// `algo.louvain` gives the same communities on any number of CPU threads, on a graph large
+/// enough for its rows to be split over them.
+#[test]
+fn louvain_is_the_same_on_any_number_of_threads() {
+    let mut g = MemoryGraph::new();
+    let mut state = 0x0c0f_fee0_1234_5678u64;
+    g.begin().unwrap();
+    let ids: Vec<NodeId> = (0..40_000).map(|_| g.create_node(&[], BTreeMap::new()).unwrap()).collect();
+    for k in 0..120_000 {
+        // Mostly inside blocks of 50 nodes, some across; some self-loops, some parallel or
+        // two-way relationships; weights whole and fractional, some missing.
+        let mut uniform = || splitmix64(&mut state) as usize % ids.len();
+        let a = uniform();
+        let b = match k % 20 {
+            0 => a,
+            1 | 2 => uniform(),
+            _ => a / 50 * 50 + uniform() % 50,
+        };
+        let w = match k % 4 {
+            0 => None,
+            1 => Some(graphbuff::Value::Int((k % 7) as i64)),
+            _ => Some(graphbuff::Value::Float((k % 13) as f64 / 3.0)),
+        };
+        let props: BTreeMap<String, graphbuff::Value> = w.map(|w| ("weight".to_string(), w)).into_iter().collect();
+        let t = ["A", "B"][k % 2];
+        g.create_relationship(ids[a], ids[b], t, props.clone()).unwrap();
+        if k % 10 == 0 {
+            g.create_relationship(ids[b], ids[a], t, props).unwrap();
+        }
+    }
+    g.commit().unwrap();
+    let db = Database::with_store(g);
+    let (nodes, _) = edges(&db);
+    let rels = weighted_edges(&db, "weight");
+    let none = BTreeMap::new();
+    for (types, weighted, cfg) in [
+        (vec![], false, "{includeIntermediateCommunities: true}"),
+        (vec![], true, "{relationshipWeightProperty: 'weight', includeIntermediateCommunities: true}"),
+        (vec!["B"], true, "{relationshipTypes: 'B', relationshipWeightProperty: 'weight', includeIntermediateCommunities: true}"),
+    ] {
+        let (levels, _) = louvain_ref(&nodes, &rels, &types, weighted, &none, LOUVAIN);
+        let last = levels.last().unwrap();
+        let want: LouvainRows = last.iter().map(|(n, c)| (*n, (*c, Some(levels.iter().map(|l| l[n]).collect())))).collect();
+        let groups = members(last);
+        let large = groups.values().filter(|m| m.len() > 20).count();
+        let what = format!("{cfg}: {} levels, {} communities, {large} of more than 20", levels.len(), groups.len());
+        assert!(levels.len() > 1 && large > 100, "{what}");
+        for threads in [1, 2, 3, 8] {
+            db.set_kernels(Arc::new(CpuKernels::with_threads(threads)));
+            assert!(louvain_rows(&db, cfg) == want, "{cfg}: {threads} threads");
+        }
+    }
+}
+
+/// A planted partition of 100,000 nodes in 100 groups of 1,000: about 20 relationships a
+/// node inside its group and 1 to other groups. Louvain finds the groups exactly.
+#[test]
+fn louvain_finds_a_planted_partition() {
+    const NODES: usize = 100_000;
+    const GROUP: usize = 1_000;
+    let mut g = MemoryGraph::new();
+    let mut state = 0x91a3_7c55_0d2e_4b19u64;
+    g.begin().unwrap();
+    let ids: Vec<NodeId> = (0..NODES).map(|_| g.create_node(&[], BTreeMap::new()).unwrap()).collect();
+    for k in 0..NODES * 21 / 2 {
+        let a = splitmix64(&mut state) as usize % NODES;
+        let b = if k % 21 == 0 {
+            splitmix64(&mut state) as usize % NODES
+        } else {
+            a / GROUP * GROUP + splitmix64(&mut state) as usize % GROUP
+        };
+        g.create_relationship(ids[a], ids[b], "R", BTreeMap::new()).unwrap();
+    }
+    g.commit().unwrap();
+    let db = Database::with_store(g);
+    let started = std::time::Instant::now();
+    let got = rows(&db, "CALL algo.louvain() YIELD node, communityId RETURN id(node), communityId");
+    eprintln!("planted partition: {} nodes in {:?}", got.len(), started.elapsed());
+    // Node ids follow creation order, so a node's group is its id / GROUP.
+    let mut found: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+    for r in &got {
+        found.entry(int(&r[1])).or_default().insert(int(&r[0]) / GROUP as i64);
+    }
+    assert_eq!(got.len(), NODES);
+    assert_eq!(found.len(), NODES / GROUP);
+    assert!(found.values().all(|groups| groups.len() == 1), "a community spans groups");
 }
