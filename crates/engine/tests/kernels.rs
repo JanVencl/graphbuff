@@ -480,12 +480,12 @@ fn kmeans_assignment_is_the_same_on_any_number_of_threads() {
         .flat_map(|i| [(i % 97) as f32, num(&f.x, i) as f32, num(&f.y, i) as f32 / 3.0])
         .collect();
     let mut units = vectors.clone();
-    for u in units.chunks_exact_mut(3) {
+    for u in units.as_chunks_mut::<3>().0 {
         let norm = u.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
         u.iter_mut().for_each(|x| *x = if norm > 0.0 { (f64::from(*x) / norm) as f32 } else { 1.0 });
     }
     for (v, metric) in [(&vectors, KMeansMetric::Euclidean), (&units, KMeansMetric::Cosine)] {
-        let centroids: Vec<f32> = v.chunks_exact(3).step_by(n / 80).take(80).flatten().copied().collect();
+        let centroids: Vec<f32> = v.as_chunks::<3>().0.iter().step_by(n / 80).take(80).flatten().copied().collect();
         assert_eq!(centroids.len(), 240);
         let want = CpuKernels::with_threads(1).kmeans_assign(v, 3, &centroids, metric);
         for threads in [2, 3, 4, 8] {
@@ -493,10 +493,10 @@ fn kmeans_assignment_is_the_same_on_any_number_of_threads() {
             assert!(got == want, "{metric:?}: {threads} threads and one differ");
         }
         if metric == KMeansMetric::Euclidean {
-            for (i, x) in v.chunks_exact(3).enumerate() {
+            for (i, x) in v.as_chunks::<3>().0.iter().enumerate() {
                 let d = |c: &[f32]| c.iter().zip(x).map(|(c, x)| (f64::from(*x) - f64::from(*c)).powi(2)).sum::<f64>();
-                let best = centroids.chunks_exact(3).map(d).fold(f64::INFINITY, f64::min);
-                let first = centroids.chunks_exact(3).position(|c| d(c) == best).unwrap();
+                let best = centroids.as_chunks::<3>().0.iter().map(|c| d(c)).fold(f64::INFINITY, f64::min);
+                let first = centroids.as_chunks::<3>().0.iter().position(|c| d(c) == best).unwrap();
                 assert_eq!((want.0[i] as usize, want.1[i]), (first, best), "node {i}");
             }
         }
