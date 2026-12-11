@@ -24,6 +24,7 @@ use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
+use crate::leiden::{LeidenSettings, Refinement};
 use crate::louvain::{LocalMoving, LouvainSettings};
 use crate::rng::SplitMix64;
 use crate::store::VectorSimilarity;
@@ -898,6 +899,31 @@ pub trait Kernels: Send + Sync {
     /// * Each entry adds its node pairs' weights in (lower, higher) order.
     fn aggregate_communities(&self, graph: &UndirectedGraph, community: &[u32]) -> UndirectedGraph;
 
+    /// One level of Leiden's refinement of `community` (per node, a node index standing for
+    /// its community, as left by [`louvain_local_moving`](Self::louvain_local_moving)) over
+    /// `graph`, drawing from `SplitMix64::new(seed)`.
+    ///
+    /// * Every node starts as a refined community of its own. Nodes are visited in index
+    ///   order; a node is considered only while still alone and well connected to its
+    ///   community S: its weight to the rest of S is at least
+    ///   `gamma * k * (d_S - k) / 2m` (`k` its strength, `d_S` the strength of S).
+    /// * Its candidates are the refined communities R in S it has weight to that are well
+    ///   connected to S by the same test (R's weight to S - R, R's strength) and whose gain
+    ///   `k_R - d_R * gamma * k / 2m` (as in local moving) is at least 0. Staying alone
+    ///   gains 0.
+    /// * With candidates, it draws one of staying and the candidates, with probability
+    ///   ∝ `exp(gain / theta)`: weights `exp((gain - top) / theta)` for the largest gain
+    ///   `top`, added staying first, then by refined community; one number per draw.
+    /// * Every merge joins a node to a refined community it has weight to, so each refined
+    ///   community is connected.
+    fn leiden_refinement(
+        &self,
+        graph: &UndirectedGraph,
+        community: &[u32],
+        settings: &LeidenSettings,
+        seed: u64,
+    ) -> Refinement;
+
     /// Per row of `rows`: the dot product with `query` (cosine; `query` of unit length) or
     /// the squared distance to it (euclidean). Approximate within
     /// [`VectorScores::error_bound`]; callers needing exact scores re-score the rows near
@@ -1587,6 +1613,16 @@ impl Kernels for CpuKernels {
     fn aggregate_communities(&self, graph: &UndirectedGraph, community: &[u32]) -> UndirectedGraph {
         graph.aggregate(community, self)
     }
+
+    fn leiden_refinement(
+        &self,
+        graph: &UndirectedGraph,
+        community: &[u32],
+        settings: &LeidenSettings,
+        seed: u64,
+    ) -> Refinement {
+        crate::leiden::refinement(self, graph, community, settings, seed)
+    }
 }
 
 /// The nodes of each colour of `color` (from [`Kernels::k1_coloring`]), ascending: the
@@ -1695,6 +1731,7 @@ pub fn hop_degree(csr: &Csr, t: u32, dir: Direction, i: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::leiden::leiden;
     use crate::louvain::{dense_communities, louvain};
     use crate::rng::SplitMix64;
     use crate::{CommunityWeights, MemoryGraph, NodeId, RelWeights, UndirectedGraph};
@@ -2021,6 +2058,15 @@ mod tests {
                 let mut v = wide(r.levels.concat());
                 v.extend(bits(&r.modularities));
                 out.push((format!("louvain {what}"), v));
+                let settings = LeidenSettings { louvain: settings, theta: 0.5, random_seed: 3 };
+                let r = cpu.leiden_refinement(&view, &community, &settings, 9);
+                let mut v = wide(r.refined);
+                v.extend([r.merges as u64, r.modularity.to_bits()]);
+                out.push((format!("leiden_refinement {what}"), v));
+                let r = leiden(cpu, &view, &start, &settings, &|| Ok(())).unwrap();
+                let mut v = wide(r.levels.concat());
+                v.extend(bits(&r.modularities));
+                out.push((format!("leiden {what}"), v));
             }
         }
         out

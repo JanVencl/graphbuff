@@ -194,6 +194,7 @@ fn run<S: GraphStore>(name: &str, mut store: S, cfg: &Config) -> Result<()> {
         ("algo.scc", "CALL algo.scc() YIELD componentId RETURN count(DISTINCT componentId)"),
         ("algo.labelPropagation", "CALL algo.labelPropagation() YIELD communityId RETURN count(DISTINCT communityId)"),
         ("algo.louvain", "CALL algo.louvain() YIELD communityId RETURN count(DISTINCT communityId)"),
+        ("algo.leiden", "CALL algo.leiden() YIELD communityId RETURN count(DISTINCT communityId)"),
         ("algo.triangleCount", "CALL algo.triangleCount() YIELD triangleCount RETURN sum(triangleCount) / 3"),
         (
             "algo.localClusteringCoefficient",

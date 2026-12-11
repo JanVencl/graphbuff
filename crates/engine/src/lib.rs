@@ -85,7 +85,8 @@ pub use graphbuff_core::{
 pub use graphbuff_core::kernels::{
     self, Aggregates, Bits, CmpOp, Column, CpuKernels, ExpandBatch, Hop, Kernels, Mask, Num, color_classes, label_mask,
 };
-pub use graphbuff_core::louvain::{self, LocalMoving, Louvain, LouvainSettings, dense_communities};
+pub use graphbuff_core::leiden::{self, LeidenSettings, Refinement};
+pub use graphbuff_core::louvain::{self, Levels, LocalMoving, LouvainSettings, dense_communities};
 pub use graphbuff_core::maintenance::BACKUP_MARKER;
 pub use graphbuff_core::accounting;
 pub use graphbuff_cypher as cypher;

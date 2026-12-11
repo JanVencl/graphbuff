@@ -623,6 +623,7 @@ fn check<S: GraphStore>(db: &Database<S>) {
     check_consecutive_ids(db);
     check_label_propagation(db);
     check_louvain(db);
+    check_leiden(db);
     check_quality(db);
 }
 
@@ -987,6 +988,7 @@ fn check_consecutive_ids<S: GraphStore>(db: &Database<S>) {
         ("algo.scc", "componentId"),
         ("algo.labelPropagation", "communityId"),
         ("algo.louvain", "communityId"),
+        ("algo.leiden", "communityId"),
     ];
     for (name, field) in procedures {
         let cfgs = ["relationshipTypes: 'B'", "nodeLabels: ['X', 'Y'], relationshipTypes: 'A'", "orientation: 'REVERSE'"];
@@ -1032,6 +1034,7 @@ fn composes_errors_and_transactions() {
                 "algo.k1coloring",
                 "algo.kcore",
                 "algo.labelPropagation",
+                "algo.leiden",
                 "algo.localClusteringCoefficient",
                 "algo.louvain",
                 "algo.modularity",
@@ -1170,6 +1173,47 @@ fn composes_errors_and_transactions() {
         ("CALL algo.louvain({relationshipTypes: ['L', 2]})", "algo.louvain: `relationshipTypes` holds INTEGER, not a string"),
         ("CALL algo.louvain([])", "algo.louvain: the configuration must be a map, not LIST"),
         ("CALL algo.louvain({seedProperty: 'n'})", "algo.louvain: a seed must be an integer, but `n` of node"),
+        (
+            "CALL algo.leiden({minCommunitySize: 2})",
+            "algo.leiden: unknown setting `minCommunitySize` (known: nodeLabels, relationshipTypes, orientation, \
+             relationshipWeightProperty, seedProperty, maxLevels, maxIterations, tolerance, gamma, theta, randomSeed, \
+             includeIntermediateCommunities, consecutiveIds)",
+        ),
+        ("CALL algo.leiden({quality: 'CPM'})", "algo.leiden: unknown setting `quality`"),
+        ("CALL algo.leiden({theta: 0})", "algo.leiden: `theta` must be a finite number above 0, not 0"),
+        ("CALL algo.leiden({theta: -0.5})", "algo.leiden: `theta` must be a finite number above 0, not -0.5"),
+        ("CALL algo.leiden({theta: 1.0 / 0.0})", "algo.leiden: `theta` must be a finite number above 0, not inf"),
+        ("CALL algo.leiden({theta: 0.0 / 0.0})", "algo.leiden: `theta` must be a finite number above 0, not NaN"),
+        ("CALL algo.leiden({theta: '0.01'})", "algo.leiden: `theta` must be a number, not STRING"),
+        ("CALL algo.leiden({randomSeed: -1})", "algo.leiden: `randomSeed` must be at least 0, not -1"),
+        ("CALL algo.leiden({randomSeed: 1.5})", "algo.leiden: `randomSeed` must be an integer, not FLOAT"),
+        ("CALL algo.leiden({randomSeed: 'seven'})", "algo.leiden: `randomSeed` must be an integer, not STRING"),
+        ("CALL algo.leiden({maxLevels: 0})", "algo.leiden: `maxLevels` must be at least 1, not 0"),
+        ("CALL algo.leiden({maxIterations: 0})", "algo.leiden: `maxIterations` must be at least 1, not 0"),
+        ("CALL algo.leiden({tolerance: -1})", "algo.leiden: `tolerance` must be at least 0, not -1"),
+        ("CALL algo.leiden({gamma: 0})", "algo.leiden: `gamma` must be a finite number above 0, not 0"),
+        ("CALL algo.leiden({gamma: 'high'})", "algo.leiden: `gamma` must be a number, not STRING"),
+        (
+            "CALL algo.leiden({includeIntermediateCommunities: 'yes'})",
+            "algo.leiden: `includeIntermediateCommunities` must be a boolean, not STRING",
+        ),
+        (
+            "CALL algo.leiden({consecutiveIds: true, includeIntermediateCommunities: true})",
+            "algo.leiden: `consecutiveIds` cannot be combined with `includeIntermediateCommunities`",
+        ),
+        ("CALL algo.leiden({seedProperty: 2})", "algo.leiden: `seedProperty` must be a string, not INTEGER"),
+        (
+            "CALL algo.leiden({relationshipWeightProperty: true})",
+            "`relationshipWeightProperty` must be a string, not BOOLEAN",
+        ),
+        ("CALL algo.leiden({orientation: 'SIDEWAYS'})", "orientation must be"),
+        (
+            "CALL algo.leiden({nodeLabels: 1})",
+            "algo.leiden: `nodeLabels` must be a string or a list of strings, not INTEGER",
+        ),
+        ("CALL algo.leiden({relationshipTypes: [2]})", "algo.leiden: `relationshipTypes` holds INTEGER, not a string"),
+        ("CALL algo.leiden('x')", "algo.leiden: the configuration must be a map, not STRING"),
+        ("CALL algo.leiden({seedProperty: 'n'})", "algo.leiden: a seed must be an integer, but `n` of node"),
     ] {
         let e = db.execute(q).unwrap_err();
         assert!(e.to_string().contains(msg), "{q}: {e}");
@@ -1216,7 +1260,18 @@ fn composes_errors_and_transactions() {
     let levels = "CALL algo.louvain({includeIntermediateCommunities: true}) YIELD node, communityId, intermediateCommunityIds \
                   WHERE node.n = 'f' RETURN intermediateCommunityIds[-1] = communityId, communityId = id(node)";
     assert_eq!(tx.execute(levels).unwrap().rows, [[ResultValue::Bool(true), ResultValue::Bool(false)]]);
+    // Leiden: the same communities here.
+    let leiden = |cfg: &str| {
+        format!("CALL algo.leiden({cfg}) YIELD node, communityId RETURN node.n + communityId ORDER BY node.n")
+    };
+    assert_eq!(
+        tx.execute(&leiden("{consecutiveIds: true}")).unwrap().rows,
+        named(&["a0", "b0", "c0", "d0", "e1", "f1"])
+    );
+    let p = tx.execute(&leiden("{consecutiveIds: true, nodeLabels: 'P', randomSeed: 3}")).unwrap().rows;
+    assert_eq!(p, named(&["a0", "b1", "c0", "d1", "e2"]));
     tx.rollback();
+    assert_eq!(rows(&db, &leiden("{consecutiveIds: true}")), named(&["a0", "b1", "c0", "d1"]));
     assert_eq!(rows(&db, &louvain("{consecutiveIds: true}")), named(&["a0", "b1", "c0", "d1"]));
     assert_eq!(rows(&db, communities), named(&["a0", "b0", "c0", "d0"]));
     assert_eq!(rows(&db, strong), named(&["a0", "b0", "c0", "d1"]));
@@ -1240,6 +1295,7 @@ fn composes_errors_and_transactions() {
         "CALL algo.scc()",
         "CALL algo.labelPropagation()",
         "CALL algo.louvain()",
+        "CALL algo.leiden()",
         "CALL algo.modularity({communityProperty: 'n'})",
         "CALL algo.conductance({communityProperty: 'n'})",
     ] {
@@ -2559,8 +2615,7 @@ const LOUVAIN: LouvainRef = LouvainRef { gamma: 1.0, tolerance: 0.0001, max_iter
 /// its community): passes over the nodes in order, each node joining the community it has
 /// weight to (not counting its self-loop or weights of 0) with the largest gain
 /// `k_C - d_C * gamma * k / 2m`, the smallest on a tie, if that beats staying. Returns the
-/// modularity at the end, its communities' shares (4 m L - gamma d^2) / 4 m^2 added by
-/// community.
+/// modularity at the end (`modularity_ref`).
 fn local_moving_ref(g: &RefGraph, community: &mut [usize], s: LouvainRef) -> f64 {
     let (n, m) = (g.rows.len(), g.total);
     if m > 0.0 {
@@ -2602,15 +2657,22 @@ fn local_moving_ref(g: &RefGraph, community: &mut [usize], s: LouvainRef) -> f64
             }
         }
     }
+    modularity_ref(g, community, s.gamma)
+}
+
+/// The modularity of `community` on `g` at resolution `gamma`: its communities' shares
+/// (4 m L - gamma d^2) / 4 m^2 added by community.
+fn modularity_ref(g: &RefGraph, community: &[usize], gamma: f64) -> f64 {
+    let m = g.total;
     // L (pairs inside once, at their lower node) and d, by community, node by node.
     let mut sums: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
-    for u in 0..n {
+    for u in 0..g.rows.len() {
         let inside = g.rows[u].iter().filter(|(v, _)| community[*v] == community[u] && *v >= u).fold(0.0, |s, x| s + x.1);
         let e = sums.entry(community[u]).or_default();
         e.0 += inside;
         e.1 += g.strength[u];
     }
-    let share = |(l, d): (f64, f64)| if m == 0.0 { 0.0 } else { (4.0 * m * l - s.gamma * (d * d)) / (4.0 * m * m) };
+    let share = |(l, d): (f64, f64)| if m == 0.0 { 0.0 } else { (4.0 * m * l - gamma * (d * d)) / (4.0 * m * m) };
     sums.into_values().fold(0.0, |q, x| q + share(x))
 }
 
@@ -3226,6 +3288,803 @@ fn louvain_finds_a_planted_partition() {
     let got = rows(&db, "CALL algo.louvain() YIELD node, communityId RETURN id(node), communityId");
     eprintln!("planted partition: {} nodes in {:?}", got.len(), started.elapsed());
     // Node ids follow creation order, so a node's group is its id / GROUP.
+    let mut found: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+    for r in &got {
+        found.entry(int(&r[1])).or_default().insert(int(&r[0]) / GROUP as i64);
+    }
+    assert_eq!(got.len(), NODES);
+    assert_eq!(found.len(), NODES / GROUP);
+    assert!(found.values().all(|groups| groups.len() == 1), "a community spans groups");
+}
+
+/// The settings of `leiden_ref`: Louvain's, the refinement's `theta` and the seed.
+#[derive(Clone, Copy)]
+struct LeidenRef {
+    louvain: LouvainRef,
+    theta: f64,
+    seed: u64,
+}
+
+const LEIDEN: LeidenRef = LeidenRef { louvain: LOUVAIN, theta: 0.01, seed: 0 };
+
+/// A uniform draw in [0, 1) from the top 53 bits of the next SplitMix64 number.
+fn uniform_ref(state: &mut u64) -> f64 {
+    (splitmix64(state) >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
+}
+
+/// One level's refinement of `community` (per node, a node standing for its community)
+/// over `g`, drawing from SplitMix64 at state `seed`: every node starts alone; in node order,
+/// a node still alone and well connected to its community S (weight to the rest of S at
+/// least `gamma * k * (d_S - k) / 2m`) draws among staying (gain 0) and the refined
+/// communities of S it has weight to that are well connected to S and gain at least 0,
+/// with weights `exp((gain - top) / theta)` added in that order, `top` the largest gain.
+/// Returns per node a node standing for its refined community.
+fn refine_ref(g: &RefGraph, community: &[usize], gamma: f64, theta: f64, seed: u64) -> Vec<usize> {
+    let (n, m) = (g.rows.len(), g.total);
+    let mut refined: Vec<usize> = (0..n).collect();
+    if m == 0.0 {
+        return refined;
+    }
+    let mut whole: BTreeMap<usize, f64> = BTreeMap::new();
+    for i in 0..n {
+        *whole.entry(community[i]).or_default() += g.strength[i];
+    }
+    let to_rest = |i: usize| {
+        g.rows[i].iter().filter(|&&(v, w)| v != i && w > 0.0 && community[v] == community[i]).fold(0.0, |s, x| s + x.1)
+    };
+    let mut ext: Vec<f64> = (0..n).map(to_rest).collect();
+    let mut total = g.strength.clone();
+    let mut size = vec![1; n];
+    let well = |ext: f64, total: f64, s: f64| ext >= gamma * total / (2.0 * m) * (s - total);
+    let mut state = seed;
+    for i in 0..n {
+        let (k, s) = (g.strength[i], whole[&community[i]]);
+        if size[i] != 1 || refined[i] != i || !well(ext[i], k, s) {
+            continue;
+        }
+        let mut to: BTreeMap<usize, f64> = BTreeMap::new();
+        for &(v, w) in &g.rows[i] {
+            if v != i && w > 0.0 && community[v] == community[i] {
+                *to.entry(refined[v]).or_default() += w;
+            }
+        }
+        let factor = gamma * k / (2.0 * m);
+        let candidates: Vec<(f64, usize)> = to
+            .iter()
+            .map(|(&r, &w)| (w - total[r] * factor, r))
+            .filter(|&(gain, r)| gain >= 0.0 && well(ext[r], total[r], s))
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        let top = candidates.iter().fold(0.0, |t: f64, c| t.max(c.0));
+        let weights: Vec<f64> = std::iter::once((-top / theta).exp())
+            .chain(candidates.iter().map(|c| ((c.0 - top) / theta).exp()))
+            .collect();
+        let x = uniform_ref(&mut state) * weights.iter().fold(0.0, |t, w| t + w);
+        let mut acc = 0.0;
+        let pick = weights.iter().position(|w| {
+            acc += w;
+            x < acc
+        });
+        if let Some(r) = match pick {
+            Some(0) => None,
+            Some(p) => Some(candidates[p - 1].1),
+            None => Some(candidates.last().unwrap().1),
+        } {
+            ext[r] += ext[i] - 2.0 * to[&r];
+            total[r] += k;
+            size[r] += 1;
+            size[i] = 0;
+            refined[i] = r;
+        }
+    }
+    refined
+}
+
+/// Leiden over the relationships of `types` (empty = all) among `nodes`, each weighing its
+/// weight (1 without one, or without `weighted`), starting from `seeds` as `louvain_ref`
+/// does. A level runs `local_moving_ref`, then `refine_ref` with seed `seed + level`; its
+/// communities are the refined ones. A level whose refinement merges nothing ends the run
+/// (kept only if it is the first); otherwise the refined communities become the nodes of
+/// the next level, starting together by local moving community, up to `max_levels`.
+///
+/// Returns per level node id → community id (the smallest node id in it), and per level
+/// the modularity of its communities.
+fn leiden_ref(
+    nodes: &[i64],
+    rels: &WeightedRels,
+    types: &[&str],
+    weighted: bool,
+    seeds: &BTreeMap<i64, i64>,
+    s: LeidenRef,
+) -> (Vec<BTreeMap<i64, i64>>, Vec<f64>) {
+    let mut g = RefGraph::of(nodes, rels, types, weighted);
+    let mut first: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut start: Vec<usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| match seeds.get(n) {
+            Some(&seed) if seed >= 0 => *first.entry(seed).or_insert(i),
+            _ => i,
+        })
+        .collect();
+    let mut node: Vec<usize> = (0..nodes.len()).collect();
+    let (mut levels, mut modularities) = (Vec::new(), Vec::new());
+    for level in 0..s.louvain.max_levels {
+        let mut community = start.clone();
+        local_moving_ref(&g, &mut community, s.louvain);
+        let mut refined = refine_ref(&g, &community, s.louvain.gamma, s.theta, s.seed.wrapping_add(level as u64));
+        let q = modularity_ref(&g, &refined, s.louvain.gamma);
+        let count = dense_ref(&mut refined);
+        let merged = count < g.rows.len();
+        if level == 0 || merged {
+            for x in &mut node {
+                *x = refined[*x];
+            }
+            let mut smallest: BTreeMap<usize, i64> = BTreeMap::new();
+            for (i, c) in node.iter().enumerate() {
+                smallest.entry(*c).or_insert(nodes[i]);
+            }
+            levels.push(nodes.iter().zip(&node).map(|(n, c)| (*n, smallest[c])).collect());
+            modularities.push(q);
+        }
+        if !merged {
+            break;
+        }
+        // Each refined community starts with the first one of its local moving community.
+        let mut first: BTreeMap<usize, usize> = BTreeMap::new();
+        start = vec![0; count];
+        for i in 0..g.rows.len() {
+            start[refined[i]] = *first.entry(community[i]).or_insert(refined[i]);
+        }
+        g = aggregate_ref(&g, &refined, count);
+    }
+    (levels, modularities)
+}
+
+/// node id → community id, from `algo.leiden(cfg)`.
+fn leiden<S: GraphStore>(db: &Database<S>, cfg: &str) -> BTreeMap<i64, i64> {
+    per_node_int(db, &format!("CALL algo.leiden({cfg})"), "communityId")
+}
+
+/// Per node id: `communityId` and `intermediateCommunityIds` of `algo.leiden(cfg)`.
+fn leiden_rows<S: GraphStore>(db: &Database<S>, cfg: &str) -> LouvainRows {
+    let q = format!(
+        "CALL algo.leiden({cfg}) YIELD node, communityId, intermediateCommunityIds \
+         RETURN id(node), communityId, intermediateCommunityIds"
+    );
+    rows(db, &q)
+        .iter()
+        .map(|r| {
+            let levels = match &r[2] {
+                ResultValue::Null => None,
+                ResultValue::List(l) => Some(l.iter().map(int).collect()),
+                v => panic!("{v:?}"),
+            };
+            (int(&r[0]), (int(&r[1]), levels))
+        })
+        .collect()
+}
+
+/// Whether every community of `community` (node id → id) induces a connected subgraph:
+/// a breadth-first search inside each community over `rels` of `types` (empty = all) in
+/// either direction, of weight above 0 with `weighted` (1 where missing), reaches all of it.
+fn all_connected(community: &BTreeMap<i64, i64>, rels: &WeightedRels, types: &[&str], weighted: bool) -> bool {
+    let mut adjacent: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for (a, b, t, w) in rels {
+        let counts = !weighted || w.unwrap_or(1.0) > 0.0;
+        if counts
+            && (types.is_empty() || types.contains(&t.as_str()))
+            && community.contains_key(a)
+            && community.contains_key(b)
+        {
+            adjacent.entry(*a).or_default().push(*b);
+            adjacent.entry(*b).or_default().push(*a);
+        }
+    }
+    members(community).values().all(|m| {
+        let mut seen = BTreeSet::from([m[0]]);
+        let mut queue = VecDeque::from([m[0]]);
+        while let Some(u) = queue.pop_front() {
+            for v in adjacent.get(&u).into_iter().flatten() {
+                if community[v] == community[&u] && seen.insert(*v) {
+                    queue.push_back(*v);
+                }
+            }
+        }
+        seen.len() == m.len()
+    })
+}
+
+/// `algo.leiden(cfg)`, and with `includeIntermediateCommunities: true`, against
+/// `leiden_ref` over the nodes of `db` with labels in `labels` (empty = all) and the
+/// relationships of `types` weighing property `weight` (or 1), with seeds from node property
+/// `seed` if `seeded`. Every level's communities are connected. Returns the communities and
+/// the reference's modularity.
+#[allow(clippy::too_many_arguments)]
+fn leiden_checked<S: GraphStore>(
+    db: &Database<S>,
+    cfg: &str,
+    labels: &[&str],
+    types: &[&str],
+    weight: Option<&str>,
+    seeded: bool,
+    s: LeidenRef,
+) -> (BTreeMap<i64, i64>, f64) {
+    let all = self::labels(db);
+    let keep: BTreeSet<i64> = all
+        .iter()
+        .filter(|(_, l)| labels.is_empty() || l.iter().any(|l| labels.contains(&l.as_str())))
+        .map(|(n, _)| *n)
+        .collect();
+    let nodes: Vec<i64> = keep.iter().copied().collect();
+    let rels: Vec<_> = weighted_edges(db, weight.unwrap_or("weight"))
+        .into_iter()
+        .filter(|r| keep.contains(&r.0) && keep.contains(&r.1))
+        .collect();
+    let seeds = if seeded { int_property(db, "seed") } else { BTreeMap::new() };
+    let (levels, modularities) = leiden_ref(&nodes, &rels, types, weight.is_some(), &seeds, s);
+    for (l, level) in levels.iter().enumerate() {
+        assert!(all_connected(level, &rels, types, weight.is_some()), "{cfg}: level {l} has a disconnected community");
+    }
+    let got = leiden_rows(db, cfg);
+    let want: LouvainRows = levels.last().unwrap().iter().map(|(n, c)| (*n, (*c, None))).collect();
+    assert_eq!(got, want, "{cfg}");
+    let with = leiden_rows(db, &with_setting(cfg, "includeIntermediateCommunities: true"));
+    let want: LouvainRows =
+        want.iter().map(|(n, (c, _))| (*n, (*c, Some(levels.iter().map(|l| l[n]).collect())))).collect();
+    assert_eq!(with, want, "{cfg}, with intermediate communities");
+    (got.into_iter().map(|(n, (c, _))| (n, c)).collect(), *modularities.last().unwrap())
+}
+
+/// `algo.leiden` against the reference on the graph of `load` (after `check_louvain` set
+/// its weights and seeds): weights, seeds, types, labelled subgraphs, every setting.
+fn check_leiden<S: GraphStore>(db: &Database<S>) {
+    let l = LEIDEN;
+    let lv = |f: fn(&mut LouvainRef)| {
+        let mut s = LEIDEN;
+        f(&mut s.louvain);
+        s
+    };
+    type Case<'a> = (Vec<&'a str>, Vec<&'a str>, Option<&'a str>, bool, LeidenRef, &'a str);
+    let cases: [Case; 17] = [
+        (vec![], vec![], None, false, l, ""),
+        (vec![], vec![], None, false, l, "{orientation: 'REVERSE', maxLevels: 10, theta: 0.01, randomSeed: 0}"),
+        (vec![], vec![], Some("count"), false, l, "{relationshipWeightProperty: 'count'}"),
+        (vec![], vec![], Some("strength"), false, l, "{relationshipWeightProperty: 'strength'}"),
+        (
+            vec![],
+            vec!["A"],
+            Some("strength"),
+            true,
+            l,
+            "{relationshipTypes: 'A', relationshipWeightProperty: 'strength', seedProperty: 'seed'}",
+        ),
+        (vec![], vec!["B"], None, false, l, "{relationshipTypes: ['B']}"),
+        (vec![], vec![], None, true, l, "{seedProperty: 'seed', orientation: 'UNDIRECTED'}"),
+        (vec!["X"], vec![], None, false, l, "{nodeLabels: 'X'}"),
+        (
+            vec!["X", "Y"],
+            vec!["A"],
+            Some("count"),
+            true,
+            lv(|s| s.max_iterations = 1),
+            "{nodeLabels: ['Y', 'X'], relationshipTypes: 'A', relationshipWeightProperty: 'count', \
+             seedProperty: 'seed', maxIterations: 1}",
+        ),
+        (vec![], vec![], None, false, lv(|s| s.max_levels = 1), "{maxLevels: 1}"),
+        (
+            vec![],
+            vec![],
+            Some("strength"),
+            false,
+            lv(|s| s.tolerance = 0.05),
+            "{relationshipWeightProperty: 'strength', tolerance: 0.05}",
+        ),
+        (
+            vec![],
+            vec![],
+            Some("count"),
+            false,
+            lv(|s| s.gamma = 2.5),
+            "{relationshipWeightProperty: 'count', gamma: 2.5}",
+        ),
+        (vec![], vec![], None, false, LeidenRef { seed: 12345, ..l }, "{randomSeed: 12345}"),
+        (vec![], vec![], None, false, LeidenRef { theta: 1e-9, ..l }, "{theta: 1.0e-9}"),
+        (
+            vec![],
+            vec![],
+            Some("strength"),
+            false,
+            LeidenRef { theta: 5.0, seed: 3, ..l },
+            "{relationshipWeightProperty: 'strength', theta: 5.0, randomSeed: 3}",
+        ),
+        (vec![], vec![], None, false, LeidenRef { seed: u64::MAX >> 1, ..l }, "{randomSeed: 9223372036854775807}"),
+        (vec!["Missing"], vec![], None, false, l, "{nodeLabels: 'Missing'}"),
+    ];
+    for (labels, types, weight, seeded, s, cfg) in cases {
+        let (got, q) = leiden_checked(db, cfg, &labels, &types, weight, seeded, s);
+        if labels.is_empty() && types.is_empty() && !seeded && cfg.is_empty() {
+            let groups = members(&got);
+            let joined = groups.values().filter(|m| m.len() > 2).count();
+            assert!(
+                joined > 4 && groups.len() > joined,
+                "{cfg}: {} communities, {joined} of three or more",
+                groups.len()
+            );
+            assert!(q > 0.5, "{cfg}: modularity {q}");
+        }
+    }
+    let plain = leiden(db, "");
+    assert_ne!(plain, leiden(db, "{relationshipWeightProperty: 'strength'}"));
+    assert_ne!(plain, leiden(db, "{seedProperty: 'seed'}"));
+    let count = |cfg: &str| members(&leiden(db, cfg)).len();
+    assert!(count("{gamma: 0.01}") < count("") && count("") < count("{gamma: 3}"));
+}
+
+/// Rings of cliques, two cliques joined by one relationship, separate components, nodes
+/// without relationships and nodes with only self-loops.
+#[test]
+fn leiden_known_answers() {
+    // As for Louvain: every clique is a community until the ring has more cliques than
+    // gamma times a clique's weighted degree; then neighbouring cliques join.
+    let sizes = (3..=6).flat_map(|r| (3..=7).map(move |s| (r, s)));
+    for (r, s) in sizes.chain([(12, 4), (20, 4), (30, 5), (40, 3)]) {
+        let db = ring_of_cliques(r, s);
+        let d = s * (s - 1) + 2;
+        let cliques = members(&int_property(&db, "clique"));
+        for gamma in [1.0, 2.0, 0.5] {
+            let what = format!("{r} cliques of {s}, gamma {gamma}");
+            let cfg = format!("{{gamma: {gamma:?}}}");
+            let s = LeidenRef { louvain: LouvainRef { gamma, ..LOUVAIN }, ..LEIDEN };
+            let (got, q) = leiden_checked(&db, &cfg, &[], &[], None, false, s);
+            for m in cliques.values() {
+                assert!(m.iter().all(|n| got[n] == got[&m[0]]), "{what}: clique {m:?} split");
+            }
+            let found = members(&got).len() as i64;
+            if r as f64 <= gamma * d as f64 {
+                assert_eq!(found, r, "{what}");
+            } else {
+                assert!(found < r, "{what}: {found} communities");
+            }
+            if gamma == 1.0 {
+                rows(&db, "CALL algo.leiden() YIELD node, communityId SET node.community = communityId");
+                let found = total_modularity(&db, "{communityProperty: 'community'}");
+                let cliques = total_modularity(&db, "{communityProperty: 'clique'}");
+                assert!(
+                    (found - q).abs() < 1e-12 && found >= cliques,
+                    "{what}: modularity {found}, {q}, cliques {cliques}"
+                );
+            }
+        }
+    }
+
+    // Two cliques of s joined by one relationship.
+    for s in 3..=8 {
+        let db = ring_of_cliques(2, s);
+        rows(&db, "MATCH (a:V {i: 0})-[r:NEXT]-() DELETE r");
+        let (got, _) = leiden_checked(&db, "", &[], &[], None, false, LEIDEN);
+        let cliques: Vec<Vec<i64>> = members(&int_property(&db, "clique")).into_values().collect();
+        assert_eq!(members(&got).into_values().collect::<Vec<_>>(), cliques, "two cliques of {s}");
+    }
+
+    // Separate components never share a community; nodes without relationships or with
+    // only self-loops stay alone, even when seeded together.
+    let db = Database::in_memory();
+    rows(
+        &db,
+        "CREATE (a:P {name: 'a', seed: 1})-[:T]->(b:P {name: 'b', seed: 1})-[:T]->(c:P {name: 'c'})-[:T]->(a), \
+         (d:P {name: 'd', seed: 1})-[:T]->(e:P {name: 'e'})-[:T]->(f:P {name: 'f'})-[:T]->(d), \
+         (g:P {name: 'g', seed: 2})-[:T]->(h:P {name: 'h'}), (i:P {name: 'i', seed: 2}), (j:P {name: 'j', seed: 2}), \
+         (k:P {name: 'k', seed: 2})-[:T {weight: 5}]->(k), (l:P {name: 'l'})-[:T]->(l), (l)-[:T]->(l), \
+         (z:P {name: 'z'})-[:T {weight: 0}]->(a)",
+    );
+    for (cfg, weight, seeded) in [
+        ("", None, false),
+        ("{relationshipWeightProperty: 'weight'}", Some("weight"), false),
+        ("{gamma: 0.1}", None, false),
+        ("{seedProperty: 'seed'}", None, true),
+        ("{seedProperty: 'seed', relationshipWeightProperty: 'weight', maxLevels: 1}", Some("weight"), true),
+    ] {
+        let mut s = LEIDEN;
+        if cfg.contains("gamma") {
+            s.louvain.gamma = 0.1;
+        }
+        if cfg.contains("maxLevels") {
+            s.louvain.max_levels = 1;
+        }
+        let (got, _) = leiden_checked(&db, cfg, &[], &[], weight, seeded, s);
+        // Unweighted, z's relationship to a weighs 1 and z joins a, b and c.
+        let want = if weight.is_none() {
+            groups(&["a b c z", "d e f", "g h", "i", "j", "k", "l"])
+        } else {
+            groups(&["a b c", "d e f", "g h", "i", "j", "k", "l", "z"])
+        };
+        assert_eq!(named_communities(&db, &got), want, "{cfg}");
+    }
+    rows(&db, "MATCH (n) WHERE NOT n.name IN ['k', 'l'] DETACH DELETE n");
+    let (got, q) =
+        leiden_checked(&db, "{relationshipWeightProperty: 'weight'}", &[], &[], Some("weight"), false, LEIDEN);
+    assert_eq!((named_communities(&db, &got), q), (groups(&["k", "l"]), 80.0 / 196.0));
+    rows(&db, "MATCH (n) DETACH DELETE n");
+    assert!(leiden(&db, "").is_empty());
+}
+
+/// 21 nodes on which `algo.louvain` returns a disconnected community: its first level
+/// finds {7, 11, 12} and {9, 13}, both tied to {16, 17}; the second joins all three, then
+/// moves {16, 17} to {14, 15, 18, 19, 20}, leaving the other two in one community with no
+/// relationship between them. Leiden's refinement splits them.
+#[test]
+fn leiden_fixes_louvains_disconnected_community() {
+    const PAIRS: [(i64, i64); 19] = [
+        (0, 2),
+        (1, 6),
+        (3, 10),
+        (4, 5),
+        (7, 12),
+        (7, 16),
+        (8, 10),
+        (9, 13),
+        (9, 17),
+        (11, 12),
+        (14, 15),
+        (14, 17),
+        (14, 20),
+        (16, 17),
+        (16, 20),
+        (17, 18),
+        (18, 19),
+        (18, 20),
+        (19, 20),
+    ];
+    let db = Database::in_memory();
+    rows(&db, "UNWIND range(0, 20) AS i CREATE (:V {i: i})");
+    for (a, b) in PAIRS {
+        rows(&db, &format!("MATCH (a:V {{i: {a}}}), (b:V {{i: {b}}}) CREATE (a)-[:R]->(b)"));
+    }
+    let by_i: BTreeMap<i64, i64> =
+        rows(&db, "MATCH (n:V) RETURN id(n), n.i").iter().map(|r| (int(&r[0]), int(&r[1]))).collect();
+    let rels = weighted_edges(&db, "weight");
+    let named = |c: &BTreeMap<i64, i64>| -> Vec<Vec<i64>> {
+        let mut out: Vec<Vec<i64>> = members(c).into_values().map(|m| m.iter().map(|n| by_i[n]).collect()).collect();
+        out.sort();
+        out
+    };
+    let louvain = louvain_checked(&db, "", &[], &[], None, false, LOUVAIN).0;
+    assert!(!all_connected(&louvain, &rels, &[], false));
+    assert!(named(&louvain).contains(&vec![7, 9, 11, 12, 13]), "{:?}", named(&louvain));
+    let (got, q) = leiden_checked(&db, "", &[], &[], None, false, LEIDEN);
+    assert!(all_connected(&got, &rels, &[], false));
+    assert!(named(&got).contains(&vec![7, 11, 12]) && named(&got).contains(&vec![9, 13]), "{:?}", named(&got));
+    rows(&db, "CALL algo.louvain() YIELD node, communityId SET node.louvain = communityId");
+    let louvain_q = total_modularity(&db, "{communityProperty: 'louvain'}");
+    eprintln!("Louvain's flaw: Louvain modularity {louvain_q:.4}, Leiden {q:.4}");
+    for seed in 0..20 {
+        let cfg = format!("{{randomSeed: {seed}}}");
+        leiden_checked(&db, &cfg, &[], &[], None, false, LeidenRef { seed, ..LEIDEN });
+    }
+}
+
+/// The graphs of the Neo4j GDS documentation's Louvain examples: Leiden finds the same
+/// communities as Louvain there, with every level connected.
+#[test]
+fn leiden_of_the_gds_example() {
+    let db = Database::in_memory();
+    rows(
+        &db,
+        "CREATE (nAlice:User {name: 'Alice', seed: 42}), (nBridget:User {name: 'Bridget', seed: 42}), \
+         (nCharles:User {name: 'Charles', seed: 42}), (nDoug:User {name: 'Doug'}), \
+         (nMark:User {name: 'Mark'}), (nMichael:User {name: 'Michael'}), \
+         (nAlice)-[:LINK {weight: 1}]->(nBridget), (nAlice)-[:LINK {weight: 1}]->(nCharles), \
+         (nCharles)-[:LINK {weight: 1}]->(nBridget), (nAlice)-[:LINK {weight: 5}]->(nDoug), \
+         (nMark)-[:LINK {weight: 1}]->(nDoug), (nMark)-[:LINK {weight: 1}]->(nMichael), \
+         (nMichael)-[:LINK {weight: 1}]->(nMark)",
+    );
+    let (got, q) = leiden_checked(&db, "", &[], &[], None, false, LEIDEN);
+    assert_eq!(named_communities(&db, &got), groups(&["Alice Bridget Charles", "Doug Mark Michael"]));
+    assert_eq!(format!("{q:.15}"), "0.357142857142857");
+    let (got, _) =
+        leiden_checked(&db, "{relationshipWeightProperty: 'weight'}", &[], &[], Some("weight"), false, LEIDEN);
+    assert_eq!(named_communities(&db, &got), groups(&["Alice Doug", "Bridget Charles", "Mark Michael"]));
+    let (got, _) = leiden_checked(&db, "{seedProperty: 'seed'}", &[], &[], None, true, LEIDEN);
+    assert_eq!(named_communities(&db, &got), groups(&["Alice Bridget Charles", "Doug Mark Michael"]));
+
+    let db = Database::in_memory();
+    rows(
+        &db,
+        "UNWIND ['a','b','c','d','e','f','g','h','i','j','k','l','m','n','x'] AS name CREATE (:Node {name: name})",
+    );
+    let pairs = "ab ad af bd bx bg be cx cf dk ex ef eh fg gh hi hj ik jk jm jn km kl ln mn";
+    for p in pairs.split(' ') {
+        let (a, b) = (&p[..1], &p[1..]);
+        rows(&db, &format!("MATCH (a:Node {{name: '{a}'}}), (b:Node {{name: '{b}'}}) CREATE (a)-[:TYPE]->(b)"));
+    }
+    let (got, _) = leiden_checked(&db, "", &[], &[], None, false, LEIDEN);
+    assert_eq!(named_communities(&db, &got), groups(&["a b c d e f x", "g h i", "j k l m n"]));
+    // The first level is the refined partition, finer than Louvain's first level (a b d,
+    // c e f x, g h i, j k l m n): refinement moves single nodes only, so the pairs c x and
+    // e f, and j k m and l n, join at the next level.
+    let levels = leiden_rows(&db, "{includeIntermediateCommunities: true}");
+    let first: BTreeMap<i64, i64> = levels.iter().map(|(n, (_, l))| (*n, l.as_ref().unwrap()[0])).collect();
+    assert_eq!(named_communities(&db, &first), groups(&["a b d", "c x", "e f", "g h i", "j k m", "l n"]));
+    assert!(levels.values().all(|(c, l)| l.as_ref().is_some_and(|l| l.len() >= 2 && l[l.len() - 1] == *c)));
+}
+
+/// Zachary's karate club: modularity above 0.41, equal to `algo.modularity` on the result
+/// and to Leiden's own value, and at least Louvain's.
+#[test]
+fn leiden_of_the_karate_club() {
+    let db = Database::in_memory();
+    load_karate(&db);
+    let (got, q) = leiden_checked(&db, "", &[], &[], None, false, LEIDEN);
+    let groups = members(&got);
+    rows(&db, "CALL algo.leiden() YIELD node, communityId SET node.community = communityId");
+    let by_algo = total_modularity(&db, "{communityProperty: 'community'}");
+    rows(&db, "CALL algo.louvain() YIELD node, communityId SET node.louvain = communityId");
+    let louvain = total_modularity(&db, "{communityProperty: 'louvain'}");
+    eprintln!("karate club: {} communities, modularity {q:.4} (Louvain {louvain:.4})", groups.len());
+    assert!(q >= 0.41, "modularity {q}");
+    assert!((by_algo - q).abs() < 1e-12, "algo.modularity {by_algo}, Leiden {q}");
+    assert!(q >= louvain - 1e-12, "Leiden {q}, Louvain {louvain}");
+    // Leiden's own value, from the kernels.
+    let csr = db.csr().unwrap();
+    let cpu = CpuKernels::new();
+    let view = graphbuff::UndirectedGraph::build(&csr, &csr.type_ids(&[]), None, &cpu);
+    let start: Vec<u32> = (0..view.node_count() as u32).collect();
+    let own =
+        graphbuff::leiden::leiden(&cpu, &view, &start, &graphbuff::LeidenSettings::default(), &|| Ok(())).unwrap();
+    assert_eq!(own.modularity().to_bits(), q.to_bits());
+    for seed in 0..30 {
+        let (other, q) = leiden_checked(
+            &db,
+            &format!("{{randomSeed: {seed}}}"),
+            &[],
+            &[],
+            None,
+            false,
+            LeidenRef { seed, ..LEIDEN },
+        );
+        assert!(q > 0.40, "seed {seed}: modularity {q}, {} communities", members(&other).len());
+    }
+    for (cfg, f) in [
+        ("{maxIterations: 1}", (|s: &mut LouvainRef| s.max_iterations = 1) as fn(&mut LouvainRef)),
+        ("{maxLevels: 1}", |s| s.max_levels = 1),
+        ("{tolerance: 0.01}", |s| s.tolerance = 0.01),
+        ("{gamma: 0.5}", |s| s.gamma = 0.5),
+        ("{gamma: 2.0}", |s| s.gamma = 2.0),
+    ] {
+        let mut s = LEIDEN;
+        f(&mut s.louvain);
+        leiden_checked(&db, cfg, &[], &[], None, false, s);
+    }
+    let consecutive = leiden(&db, "{consecutiveIds: true}");
+    let smallest: Vec<i64> = groups.keys().copied().collect();
+    assert_eq!(consecutive, got.iter().map(|(n, c)| (*n, smallest.binary_search(c).unwrap() as i64)).collect());
+}
+
+/// `randomSeed`, `theta`, `gamma`, weights, seeds, `maxLevels`,
+/// `includeIntermediateCommunities`, `consecutiveIds`, `nodeLabels` and
+/// `relationshipTypes` on small graphs.
+#[test]
+fn leiden_settings() {
+    // The karate club with a distinct fractional weight on every relationship, so that no
+    // two gains tie.
+    let db = Database::in_memory();
+    load_karate(&db);
+    rows(&db, "MATCH ()-[r]->() SET r.weight = 1.0 + toFloat(id(r) * 37 % 101) / 97.0");
+    let rels = weighted_edges(&db, "weight");
+    let w = Some("weight");
+    // The same seed, the same result; other seeds valid and connected.
+    let one = leiden(&db, "{randomSeed: 5, theta: 1.0}");
+    assert_eq!(one, leiden(&db, "{randomSeed: 5, theta: 1.0}"));
+    let mut results = BTreeSet::new();
+    for seed in 0..12 {
+        let cfg = format!("{{relationshipWeightProperty: 'weight', randomSeed: {seed}, theta: 1.0}}");
+        let (got, _) = leiden_checked(&db, &cfg, &[], &[], w, false, LeidenRef { theta: 1.0, seed, ..LEIDEN });
+        assert!(all_connected(&got, &rels, &[], true));
+        results.insert(named_ids(&got));
+    }
+    // Default: randomSeed 0, so repeated calls agree.
+    assert_eq!(leiden(&db, ""), leiden(&db, "{randomSeed: 0}"));
+    // theta: tiny, the refinement takes the largest gain and the seed does not matter;
+    // large, merges are near uniform among the gains of at least 0 and seeds differ.
+    let tiny: BTreeSet<_> = (0..8)
+        .map(|seed| {
+            named_ids(&leiden(
+                &db,
+                &format!("{{relationshipWeightProperty: 'weight', theta: 1.0e-9, randomSeed: {seed}}}"),
+            ))
+        })
+        .collect();
+    assert_eq!(tiny.len(), 1);
+    let large: BTreeSet<_> = (0..8)
+        .map(|seed| {
+            named_ids(&leiden(
+                &db,
+                &format!("{{relationshipWeightProperty: 'weight', theta: 1.0e6, randomSeed: {seed}}}"),
+            ))
+        })
+        .collect();
+    assert!(large.len() > 1, "theta 1e6: {} results", large.len());
+    leiden_checked(
+        &db,
+        "{relationshipWeightProperty: 'weight', theta: 1.0e6, randomSeed: 2}",
+        &[],
+        &[],
+        w,
+        false,
+        LeidenRef { theta: 1.0e6, seed: 2, ..LEIDEN },
+    );
+    // gamma: more communities as it grows.
+    let count = |gamma: f64| members(&leiden(&db, &format!("{{gamma: {gamma:?}}}"))).len();
+    let counts: Vec<usize> = [0.1, 0.5, 1.0, 2.0, 5.0, 100.0].map(count).to_vec();
+    assert!(counts.is_sorted() && counts[0] < counts[2] && counts[5] == 34, "{counts:?}");
+    // Weights change the result here.
+    assert_ne!(leiden(&db, ""), leiden(&db, "{relationshipWeightProperty: 'weight'}"));
+
+    // The small graph of `louvain_settings`.
+    let db = Database::in_memory();
+    rows(
+        &db,
+        "CREATE (a:P {name: 'a'}), (b:P {name: 'b'}), (c:P {name: 'c'}), \
+         (d:P {name: 'd'}), (e:P {name: 'e'}), (f:P {name: 'f'}), \
+         (x:P {name: 'x'}), (y:P {name: 'y'}), (g:P {name: 'g'}), (h:P {name: 'h'}), (i:Q {name: 'i'}), \
+         (a)-[:T]->(b), (b)-[:T]->(c), (c)-[:T]->(a), (d)-[:T]->(e), (e)-[:T]->(f), (f)-[:T]->(d), \
+         (x)-[:L]->(b), (x)-[:L {weight: 1}]->(c), (d)-[:L {weight: 0.5}]->(x), (x)-[:L {weight: 0.5}]->(e), \
+         (f)-[:L {weight: 0.5}]->(x), (y)-[:L {weight: 0}]->(a), (i)-[:T]->(f)",
+    );
+    let ids = ids_by_name(&db);
+    let checked = |cfg: &str, labels: &[&str], types: &[&str], weight: Option<&str>, seeded: bool| {
+        named_communities(&db, &leiden_checked(&db, cfg, labels, types, weight, seeded, LEIDEN).0)
+    };
+    assert_eq!(checked("", &[], &[], None, false), groups(&["a b c y", "d e f i x", "g", "h"]));
+    assert_eq!(
+        checked("{relationshipWeightProperty: 'weight'}", &[], &[], w, false),
+        groups(&["a b c x", "d e f i", "g", "h", "y"])
+    );
+    assert_eq!(
+        checked("{relationshipTypes: 'T'}", &[], &["T"], None, false),
+        groups(&["a b c", "d e f i", "g", "h", "x", "y"])
+    );
+    checked("{relationshipTypes: ['L'], relationshipWeightProperty: 'weight'}", &[], &["L"], w, false);
+    let p = checked("{nodeLabels: 'P', relationshipWeightProperty: 'weight'}", &["P"], &[], w, false);
+    assert_eq!(p, groups(&["a b c x", "d e f", "g", "h", "y"]));
+    assert_eq!(leiden(&db, "{nodeLabels: ['Q'], consecutiveIds: true}"), BTreeMap::from([(ids["i"], 0)]));
+    assert_eq!(leiden(&db, "{nodeLabels: ['Q', 'P']}"), leiden(&db, ""));
+    // Seeds: g and h, seeded with d, e and f, stay alone (Louvain keeps them with d, e, f).
+    rows(&db, "MATCH (n) WHERE n.name IN ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] SET n.seed = 7");
+    rows(&db, "MATCH (n {name: 'y'}) SET n.seed = -7");
+    let seeded = checked("{seedProperty: 'seed', relationshipWeightProperty: 'weight'}", &[], &[], w, true);
+    assert_eq!(seeded, groups(&["a b c x", "d e f i", "g", "h", "y"]));
+    assert_eq!(leiden(&db, "{seedProperty: 'missing'}"), leiden(&db, ""));
+
+    // Levels: in a ring of 30 cliques of 5 the first level finds the cliques, later ones
+    // join neighbouring ones; the last entry of the list is communityId.
+    let db = ring_of_cliques(30, 5);
+    let cliques = members(&int_property(&db, "clique")).into_values().collect::<Vec<_>>();
+    let levels = leiden_rows(&db, "{includeIntermediateCommunities: true}");
+    let level =
+        |k: usize| -> BTreeMap<i64, i64> { levels.iter().map(|(n, (_, l))| (*n, l.as_ref().unwrap()[k])).collect() };
+    let depth = levels.values().next().unwrap().1.as_ref().unwrap().len();
+    assert!(depth >= 2, "{depth} levels");
+    assert_eq!(members(&level(0)).into_values().collect::<Vec<_>>(), cliques);
+    let last = level(depth - 1);
+    assert!(levels.iter().all(|(n, (c, _))| last[n] == *c));
+    let one = leiden_checked(
+        &db,
+        "{maxLevels: 1}",
+        &[],
+        &[],
+        None,
+        false,
+        LeidenRef { louvain: LouvainRef { max_levels: 1, ..LOUVAIN }, ..LEIDEN },
+    )
+    .0;
+    assert_eq!(one, level(0));
+    assert_eq!(leiden(&db, "{maxLevels: 2}"), level(1));
+    assert_eq!(leiden(&db, "{maxLevels: 1000}"), last);
+    assert!(leiden_rows(&db, "{includeIntermediateCommunities: false}").values().all(|(_, l)| l.is_none()));
+    let smallest: Vec<i64> = members(&last).into_keys().collect();
+    let consecutive = leiden(&db, "{consecutiveIds: true}");
+    assert_eq!(consecutive, last.iter().map(|(n, c)| (*n, smallest.binary_search(c).unwrap() as i64)).collect());
+}
+
+/// The communities of `community` as sorted lists of node ids.
+fn named_ids(community: &BTreeMap<i64, i64>) -> Vec<Vec<i64>> {
+    let mut out: Vec<Vec<i64>> = members(community).into_values().collect();
+    out.sort();
+    out
+}
+
+/// `algo.leiden` gives the same communities on any number of CPU threads, on a graph large
+/// enough for its rows to be split over them.
+#[test]
+fn leiden_is_the_same_on_any_number_of_threads() {
+    let mut g = MemoryGraph::new();
+    let mut state = 0x1e1d_e400_9876_5432u64;
+    g.begin().unwrap();
+    let ids: Vec<NodeId> = (0..40_000).map(|_| g.create_node(&[], BTreeMap::new()).unwrap()).collect();
+    for k in 0..120_000 {
+        let mut uniform = || splitmix64(&mut state) as usize % ids.len();
+        let a = uniform();
+        let b = match k % 20 {
+            0 => a,
+            1 | 2 => uniform(),
+            _ => a / 50 * 50 + uniform() % 50,
+        };
+        let w = match k % 4 {
+            0 => None,
+            1 => Some(graphbuff::Value::Int((k % 7) as i64)),
+            _ => Some(graphbuff::Value::Float((k % 13) as f64 / 3.0)),
+        };
+        let props: BTreeMap<String, graphbuff::Value> = w.map(|w| ("weight".to_string(), w)).into_iter().collect();
+        let t = ["A", "B"][k % 2];
+        g.create_relationship(ids[a], ids[b], t, props.clone()).unwrap();
+        if k % 10 == 0 {
+            g.create_relationship(ids[b], ids[a], t, props).unwrap();
+        }
+    }
+    g.commit().unwrap();
+    let db = Database::with_store(g);
+    let (nodes, _) = edges(&db);
+    let rels = weighted_edges(&db, "weight");
+    let none = BTreeMap::new();
+    for (types, weighted, s, cfg) in [
+        (vec![], false, LEIDEN, "{includeIntermediateCommunities: true}"),
+        (
+            vec![],
+            true,
+            LeidenRef { theta: 0.5, seed: 77, ..LEIDEN },
+            "{relationshipWeightProperty: 'weight', theta: 0.5, randomSeed: 77, includeIntermediateCommunities: true}",
+        ),
+        (
+            vec!["B"],
+            true,
+            LEIDEN,
+            "{relationshipTypes: 'B', relationshipWeightProperty: 'weight', includeIntermediateCommunities: true}",
+        ),
+    ] {
+        let (levels, _) = leiden_ref(&nodes, &rels, &types, weighted, &none, s);
+        let last = levels.last().unwrap();
+        assert!(all_connected(last, &rels, &types, weighted), "{cfg}");
+        let want: LouvainRows =
+            last.iter().map(|(n, c)| (*n, (*c, Some(levels.iter().map(|l| l[n]).collect())))).collect();
+        let groups = members(last);
+        let large = groups.values().filter(|m| m.len() > 20).count();
+        let what = format!("{cfg}: {} levels, {} communities, {large} of more than 20", levels.len(), groups.len());
+        assert!(levels.len() > 1 && large > 100, "{what}");
+        for threads in [1, 2, 3, 8] {
+            db.set_kernels(Arc::new(CpuKernels::with_threads(threads)));
+            assert!(leiden_rows(&db, cfg) == want, "{cfg}: {threads} threads");
+        }
+    }
+}
+
+/// A planted partition of 100,000 nodes in 100 groups of 1,000: about 20 relationships a
+/// node inside its group and 1 to other groups. Leiden finds the groups exactly.
+#[test]
+fn leiden_finds_a_planted_partition() {
+    const NODES: usize = 100_000;
+    const GROUP: usize = 1_000;
+    let mut g = MemoryGraph::new();
+    let mut state = 0x91a3_7c55_0d2e_4b19u64;
+    g.begin().unwrap();
+    let ids: Vec<NodeId> = (0..NODES).map(|_| g.create_node(&[], BTreeMap::new()).unwrap()).collect();
+    for k in 0..NODES * 21 / 2 {
+        let a = splitmix64(&mut state) as usize % NODES;
+        let b = if k % 21 == 0 {
+            splitmix64(&mut state) as usize % NODES
+        } else {
+            a / GROUP * GROUP + splitmix64(&mut state) as usize % GROUP
+        };
+        g.create_relationship(ids[a], ids[b], "R", BTreeMap::new()).unwrap();
+    }
+    g.commit().unwrap();
+    let db = Database::with_store(g);
+    let started = std::time::Instant::now();
+    let got = rows(&db, "CALL algo.leiden() YIELD node, communityId RETURN id(node), communityId");
+    eprintln!("planted partition: {} nodes in {:?}", got.len(), started.elapsed());
     let mut found: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
     for r in &got {
         found.entry(int(&r[1])).or_default().insert(int(&r[0]) / GROUP as i64);

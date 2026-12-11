@@ -10,8 +10,9 @@
 //! * On [`CpuKernels`]: expand, filter, select, aggregates and Top-N (one pass over host
 //!   data, where the copy would cost as much as the pass), [`Kernels::k1_coloring`],
 //!   [`Kernels::k_core`], [`Kernels::scc`], [`Kernels::label_propagation_step`],
-//!   [`Kernels::louvain_local_moving`], [`Kernels::aggregate_communities`], kernels below
-//!   [`WgpuKernels::with_min_work`] relationships, and anything the device cannot hold.
+//!   [`Kernels::louvain_local_moving`], [`Kernels::aggregate_communities`],
+//!   [`Kernels::leiden_refinement`], kernels below [`WgpuKernels::with_min_work`]
+//!   relationships, and anything the device cannot hold.
 //! * A device error (out of memory, lost device) turns the backend off; everything runs on
 //!   the CPU from then on.
 //! * The CSR adjacency is copied to the GPU once per export ([`Csr::id`]), one layout (type
@@ -24,7 +25,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
 
 use graphbuff_core::{
-    Aggregates, CmpOp, Column, CpuKernels, Csr, Direction, Error, ExpandBatch, Hop, Kernels, LocalMoving, LouvainSettings,
+    Aggregates, CmpOp, Column, CpuKernels, Csr, Direction, Error, ExpandBatch, Hop, Kernels, LeidenSettings, LocalMoving,
+    LouvainSettings, Refinement,
     Mask, Result, UndirectedGraph, Value, VectorRows, VectorScores, VectorSimilarity, hop_degree, layouts,
 };
 use wgpu::util::DeviceExt;
@@ -376,6 +378,16 @@ impl Kernels for WgpuKernels {
 
     fn aggregate_communities(&self, graph: &UndirectedGraph, community: &[u32]) -> UndirectedGraph {
         self.cpu.aggregate_communities(graph, community)
+    }
+
+    fn leiden_refinement(
+        &self,
+        graph: &UndirectedGraph,
+        community: &[u32],
+        settings: &LeidenSettings,
+        seed: u64,
+    ) -> Refinement {
+        self.cpu.leiden_refinement(graph, community, settings, seed)
     }
 }
 

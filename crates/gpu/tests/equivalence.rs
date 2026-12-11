@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use graphbuff_core::{
-    Bits, CpuKernels, Csr, Direction, GraphStore, Hop, Kernels, LouvainSettings, MemoryGraph, NodeId, UndirectedGraph,
-    VectorRows, VectorSimilarity, color_classes, dense_communities, louvain,
+    Bits, CpuKernels, Csr, Direction, GraphStore, Hop, Kernels, LeidenSettings, LouvainSettings, MemoryGraph, NodeId,
+    UndirectedGraph, VectorRows, VectorSimilarity, color_classes, dense_communities, leiden, louvain,
 };
 use graphbuff_gpu::WgpuKernels;
 
@@ -160,6 +160,19 @@ fn compare_graph_kernels(cpu: &CpuKernels, gpu: &WgpuKernels, csr: &Csr, rng: &m
         let rb = louvain(gpu, &view, &start, &settings, &|| Ok(())).unwrap();
         assert_eq!(ra.levels, rb.levels, "louvain {types:?}");
         assert_eq!(ra.modularity().to_bits(), rb.modularity().to_bits(), "louvain {types:?}");
+        let settings = LeidenSettings { theta: 0.3, random_seed: 5, ..LeidenSettings::default() };
+        let mut community = start.clone();
+        cpu.louvain_local_moving(&view, &mut community, &settings.louvain, &|| Ok(())).unwrap();
+        let (fa, fb) = (
+            cpu.leiden_refinement(&view, &community, &settings, 8),
+            gpu.leiden_refinement(&view, &community, &settings, 8),
+        );
+        assert_eq!((&fa.refined, fa.merges), (&fb.refined, fb.merges), "leiden_refinement {types:?}");
+        assert_eq!(fa.modularity.to_bits(), fb.modularity.to_bits(), "leiden_refinement {types:?}");
+        let ra = leiden(cpu, &view, &start, &settings, &|| Ok(())).unwrap();
+        let rb = leiden(gpu, &view, &start, &settings, &|| Ok(())).unwrap();
+        assert_eq!(ra.levels, rb.levels, "leiden {types:?}");
+        assert_eq!(ra.modularity().to_bits(), rb.modularity().to_bits(), "leiden {types:?}");
     }
 }
 
