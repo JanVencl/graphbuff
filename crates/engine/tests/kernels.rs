@@ -271,6 +271,68 @@ fn core_values_are_the_same_on_any_number_of_threads() {
 }
 
 #[test]
+fn strong_components_are_the_same_on_any_number_of_threads() {
+    let f = fixture();
+    let n = f.csr.node_count();
+    for types in [vec![], vec!["A".to_string()], vec!["B".to_string()]] {
+        let ids = f.csr.type_ids(&types);
+        let one = CpuKernels::with_threads(1);
+        let want = one.scc(&f.csr, &ids, Direction::Outgoing);
+        for threads in [2, 3, 4, 8] {
+            let k = CpuKernels::with_threads(threads);
+            for dir in [Direction::Outgoing, Direction::Incoming] {
+                assert!(k.scc(&f.csr, &ids, dir) == want, "{types:?} {dir:?}: {threads} threads and one differ");
+            }
+            assert!(k.scc(&f.csr, &ids, Direction::Both) == one.wcc(&f.csr, &ids), "{types:?}: {threads} threads");
+        }
+        // Each component's smallest node reaches all its members and is reached by them.
+        let leaders: BTreeSet<u32> = want.iter().copied().collect();
+        for &c in &leaders {
+            let members: Vec<usize> = (0..n).filter(|&i| want[i] == c).collect();
+            assert_eq!(members[0], c as usize, "{types:?}: component {c}");
+            if members.len() > 1 {
+                for dir in [Direction::Outgoing, Direction::Incoming] {
+                    let depth = one.bfs(&f.csr, &[c], dir, &ids, u32::MAX - 1);
+                    assert!(members.iter().all(|&i| depth[i] != u32::MAX), "{types:?} {dir:?}: component {c}");
+                }
+            }
+        }
+        // No cycle joins two components: the components in order of removal of those
+        // without relationships from components left.
+        let mut indegree = vec![0usize; n];
+        let mut edges = Vec::new();
+        for &t in &ids {
+            let a = f.csr.adjacency(t, Direction::Outgoing);
+            for i in 0..n as u32 {
+                for &j in a.neighbors(i) {
+                    let (ci, cj) = (want[i as usize], want[j as usize]);
+                    if ci != cj {
+                        edges.push((ci, cj));
+                        indegree[cj as usize] += 1;
+                    }
+                }
+            }
+        }
+        edges.sort_unstable();
+        let mut free: Vec<u32> = leaders.iter().copied().filter(|&c| indegree[c as usize] == 0).collect();
+        let mut removed = 0;
+        while let Some(c) = free.pop() {
+            removed += 1;
+            for &(_, d) in &edges[edges.partition_point(|e| e.0 < c)..edges.partition_point(|e| e.0 <= c)] {
+                indegree[d as usize] -= 1;
+                if indegree[d as usize] == 0 {
+                    free.push(d);
+                }
+            }
+        }
+        assert_eq!(removed, leaders.len(), "{types:?}: components on a cycle");
+        // `:B`, at under one relationship a node, has no cycle but its self-loops.
+        let joined = types != ["B"];
+        assert!(leaders.len() > 1 && (leaders.len() < n) == joined, "{types:?}: {} components", leaders.len());
+    }
+}
+
+#[test]
 fn bfs_matches_variable_length_reach() {
     let f = fixture();
     let k = CpuKernels::new();

@@ -203,6 +203,47 @@ fn wcc_ref(nodes: &[i64], rels: &Rels, types: &[&str]) -> BTreeMap<i64, i64> {
     nodes.iter().map(|&n| (n, reach(n))).collect()
 }
 
+/// Strongly connected components by mutual reachability: per node, the smallest id that it
+/// reaches over `types` (in their direction) and that reaches it.
+fn scc_ref(nodes: &[i64], rels: &Rels, types: &[&str]) -> BTreeMap<i64, i64> {
+    let index: HashMap<i64, usize> = nodes.iter().enumerate().map(|(i, n)| (*n, i)).collect();
+    let mut adj = vec![Vec::new(); nodes.len()];
+    for (a, b) in hops(rels, types, "NATURAL") {
+        adj[index[&a]].push(index[&b]);
+    }
+    let reach: Vec<Vec<bool>> = (0..nodes.len())
+        .map(|n| {
+            let mut seen = vec![false; nodes.len()];
+            seen[n] = true;
+            let mut queue = VecDeque::from([n]);
+            while let Some(x) = queue.pop_front() {
+                for &y in &adj[x] {
+                    if !seen[y] {
+                        seen[y] = true;
+                        queue.push_back(y);
+                    }
+                }
+            }
+            seen
+        })
+        .collect();
+    let smallest = |i: usize| (0..nodes.len()).find(|&j| reach[i][j] && reach[j][i]).unwrap();
+    (0..nodes.len()).map(|i| (nodes[i], nodes[smallest(i)])).collect()
+}
+
+/// Config map `cfg` (empty: none) with `setting` added.
+fn with_setting(cfg: &str, setting: &str) -> String {
+    match cfg.strip_suffix('}') {
+        Some(head) if head != "{" => format!("{head}, {setting}}}"),
+        _ => format!("{{{setting}}}"),
+    }
+}
+
+/// node id → component id, from `algo.scc(cfg)`.
+fn scc<S: GraphStore>(db: &Database<S>, cfg: &str) -> BTreeMap<i64, i64> {
+    per_node_int(db, &format!("CALL algo.scc({cfg})"), "componentId")
+}
+
 /// Triangles through each node, as an undirected simple graph.
 fn triangles_ref(nodes: &[i64], rels: &Rels) -> BTreeMap<i64, i64> {
     let mut adj: HashMap<i64, BTreeSet<i64>> = HashMap::new();
@@ -384,6 +425,30 @@ fn check<S: GraphStore>(db: &Database<S>) {
         assert!(int(&components[0][0]) > 4, "{cfg}: {components:?}");
     }
 
+    // Strongly connected components: mutual reachability, the same in either direction;
+    // undirected, the weakly connected components.
+    for (types, cfg) in [
+        (vec![], "".to_string()),
+        (vec!["A"], "{relationshipTypes: 'A'}".to_string()),
+        (vec!["B", "A"], "{relationshipTypes: ['B', 'A', 'B'], orientation: 'NATURAL'}".to_string()),
+        (vec!["B"], "{relationshipTypes: 'B'}".to_string()),
+        (vec!["Missing"], "{relationshipTypes: 'Missing'}".to_string()),
+    ] {
+        let want = scc_ref(&nodes, &rels, &types);
+        assert_eq!(scc(db, &cfg), want, "{cfg}");
+        assert_eq!(scc(db, &with_setting(&cfg, "orientation: 'REVERSE'")), want, "{cfg}, reversed");
+        let undirected = with_setting(&cfg, "orientation: 'undirected'");
+        assert_eq!(scc(db, &undirected), wcc_ref(&nodes, &rels, &types), "{cfg}, undirected");
+        if types.is_empty() {
+            let sizes: BTreeMap<i64, usize> = want.values().fold(BTreeMap::new(), |mut m, c| {
+                *m.entry(*c).or_default() += 1;
+                m
+            });
+            let joined = sizes.values().filter(|s| **s > 1).count();
+            assert!(joined > 1 && sizes.len() > joined + 10, "{} components, {joined} of several nodes", sizes.len());
+        }
+    }
+
     // Triangles, against Cypher (distinct node triples, any direction, no self-loops) and
     // the reference.
     let cypher: BTreeMap<i64, i64> = rows(
@@ -529,6 +594,10 @@ fn check_node_labels<S: GraphStore>(db: &Database<S>, nodes: &[i64], rels: &Rels
 
         let got = per_node_int(db, &format!("CALL algo.wcc({{{cfg}, relationshipTypes: 'A'}})"), "componentId");
         assert_eq!(got, wcc_ref(&sub, &sub_rels, &["A"]), "{cfg}: components");
+
+        assert_eq!(scc(db, &format!("{{{cfg}}}")), scc_ref(&sub, &sub_rels, &[]), "{cfg}: strong components");
+        let got = scc(db, &format!("{{{cfg}, relationshipTypes: 'A', orientation: 'REVERSE'}}"));
+        assert_eq!(got, scc_ref(&sub, &sub_rels, &["A"]), "{cfg}: strong components of A");
 
         let got = per_node_int(db, &format!("CALL algo.triangleCount({{{cfg}}})"), "triangleCount");
         assert_eq!(got, triangles_ref(&sub, &sub_rels), "{cfg}: triangles");
@@ -757,16 +826,19 @@ fn check_quality<S: GraphStore>(db: &Database<S>) {
 
 /// `consecutiveIds`: 0, 1, 2, … in the order of each component's smallest node id.
 fn check_consecutive_ids<S: GraphStore>(db: &Database<S>) {
-    for cfg in ["relationshipTypes: 'B'", "nodeLabels: ['X', 'Y'], relationshipTypes: 'A'"] {
-        let plain = per_node_int(db, &format!("CALL algo.wcc({{{cfg}}})"), "componentId");
-        let off = per_node_int(db, &format!("CALL algo.wcc({{{cfg}, consecutiveIds: false}})"), "componentId");
-        let on = per_node_int(db, &format!("CALL algo.wcc({{{cfg}, consecutiveIds: true}})"), "componentId");
-        assert_eq!(off, plain, "{cfg}");
-        let smallest: Vec<i64> = plain.values().copied().collect::<BTreeSet<_>>().into_iter().collect();
-        assert!(smallest.len() > 4, "{cfg}: {} components", smallest.len());
-        let want: BTreeMap<i64, i64> =
-            plain.iter().map(|(n, c)| (*n, smallest.binary_search(c).unwrap() as i64)).collect();
-        assert_eq!(on, want, "{cfg}");
+    for name in ["algo.wcc", "algo.scc"] {
+        let cfgs = ["relationshipTypes: 'B'", "nodeLabels: ['X', 'Y'], relationshipTypes: 'A'", "orientation: 'REVERSE'"];
+        for cfg in cfgs {
+            let plain = per_node_int(db, &format!("CALL {name}({{{cfg}}})"), "componentId");
+            let off = per_node_int(db, &format!("CALL {name}({{{cfg}, consecutiveIds: false}})"), "componentId");
+            let on = per_node_int(db, &format!("CALL {name}({{{cfg}, consecutiveIds: true}})"), "componentId");
+            assert_eq!(off, plain, "{name} {cfg}");
+            let smallest: Vec<i64> = plain.values().copied().collect::<BTreeSet<_>>().into_iter().collect();
+            assert!(smallest.len() > 4, "{name} {cfg}: {} components", smallest.len());
+            let want: BTreeMap<i64, i64> =
+                plain.iter().map(|(n, c)| (*n, smallest.binary_search(c).unwrap() as i64)).collect();
+            assert_eq!(on, want, "{name} {cfg}");
+        }
     }
 }
 
@@ -800,6 +872,7 @@ fn composes_errors_and_transactions() {
                 "algo.localClusteringCoefficient",
                 "algo.modularity",
                 "algo.pageRank",
+                "algo.scc",
                 "algo.triangleCount",
                 "algo.wcc",
             ]
@@ -858,6 +931,19 @@ fn composes_errors_and_transactions() {
         ("CALL algo.kcore({nodeLabels: 1})", "algo.kcore: `nodeLabels` must be a string or a list of strings, not INTEGER"),
         ("CALL algo.kcore({relationshipTypes: ['L', 2]})", "algo.kcore: `relationshipTypes` holds INTEGER, not a string"),
         ("CALL algo.kcore('L')", "algo.kcore: the configuration must be a map, not STRING"),
+        (
+            "CALL algo.scc({maxIterations: 3})",
+            "algo.scc: unknown setting `maxIterations` (known: nodeLabels, relationshipTypes, orientation, \
+             consecutiveIds)",
+        ),
+        ("CALL algo.scc({randomSeed: 1})", "unknown setting `randomSeed`"),
+        ("CALL algo.scc({seedProperty: 'n'})", "unknown setting `seedProperty`"),
+        ("CALL algo.scc({orientation: 'SIDEWAYS'})", "orientation must be"),
+        ("CALL algo.scc({orientation: true})", "algo.scc: `orientation` must be a string, not BOOLEAN"),
+        ("CALL algo.scc({consecutiveIds: 'yes'})", "algo.scc: `consecutiveIds` must be a boolean, not STRING"),
+        ("CALL algo.scc({nodeLabels: 1})", "algo.scc: `nodeLabels` must be a string or a list of strings, not INTEGER"),
+        ("CALL algo.scc({relationshipTypes: ['L', 2]})", "algo.scc: `relationshipTypes` holds INTEGER, not a string"),
+        ("CALL algo.scc(true)", "algo.scc: the configuration must be a map, not BOOLEAN"),
     ] {
         let e = db.execute(q).unwrap_err();
         assert!(e.to_string().contains(msg), "{q}: {e}");
@@ -882,7 +968,12 @@ fn composes_errors_and_transactions() {
     let named = |names: &[&str]| names.iter().map(|n| vec![ResultValue::String((*n).into())]).collect::<Vec<_>>();
     assert_eq!(tx.execute(&cores("")).unwrap().rows, named(&["a2", "b2", "c2", "d1", "e1", "f1"]));
     assert_eq!(tx.execute(&cores("{nodeLabels: 'P'}")).unwrap().rows, named(&["a2", "b2", "c2", "d1", "e0"]));
+    // Strong components: the cycle a, b, c, and d, e and f each alone.
+    let strong =
+        "CALL algo.scc({consecutiveIds: true}) YIELD node, componentId RETURN node.n + componentId ORDER BY node.n";
+    assert_eq!(tx.execute(strong).unwrap().rows, named(&["a0", "b0", "c0", "d1", "e2", "f3"]));
     tx.rollback();
+    assert_eq!(rows(&db, strong), named(&["a0", "b0", "c0", "d1"]));
     assert_eq!(rows(&db, &cores("")), named(&["a2", "b2", "c2", "d1"]));
     assert_eq!(rows(&db, colours)[0], [ResultValue::Int(4), ResultValue::Int(2)]);
     assert_eq!(rows(&db, "CALL algo.wcc() YIELD componentId RETURN count(DISTINCT componentId)")[0][0], ResultValue::Int(1));
@@ -900,6 +991,7 @@ fn composes_errors_and_transactions() {
         "CALL algo.localClusteringCoefficient()",
         "CALL algo.k1coloring()",
         "CALL algo.kcore()",
+        "CALL algo.scc()",
         "CALL algo.modularity({communityProperty: 'n'})",
         "CALL algo.conductance({communityProperty: 'n'})",
     ] {
@@ -1616,6 +1708,276 @@ fn kcore_is_the_same_on_any_number_of_threads() {
         for threads in [1, 2, 3, 8] {
             db.set_kernels(Arc::new(CpuKernels::with_threads(threads)));
             assert!(kcore(&db, cfg) == want, "{cfg}: {threads} threads");
+        }
+    }
+}
+
+/// The components of `algo.scc(cfg)` on nodes with a `name`: each as its names, sorted,
+/// with its component id.
+fn scc_by_name<S: GraphStore>(db: &Database<S>, cfg: &str) -> BTreeMap<Vec<String>, i64> {
+    let mut by_id: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    for r in rows(db, &format!("CALL algo.scc({cfg}) YIELD node, componentId RETURN node.name, componentId")) {
+        let ResultValue::String(name) = &r[0] else { panic!("{r:?}") };
+        by_id.entry(int(&r[1])).or_default().push(name.to_string());
+    }
+    by_id
+        .into_iter()
+        .map(|(id, mut names)| {
+            names.sort();
+            (names, id)
+        })
+        .collect()
+}
+
+/// Node id by `name`, from Cypher.
+fn ids_by_name<S: GraphStore>(db: &Database<S>) -> BTreeMap<String, i64> {
+    rows(db, "MATCH (n) RETURN n.name, id(n)")
+        .iter()
+        .map(|r| {
+            let ResultValue::String(name) = &r[0] else { panic!("{r:?}") };
+            (name.to_string(), int(&r[1]))
+        })
+        .collect()
+}
+
+/// `groups` with their ids: the smallest node id in each, or 0, 1, 2, … in that order.
+fn named_components(ids: &BTreeMap<String, i64>, groups: &[&[&str]], consecutive: bool) -> BTreeMap<Vec<String>, i64> {
+    let mut out: Vec<(Vec<String>, i64)> = groups
+        .iter()
+        .map(|g| {
+            let mut names: Vec<String> = g.iter().map(|n| n.to_string()).collect();
+            names.sort();
+            let smallest = names.iter().map(|n| ids[n]).min().unwrap();
+            (names, smallest)
+        })
+        .collect();
+    out.sort_by_key(|(_, id)| *id);
+    out.into_iter().enumerate().map(|(i, (names, id))| (names, if consecutive { i as i64 } else { id })).collect()
+}
+
+/// The example of the Neo4j GDS documentation for `gds.scc.stream`: GDS's grouping, with
+/// the ids of this procedure.
+#[test]
+fn scc_of_the_gds_example() {
+    let db = Database::in_memory();
+    rows(
+        &db,
+        "CREATE (alice:User {name: 'Alice'}), (bridget:User {name: 'Bridget'}), \
+         (charles:User {name: 'Charles'}), (doug:User {name: 'Doug'}), (mark:User {name: 'Mark'}), \
+         (michael:User {name: 'Michael'}), \
+         (alice)-[:FOLLOW]->(bridget), (alice)-[:FOLLOW]->(charles), (mark)-[:FOLLOW]->(doug), \
+         (mark)-[:FOLLOW]->(michael), (bridget)-[:FOLLOW]->(michael), (doug)-[:FOLLOW]->(mark), \
+         (michael)-[:FOLLOW]->(alice), (alice)-[:FOLLOW]->(michael), (bridget)-[:FOLLOW]->(alice), \
+         (michael)-[:FOLLOW]->(bridget)",
+    );
+    let ids = ids_by_name(&db);
+    let groups: [&[&str]; 3] = [&["Alice", "Bridget", "Michael"], &["Charles"], &["Doug", "Mark"]];
+    let got = scc_by_name(&db, "");
+    assert_eq!(got, named_components(&ids, &groups, false));
+    assert_eq!(got.len(), 3);
+    for orientation in ["NATURAL", "REVERSE"] {
+        let cfg = format!("{{nodeLabels: 'User', relationshipTypes: 'FOLLOW', orientation: '{orientation}'}}");
+        assert_eq!(scc_by_name(&db, &cfg), got, "{orientation}");
+    }
+    assert_eq!(scc_by_name(&db, "{consecutiveIds: true}"), named_components(&ids, &groups, true));
+    // Undirected, all six are one component, as algo.wcc says.
+    let all: [&[&str]; 1] = [&["Alice", "Bridget", "Charles", "Doug", "Mark", "Michael"]];
+    assert_eq!(scc_by_name(&db, "{orientation: 'UNDIRECTED'}"), named_components(&ids, &all, false));
+    let (nodes, rels) = edges(&db);
+    assert_eq!(scc(&db, "{orientation: 'UNDIRECTED'}"), wcc_ref(&nodes, &rels, &[]));
+    assert_eq!(scc(&db, ""), scc_ref(&nodes, &rels, &[]));
+}
+
+/// Graphs whose strong components are known: a cycle is one, a path or a DAG gives one per
+/// node, two cycles joined one way stay two. Self-loops change nothing.
+#[test]
+fn scc_known_answers() {
+    let nodes = |n: i64| format!("UNWIND range(0, {}) AS i CREATE (:V {{i: i}})", n - 1);
+    let link = |cond: &str| format!("MATCH (a:V), (b:V) WHERE {cond} CREATE (a)-[:E]->(b)");
+    // 0 → 1 → 2 → 0 and 3 → 4 → 5 → 6 → 3.
+    let two_cycles = || link("(a.i < 3 AND b.i = (a.i + 1) % 3) OR (a.i >= 3 AND b.i = 3 + (a.i - 2) % 4)");
+    // Each case: its statements, then the components as lists of `i`.
+    type Case = (&'static str, Vec<String>, Vec<Vec<i64>>);
+    let cases: Vec<Case> = vec![
+        ("a cycle of 2", vec![nodes(2), link("a.i <> b.i")], vec![vec![0, 1]]),
+        ("a cycle of 7", vec![nodes(7), link("b.i = (a.i + 1) % 7")], vec![(0..7).collect()]),
+        ("a cycle against id order", vec![nodes(7), link("b.i = (a.i + 6) % 7")], vec![(0..7).collect()]),
+        ("a path", vec![nodes(8), link("b.i = a.i + 1")], (0..8).map(|i| vec![i]).collect()),
+        ("a path against id order", vec![nodes(8), link("b.i = a.i - 1")], (0..8).map(|i| vec![i]).collect()),
+        ("a DAG", vec![nodes(10), link("a.i < b.i AND (b.i - a.i) % 3 <> 0")], (0..10).map(|i| vec![i]).collect()),
+        (
+            "two cycles joined one way",
+            vec![nodes(7), two_cycles(), link("a.i = 1 AND b.i = 5")],
+            vec![vec![0, 1, 2], vec![3, 4, 5, 6]],
+        ),
+        (
+            "two cycles joined the other way",
+            vec![nodes(7), two_cycles(), link("a.i = 6 AND b.i = 0")],
+            vec![vec![0, 1, 2], vec![3, 4, 5, 6]],
+        ),
+        (
+            "a cycle with a tail in and a tail out",
+            vec![
+                nodes(6),
+                link("(a.i IN [0, 1, 2, 3] AND b.i = a.i + 1) OR (a.i = 4 AND b.i = 2) OR (a.i = 3 AND b.i = 5)"),
+            ],
+            vec![vec![0], vec![1], vec![2, 3, 4], vec![5]],
+        ),
+        ("no relationships", vec![nodes(4)], (0..4).map(|i| vec![i]).collect()),
+    ];
+    for (what, statements, want) in cases {
+        for loops in [false, true] {
+            let db = Database::in_memory();
+            for s in &statements {
+                rows(&db, s);
+            }
+            if loops {
+                rows(&db, "MATCH (v:V) WHERE v.i % 2 = 0 CREATE (v)-[:E]->(v), (v)-[:E]->(v)");
+            }
+            let what = format!("{what}{}", if loops { ", with self-loops" } else { "" });
+            let mut got: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+            for r in rows(&db, "CALL algo.scc() YIELD node, componentId RETURN componentId, node.i ORDER BY node.i") {
+                got.entry(int(&r[0])).or_default().push(int(&r[1]));
+            }
+            let mut got: Vec<Vec<i64>> = got.into_values().collect();
+            got.sort();
+            assert_eq!(got, want, "{what}");
+            let (nodes, rels) = edges(&db);
+            let want = scc_ref(&nodes, &rels, &[]);
+            assert_eq!(scc(&db, ""), want, "{what}");
+            assert_eq!(scc(&db, "{orientation: 'REVERSE'}"), want, "{what}, reversed");
+        }
+    }
+    assert!(scc(&Database::in_memory(), "").is_empty());
+}
+
+/// Parallel and two-way relationships, `nodeLabels`, `relationshipTypes` and
+/// `consecutiveIds`, and a transaction's own changes.
+#[test]
+fn scc_edge_cases() {
+    let db = Database::in_memory();
+    // L: a → b → c → a, the first twice, with b ⇄ d two ways; e → a. M: c → e, which joins
+    // e to the cycle, and f → g twice, g ⇄ h. g is a Q.
+    rows(
+        &db,
+        "CREATE (a:P {name: 'a'}), (b:P {name: 'b'}), (c:P {name: 'c'}), (d:P {name: 'd'}), \
+         (e:P {name: 'e'}), (f:P {name: 'f'}), (g:Q {name: 'g'}), (h:P {name: 'h'}), \
+         (a)-[:L]->(b), (a)-[:L]->(b), (b)-[:L]->(c), (c)-[:L]->(a), (b)-[:L]->(d), (d)-[:L]->(b), \
+         (e)-[:L]->(a), (c)-[:M]->(e), (f)-[:M]->(g), (f)-[:M]->(g), (g)-[:M]->(h), (h)-[:M]->(g)",
+    );
+    let ids = ids_by_name(&db);
+    let (nodes, rels) = edges(&db);
+    // Each case: the config, its types, then the components by name.
+    type Case<'a> = (&'a str, Vec<&'a str>, &'a [&'a [&'a str]]);
+    let cases: [Case; 6] = [
+        ("", vec![], &[&["a", "b", "c", "d", "e"], &["f"], &["g", "h"]]),
+        ("{relationshipTypes: 'L'}", vec!["L"], &[&["a", "b", "c", "d"], &["e"], &["f"], &["g"], &["h"]]),
+        (
+            "{relationshipTypes: ['M'], orientation: 'REVERSE'}",
+            vec!["M"],
+            &[&["a"], &["b"], &["c"], &["d"], &["e"], &["f"], &["g", "h"]],
+        ),
+        ("{relationshipTypes: ['M', 'L', 'M']}", vec!["L", "M"], &[&["a", "b", "c", "d", "e"], &["f"], &["g", "h"]]),
+        ("{relationshipTypes: '*', orientation: 'NATURAL'}", vec![], &[&["a", "b", "c", "d", "e"], &["f"], &["g", "h"]]),
+        (
+            "{relationshipTypes: 'Missing'}",
+            vec!["Missing"],
+            &[&["a"], &["b"], &["c"], &["d"], &["e"], &["f"], &["g"], &["h"]],
+        ),
+    ];
+    for (cfg, types, groups) in cases {
+        assert_eq!(scc_by_name(&db, cfg), named_components(&ids, groups, false), "{cfg}");
+        assert_eq!(scc(&db, cfg), scc_ref(&nodes, &rels, &types), "{cfg}");
+        let consecutive = with_setting(cfg, "consecutiveIds: true");
+        assert_eq!(scc_by_name(&db, &consecutive), named_components(&ids, groups, true), "{consecutive}");
+    }
+    // Without g, the cycle g, h is gone; f and h are alone.
+    let p: &[&[&str]] = &[&["a", "b", "c", "d", "e"], &["f"], &["h"]];
+    assert_eq!(scc_by_name(&db, "{nodeLabels: 'P'}"), named_components(&ids, p, false));
+    assert_eq!(scc_by_name(&db, "{nodeLabels: 'P', consecutiveIds: true}"), named_components(&ids, p, true));
+    let q: &[&[&str]] = &[&["g"]];
+    assert_eq!(scc_by_name(&db, "{nodeLabels: ['Q'], consecutiveIds: true}"), named_components(&ids, q, true));
+    assert_eq!(scc_by_name(&db, "{nodeLabels: ['Q', 'P']}"), scc_by_name(&db, ""));
+    assert!(scc_by_name(&db, "{nodeLabels: 'Missing'}").is_empty());
+    // Undirected: the weakly connected components.
+    let weak: &[&[&str]] = &[&["a", "b", "c", "d", "e"], &["f", "g", "h"]];
+    assert_eq!(scc_by_name(&db, "{orientation: 'UNDIRECTED'}"), named_components(&ids, weak, false));
+    assert_eq!(scc(&db, "{orientation: 'UNDIRECTED', relationshipTypes: 'M'}"), wcc_ref(&nodes, &rels, &["M"]));
+
+    // Inside a transaction, the procedure sees its changes: h → f closes f, g, h.
+    let q = "CALL algo.scc({consecutiveIds: true}) YIELD node, componentId RETURN count(DISTINCT componentId)";
+    let mut tx = db.begin().unwrap();
+    tx.execute("MATCH (h {name: 'h'}), (f {name: 'f'}) CREATE (h)-[:L]->(f)").unwrap();
+    assert_eq!(tx.execute(q).unwrap().rows, [[ResultValue::Int(2)]]);
+    tx.rollback();
+    assert_eq!(rows(&db, q), [[ResultValue::Int(3)]]);
+}
+
+/// A path and a cycle of a million nodes: no recursion, so no stack overflow.
+#[test]
+fn scc_of_a_long_path() {
+    const N: usize = 1_000_000;
+    let mut g = MemoryGraph::new();
+    g.begin().unwrap();
+    let ids: Vec<NodeId> = (0..N).map(|_| g.create_node(&[], BTreeMap::new()).unwrap()).collect();
+    for w in ids.windows(2) {
+        g.create_relationship(w[0], w[1], "P", BTreeMap::new()).unwrap();
+    }
+    g.create_relationship(ids[N - 1], ids[0], "C", BTreeMap::new()).unwrap();
+    g.commit().unwrap();
+    let db = Database::with_store(g);
+    let q = |cfg: &str| {
+        let q = format!(
+            "CALL algo.scc({cfg}) YIELD componentId RETURN count(*), count(DISTINCT componentId), max(componentId)"
+        );
+        rows(&db, &q).remove(0).iter().map(int).collect::<Vec<_>>()
+    };
+    let (n, first, last) = (N as i64, ids[0].0 as i64, ids[N - 1].0 as i64);
+    // The path alone: a component per node.
+    assert_eq!(q("{relationshipTypes: 'P'}"), [n, n, last]);
+    // With the relationship back to the start: one component, the first node's.
+    assert_eq!(q("{orientation: 'REVERSE'}"), [n, 1, first]);
+    assert_eq!(q("{relationshipTypes: 'P', orientation: 'UNDIRECTED', consecutiveIds: true}"), [n, 1, 0]);
+}
+
+/// `algo.scc` gives the same components on any number of CPU threads.
+#[test]
+fn scc_is_the_same_on_any_number_of_threads() {
+    let mut g = MemoryGraph::new();
+    let mut state = 0x3c6e_f372_fe94_f82bu64;
+    g.begin().unwrap();
+    let ids: Vec<NodeId> = (0..3_000).map(|_| g.create_node(&[], BTreeMap::new()).unwrap()).collect();
+    for k in 0..4_500 {
+        // Mostly forward inside blocks of 30 nodes, some back, so there are components of
+        // many sizes; some self-loops and parallel relationships.
+        let mut uniform = || splitmix64(&mut state) as usize % ids.len();
+        let a = uniform();
+        let b = match k % 20 {
+            0 => a,
+            1 => uniform(),
+            2..=5 => a / 30 * 30 + uniform() % 30,
+            _ => (a + 1 + uniform() % 3).min(ids.len() - 1),
+        };
+        let t = ["A", "B"][k % 2];
+        g.create_relationship(ids[a], ids[b], t, BTreeMap::new()).unwrap();
+        if k % 15 == 0 {
+            g.create_relationship(ids[a], ids[b], t, BTreeMap::new()).unwrap();
+        }
+    }
+    g.commit().unwrap();
+    let db = Database::with_store(g);
+    let (nodes, rels) = edges(&db);
+    for (types, cfg) in [(vec![], ""), (vec!["B"], "{relationshipTypes: 'B', orientation: 'REVERSE'}")] {
+        let want = scc_ref(&nodes, &rels, &types);
+        let sizes = want.values().fold(BTreeMap::<i64, usize>::new(), |mut m, c| {
+            *m.entry(*c).or_default() += 1;
+            m
+        });
+        let distinct: BTreeSet<usize> = sizes.values().copied().collect();
+        assert!(distinct.len() > 3 && sizes.len() > 100, "{cfg}: sizes {distinct:?}");
+        for threads in [1, 2, 3, 8] {
+            db.set_kernels(Arc::new(CpuKernels::with_threads(threads)));
+            assert!(scc(&db, cfg) == want, "{cfg}: {threads} threads");
         }
     }
 }

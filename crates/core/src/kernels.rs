@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use crate::rng::SplitMix64;
 use crate::store::VectorSimilarity;
-use crate::{Csr, Direction, Error, GraphStore, RelId, Result, UndirectedGraph, Value};
+use crate::{Csr, CsrAdjacency, Direction, Error, GraphStore, RelId, Result, UndirectedGraph, Value};
 
 // ---------------------------------------------------------------------------------------
 // Bit sets and three-valued masks
@@ -847,6 +847,11 @@ pub trait Kernels: Send + Sync {
     /// least `k` neighbours. A node without neighbours has 0.
     fn k_core(&self, graph: &UndirectedGraph) -> Vec<u32>;
 
+    /// Strongly connected components over the relationships of `types`, followed in `dir`:
+    /// per node, the smallest node index in its component. `Outgoing` and `Incoming` give
+    /// the same components; `Both` gives the weakly connected ones, as [`Kernels::wcc`].
+    fn scc(&self, csr: &Csr, types: &[u32], dir: Direction) -> Vec<u32>;
+
     /// Per row of `rows`: the dot product with `query` (cosine; `query` of unit length) or
     /// the squared distance to it (euclidean). Approximate within
     /// [`VectorScores::error_bound`]; callers needing exact scores re-score the rows near
@@ -1427,6 +1432,76 @@ impl Kernels for CpuKernels {
         }
         degree
     }
+
+    fn scc(&self, csr: &Csr, types: &[u32], dir: Direction) -> Vec<u32> {
+        // Tarjan's algorithm with an explicit call stack, so a long path cannot overflow the
+        // thread's stack. A node's neighbours are its lists in `lists`, read in turn.
+        const UNSEEN: u32 = u32::MAX;
+        let n = csr.node_count();
+        let (out, inc) = layouts(dir);
+        let lists: Vec<&CsrAdjacency> = types
+            .iter()
+            .flat_map(|&t| {
+                [out.then(|| csr.adjacency(t, Direction::Outgoing)), inc.then(|| csr.adjacency(t, Direction::Incoming))]
+            })
+            .flatten()
+            .collect();
+        // `order[v]`: when `v` was reached; `low[v]`: the earliest node on `stack` reached
+        // from `v`'s subtree; `comp[v]`: set once `v`'s component is complete.
+        let (mut order, mut low, mut comp) = (vec![UNSEEN; n], vec![0u32; n], vec![UNSEEN; n]);
+        let mut stack: Vec<u32> = Vec::new();
+        // Per node being visited: the node, the list it is reading and the position there.
+        let mut calls: Vec<(u32, u32, u32)> = Vec::new();
+        let mut next = 0u32;
+        for root in 0..n as u32 {
+            if order[root as usize] != UNSEEN {
+                continue;
+            }
+            (order[root as usize], low[root as usize]) = (next, next);
+            next += 1;
+            stack.push(root);
+            calls.push((root, 0, 0));
+            while let Some(&(v, mut list, mut at)) = calls.last() {
+                let mut child = None;
+                while child.is_none() && (list as usize) < lists.len() {
+                    let nb = lists[list as usize].neighbors(v);
+                    let Some(&w) = nb.get(at as usize) else {
+                        (list, at) = (list + 1, 0);
+                        continue;
+                    };
+                    at += 1;
+                    if order[w as usize] == UNSEEN {
+                        child = Some(w);
+                    } else if comp[w as usize] == UNSEEN {
+                        // On the stack: in the component being built.
+                        low[v as usize] = low[v as usize].min(order[w as usize]);
+                    }
+                }
+                *calls.last_mut().unwrap() = (v, list, at);
+                if let Some(w) = child {
+                    (order[w as usize], low[w as usize]) = (next, next);
+                    next += 1;
+                    stack.push(w);
+                    calls.push((w, 0, 0));
+                    continue;
+                }
+                calls.pop();
+                if low[v as usize] == order[v as usize] {
+                    // `v` and the nodes above it on the stack make a component.
+                    let start = stack.iter().rposition(|&x| x == v).unwrap();
+                    let smallest = *stack[start..].iter().min().unwrap();
+                    for &x in &stack[start..] {
+                        comp[x as usize] = smallest;
+                    }
+                    stack.truncate(start);
+                }
+                if let Some(&(u, _, _)) = calls.last() {
+                    low[u as usize] = low[u as usize].min(low[v as usize]);
+                }
+            }
+        }
+        comp
+    }
 }
 
 /// The number of neighbours of node `i` in `graph`, a self-loop not counted.
@@ -1785,6 +1860,9 @@ mod tests {
                 out.push((format!("k1_coloring {names:?}, seed {seed}"), wide(cpu.k1_coloring(&view, seed))));
             }
             out.push((format!("k_core {names:?}"), wide(cpu.k_core(&view))));
+            for dir in [Direction::Outgoing, Direction::Incoming, Direction::Both] {
+                out.push((format!("scc {dir:?} {names:?}"), wide(cpu.scc(csr, &types, dir))));
+            }
         }
         out
     }
@@ -1831,6 +1909,34 @@ mod tests {
                     let up = view.neighbors(i).iter().filter(|&&j| j != i && core[j as usize] >= c).count();
                     assert!(up >= c as usize, "node {i}: core {c}, {up} neighbours as high");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn scc_is_mutual_reachability() {
+        let mut rng = SplitMix64::new(0x5CC);
+        for (nodes, rels) in [(0, 0), (1, 3), (40, 60), (200, 300), (300, 1_500)] {
+            let g = random_graph(&mut rng, nodes, rels);
+            let csr = Csr::build(&g).unwrap();
+            for names in [&[][..], &["A", "C"]] {
+                let types = csr.type_ids(&names.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+                let cpu = CpuKernels::new();
+                let n = csr.node_count();
+                let reach: Vec<Vec<u32>> =
+                    (0..n as u32).map(|i| cpu.bfs(&csr, &[i], Direction::Outgoing, &types, u32::MAX - 1)).collect();
+                // The smallest node that reaches node `i` and that `i` reaches.
+                let want: Vec<u32> = (0..n)
+                    .map(|i| (0..n).find(|&j| reach[i][j] != u32::MAX && reach[j][i] != u32::MAX).unwrap() as u32)
+                    .collect();
+                let what = format!("{nodes} nodes, {rels} relationships of {names:?}");
+                if nodes >= 200 {
+                    let joined = want.iter().enumerate().filter(|&(i, &c)| c as usize != i).count();
+                    assert!(joined > 0 && joined + 1 < n, "{what}: {joined} nodes in a component they do not lead");
+                }
+                assert!(cpu.scc(&csr, &types, Direction::Outgoing) == want, "{what}");
+                assert!(cpu.scc(&csr, &types, Direction::Incoming) == want, "{what}, reversed");
+                assert!(cpu.scc(&csr, &types, Direction::Both) == cpu.wcc(&csr, &types), "{what}, undirected");
             }
         }
     }

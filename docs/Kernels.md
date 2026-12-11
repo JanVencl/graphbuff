@@ -68,6 +68,7 @@ the call; a null value counts as left out.
 |---|---|---|
 | `algo.pageRank(config)` | `node, score` | `maxIterations` (20), `dampingFactor` (0.85), `tolerance` (1e-7); Neo4j GDS formula |
 | `algo.wcc(config)` | `node, componentId` | weakly connected components; the id of the smallest node in each, or with `consecutiveIds` (false) 0, 1, 2, … in that order |
+| `algo.scc(config)` | `node, componentId` | strongly connected components; ids as `algo.wcc`, `consecutiveIds` (false); `orientation`, below |
 | `algo.triangleCount(config)` | `node, triangleCount` | as an undirected simple graph |
 | `algo.localClusteringCoefficient(config)` | `node, localClusteringCoefficient` | `2T / (d(d-1))` as an undirected simple graph; 0 where `d < 2`, below |
 | `algo.k1coloring(config)` | `node, color` | distance-1 colouring as an undirected simple graph: colours 0, 1, 2, … that no two neighbours share; `randomSeed` (0), below |
@@ -87,6 +88,22 @@ the highest degree. Nodes with more neighbours (a self-loop does not count) come
 then those with a higher draw from a generator seeded with `randomSeed` (any integer; one
 draw per node in id order), then those with a smaller id. The same graph and seed give the
 same colouring; another seed can give another one. A node without neighbours has colour 0.
+
+`algo.scc` yields each node's strongly connected component:
+
+* Two nodes are in the same component when each reaches the other over relationships of
+  the chosen types, followed in their direction. Every node is in exactly one component;
+  a node on no cycle (a self-loop does not count) is a component of its own.
+* `componentId` is the smallest node id in the component, as for `algo.wcc`, or with
+  `consecutiveIds: true` 0, 1, 2, … in the order of those smallest ids.
+* `orientation`: `'NATURAL'` (the default) and `'REVERSE'` give the same components;
+  `'UNDIRECTED'` gives the weakly connected components, the same as `algo.wcc`.
+* Tarjan's algorithm with an explicit stack, linear in nodes and relationships; a path of
+  millions of nodes does not overflow the thread's stack. The partition is unique and the
+  ids follow from it, so the result does not depend on the number of threads; it runs on
+  the CPU with the GPU backend too.
+* Names and columns follow Neo4j GDS's `gds.scc.stream`, with `node` for `nodeId`; GDS
+  numbers its components another way.
 
 `algo.kcore` yields each node's core value, an integer:
 
@@ -193,12 +210,13 @@ cargo run --release -p graphbuff-server --features gpu   # with gpu = true in [q
 `gpu = true` in `[queries]` of the server's config file puts every database on the GPU backend; in code,
 `DatabaseManager::set_kernels(graphbuff::gpu_kernels()?)` or `Database::set_kernels`.
 `EXPLAIN` then shows `(wgpu; …)`. Walk counts (multi-hop aggregates, `walk` / `propagate`),
-BFS, connected components, triangle counts and, on devices with 64-bit floats, PageRank
-run on the GPU, with the CPU's results exactly (PageRank bit for bit). Filters, aggregates,
-Top-N, expansions, colouring, core values, modularity and conductance stay on the CPU, as
-do kernels reading fewer than 262,144 relationships (`WgpuKernels::with_min_work`) and any
-the device cannot hold; after a device error the backend runs everything on the CPU. On a
-Radeon RX 5700 XT against 4 CPU threads, 13 million relationships
+BFS, weakly connected components, triangle counts and, on devices with 64-bit floats,
+PageRank run on the GPU, with the CPU's results exactly (PageRank bit for bit). Filters,
+aggregates, Top-N, expansions, strongly connected components, colouring, core values,
+modularity and conductance stay on the CPU, as do kernels reading fewer than 262,144
+relationships (`WgpuKernels::with_min_work`) and any the device cannot hold; after a device
+error the backend runs everything on the CPU. On a Radeon RX 5700 XT against 4 CPU threads,
+13 million relationships
 (`cargo run --release -p graphbuff --features gpu --example gpubench`):
 three-hop walk counts 180 → 19 ms, BFS 510 → 21 ms, PageRank (20 iterations)
 1,293 → 557 ms, Cypher's two-hop `count(*)` 154 → 31 ms.

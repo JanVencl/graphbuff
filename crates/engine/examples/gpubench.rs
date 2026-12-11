@@ -100,6 +100,7 @@ fn main() -> Result<()> {
         ("2-hop sum(c.id), any direction", "MATCH (a)-[:FOLLOWS]-()-[]-(c) RETURN sum(c.id)"),
         ("algo.pageRank (20 iterations)", "CALL algo.pageRank() YIELD score RETURN max(score)"),
         ("algo.wcc", "CALL algo.wcc() YIELD componentId RETURN count(DISTINCT componentId)"),
+        ("algo.scc", "CALL algo.scc() YIELD componentId RETURN count(DISTINCT componentId)"),
         ("algo.triangleCount", "CALL algo.triangleCount() YIELD triangleCount RETURN sum(triangleCount) / 3"),
         (
             "algo.localClusteringCoefficient",
