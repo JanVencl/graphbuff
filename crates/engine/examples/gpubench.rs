@@ -101,6 +101,7 @@ fn main() -> Result<()> {
         ("algo.pageRank (20 iterations)", "CALL algo.pageRank() YIELD score RETURN max(score)"),
         ("algo.wcc", "CALL algo.wcc() YIELD componentId RETURN count(DISTINCT componentId)"),
         ("algo.scc", "CALL algo.scc() YIELD componentId RETURN count(DISTINCT componentId)"),
+        ("algo.labelPropagation", "CALL algo.labelPropagation() YIELD communityId RETURN count(DISTINCT communityId)"),
         ("algo.triangleCount", "CALL algo.triangleCount() YIELD triangleCount RETURN sum(triangleCount) / 3"),
         (
             "algo.localClusteringCoefficient",

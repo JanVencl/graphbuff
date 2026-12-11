@@ -9,8 +9,9 @@
 //!   on the CPU).
 //! * On [`CpuKernels`]: expand, filter, select, aggregates and Top-N (one pass over host
 //!   data, where the copy would cost as much as the pass), [`Kernels::k1_coloring`],
-//!   [`Kernels::k_core`], [`Kernels::scc`], kernels below [`WgpuKernels::with_min_work`]
-//!   relationships, and anything the device cannot hold.
+//!   [`Kernels::k_core`], [`Kernels::scc`], [`Kernels::label_propagation_step`], kernels
+//!   below [`WgpuKernels::with_min_work`] relationships, and anything the device cannot
+//!   hold.
 //! * A device error (out of memory, lost device) turns the backend off; everything runs on
 //!   the CPU from then on.
 //! * The CSR adjacency is copied to the GPU once per export ([`Csr::id`]), one layout (type
@@ -357,6 +358,10 @@ impl Kernels for WgpuKernels {
 
     fn scc(&self, csr: &Csr, types: &[u32], dir: Direction) -> Vec<u32> {
         self.cpu.scc(csr, types, dir)
+    }
+
+    fn label_propagation_step(&self, graph: &UndirectedGraph, classes: &[Vec<u32>], labels: &mut [u32]) -> usize {
+        self.cpu.label_propagation_step(graph, classes, labels)
     }
 }
 

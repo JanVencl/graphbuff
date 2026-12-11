@@ -396,6 +396,99 @@ fn check_coloring(what: &str, nodes: &[i64], rels: &Rels, types: &[&str], color:
     k
 }
 
+/// Label propagation as `algo.labelPropagation` runs it, over `rels` (by id) of `types`
+/// (empty = all), each weighing its weight (1 without one, or without `weighted`):
+///
+/// * every node starts with its own label, or with that of the smallest node with the same
+///   seed in `seeds` (node id → seed; a negative one or none: its own);
+/// * an iteration takes the colours of `coloring_ref` with seed 0 in order, and the nodes of
+///   a colour all at once take the label most of their neighbours' weight votes for (each
+///   pair's weights added by relationship id, a label's votes by neighbour id; self-loops
+///   and pairs of weight 0 do not vote), on a tie their own if tied, else the smallest;
+/// * it stops after an iteration that changes nothing, or after `max`.
+///
+/// Returns node id → community id, the smallest node id with its label.
+fn label_propagation_ref(
+    nodes: &[i64],
+    rels: &WeightedRels,
+    types: &[&str],
+    weighted: bool,
+    seeds: &BTreeMap<i64, i64>,
+    max: usize,
+) -> BTreeMap<i64, i64> {
+    let plain: Vec<(i64, i64, String)> = rels.iter().map(|(a, b, t, _)| (*a, *b, t.clone())).collect();
+    let color = coloring_ref(nodes, &plain, types, 0);
+    let mut by_color: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for (n, c) in &color {
+        by_color.entry(*c).or_default().push(*n);
+    }
+    let mut adj: BTreeMap<i64, BTreeMap<i64, f64>> = nodes.iter().map(|n| (*n, BTreeMap::new())).collect();
+    for (a, b, t, w) in rels {
+        if a != b && (types.is_empty() || types.contains(&t.as_str())) {
+            let w = if weighted { w.unwrap_or(1.0) } else { 1.0 };
+            *adj.get_mut(a).unwrap().entry(*b).or_default() += w;
+            *adj.get_mut(b).unwrap().entry(*a).or_default() += w;
+        }
+    }
+    let mut first: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut label: BTreeMap<i64, i64> = BTreeMap::new();
+    for &n in nodes {
+        let start = match seeds.get(&n) {
+            Some(&seed) if seed >= 0 => *first.entry(seed).or_insert(n),
+            _ => n,
+        };
+        label.insert(n, start);
+    }
+    for _ in 0..max {
+        let mut changed = false;
+        for class in by_color.values() {
+            let mut moves = Vec::new();
+            for n in class {
+                let mut votes: BTreeMap<i64, f64> = BTreeMap::new();
+                for (m, w) in &adj[n] {
+                    if *w > 0.0 {
+                        *votes.entry(label[m]).or_default() += w;
+                    }
+                }
+                let most = votes.values().copied().fold(0.0, f64::max);
+                let own = label[n];
+                let new = if votes.is_empty() || votes.get(&own) == Some(&most) {
+                    own
+                } else {
+                    *votes.iter().find(|(_, v)| **v == most).unwrap().0
+                };
+                if new != own {
+                    moves.push((*n, new));
+                }
+            }
+            changed |= !moves.is_empty();
+            label.extend(moves);
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut smallest: BTreeMap<i64, i64> = BTreeMap::new();
+    for (n, l) in &label {
+        smallest.entry(*l).or_insert(*n);
+    }
+    label.iter().map(|(n, l)| (*n, smallest[l])).collect()
+}
+
+/// node id → community id, from `algo.labelPropagation(cfg)`.
+fn lpa<S: GraphStore>(db: &Database<S>, cfg: &str) -> BTreeMap<i64, i64> {
+    per_node_int(db, &format!("CALL algo.labelPropagation({cfg})"), "communityId")
+}
+
+/// Community id → its node ids, ascending.
+fn members(community: &BTreeMap<i64, i64>) -> BTreeMap<i64, Vec<i64>> {
+    let mut out: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for (n, c) in community {
+        out.entry(*c).or_default().push(*n);
+    }
+    out
+}
+
 fn check<S: GraphStore>(db: &Database<S>) {
     gpu_backend(db);
     load(db);
@@ -528,7 +621,69 @@ fn check<S: GraphStore>(db: &Database<S>) {
     check_k1coloring(db, &nodes, &rels);
     check_node_labels(db, &nodes, &rels);
     check_consecutive_ids(db);
+    check_label_propagation(db);
     check_quality(db);
+}
+
+/// `algo.labelPropagation` against the reference: weights whole, fractional, 0 and missing;
+/// seeds, some negative or null; relationship types, labelled subgraphs and
+/// `maxIterations`. `orientation` changes nothing.
+fn check_label_propagation<S: GraphStore>(db: &Database<S>) {
+    rows(db, "MATCH ()-[r]->() WHERE id(r) % 4 <> 0 SET r.strength = toFloat(id(r) % 9) / 4.0");
+    rows(db, "MATCH ()-[r]->() WHERE id(r) % 3 <> 0 SET r.count = id(r) % 5");
+    rows(db, "MATCH (n:N) WHERE n.id % 5 = 0 SET n.seed = n.id % 3");
+    rows(db, "MATCH (n:N) WHERE n.id % 35 = 10 SET n.seed = -1 - n.id % 2");
+    rows(db, "MATCH (n:N) WHERE n.id % 7 = 5 SET n.seed = null");
+    let labels = labels(db);
+    let seeds = int_property(db, "seed");
+    assert!(seeds.values().any(|s| *s < 0) && seeds.values().filter(|s| **s == 2).count() > 5, "{seeds:?}");
+    let none = BTreeMap::new();
+    type Case<'a> = (Vec<&'a str>, Vec<&'a str>, Option<&'a str>, bool, usize, &'a str);
+    let cases: [Case; 10] = [
+        (vec![], vec![], None, false, 10, ""),
+        (vec![], vec![], None, false, 10, "{orientation: 'REVERSE', maxIterations: 10}"),
+        (vec![], vec![], Some("count"), false, 10, "{relationshipWeightProperty: 'count'}"),
+        (vec![], vec![], Some("strength"), false, 10, "{relationshipWeightProperty: 'strength'}"),
+        (
+            vec![],
+            vec!["A"],
+            Some("strength"),
+            true,
+            10,
+            "{relationshipTypes: 'A', relationshipWeightProperty: 'strength', seedProperty: 'seed'}",
+        ),
+        (vec![], vec!["B"], None, false, 10, "{relationshipTypes: ['B'], relationshipWeightProperty: null}"),
+        (vec![], vec![], None, true, 2, "{seedProperty: 'seed', maxIterations: 2, orientation: 'UNDIRECTED'}"),
+        (vec!["X"], vec![], None, false, 10, "{nodeLabels: 'X'}"),
+        (
+            vec!["X", "Y"],
+            vec!["A"],
+            Some("count"),
+            true,
+            1,
+            "{nodeLabels: ['Y', 'X'], relationshipTypes: 'A', relationshipWeightProperty: 'count', \
+             seedProperty: 'seed', maxIterations: 1}",
+        ),
+        (vec!["Missing"], vec![], None, false, 10, "{nodeLabels: 'Missing'}"),
+    ];
+    for (want, types, weight, seeded, max, cfg) in cases {
+        let keep: BTreeSet<i64> =
+            labels.iter().filter(|(_, l)| want.is_empty() || l.iter().any(|l| want.contains(&l.as_str()))).map(|(n, _)| *n).collect();
+        let nodes: Vec<i64> = keep.iter().copied().collect();
+        let rels: Vec<_> =
+            weighted_edges(db, weight.unwrap_or("count")).into_iter().filter(|r| keep.contains(&r.0) && keep.contains(&r.1)).collect();
+        let reference = label_propagation_ref(&nodes, &rels, &types, weight.is_some(), if seeded { &seeds } else { &none }, max);
+        let got = lpa(db, cfg);
+        assert_eq!(got, reference, "{cfg}");
+        if want.is_empty() && types.is_empty() && !seeded {
+            let groups = members(&got);
+            let joined = groups.values().filter(|m| m.len() > 2).count();
+            assert!(joined > 4 && groups.len() > joined, "{cfg}: {} communities, {joined} of three or more", groups.len());
+        }
+    }
+    // Weights change the result here, and so do seeds.
+    assert_ne!(lpa(db, ""), lpa(db, "{relationshipWeightProperty: 'strength'}"));
+    assert_ne!(lpa(db, ""), lpa(db, "{seedProperty: 'seed'}"));
 }
 
 /// `algo.k1coloring`: the reference colouring of the chosen types with the chosen seed, the
@@ -637,9 +792,9 @@ fn check_node_labels<S: GraphStore>(db: &Database<S>, nodes: &[i64], rels: &Rels
 /// Relationships with a weight: start id, end id, type, weight (`None`: no value).
 type WeightedRels = [(i64, i64, String, Option<f64>)];
 
-/// Relationships with their property `key` as weight, from Cypher.
+/// Relationships with their property `key` as weight, by id, from Cypher.
 fn weighted_edges<S: GraphStore>(db: &Database<S>, key: &str) -> Vec<(i64, i64, String, Option<f64>)> {
-    rows(db, &format!("MATCH (a)-[r]->(b) RETURN id(a), id(b), type(r), r.{key}"))
+    rows(db, &format!("MATCH (a)-[r]->(b) RETURN id(a), id(b), type(r), r.{key} ORDER BY id(r)"))
         .iter()
         .map(|r| {
             let ResultValue::String(t) = &r[2] else { panic!() };
@@ -826,12 +981,12 @@ fn check_quality<S: GraphStore>(db: &Database<S>) {
 
 /// `consecutiveIds`: 0, 1, 2, … in the order of each component's smallest node id.
 fn check_consecutive_ids<S: GraphStore>(db: &Database<S>) {
-    for name in ["algo.wcc", "algo.scc"] {
+    for (name, field) in [("algo.wcc", "componentId"), ("algo.scc", "componentId"), ("algo.labelPropagation", "communityId")] {
         let cfgs = ["relationshipTypes: 'B'", "nodeLabels: ['X', 'Y'], relationshipTypes: 'A'", "orientation: 'REVERSE'"];
         for cfg in cfgs {
-            let plain = per_node_int(db, &format!("CALL {name}({{{cfg}}})"), "componentId");
-            let off = per_node_int(db, &format!("CALL {name}({{{cfg}, consecutiveIds: false}})"), "componentId");
-            let on = per_node_int(db, &format!("CALL {name}({{{cfg}, consecutiveIds: true}})"), "componentId");
+            let plain = per_node_int(db, &format!("CALL {name}({{{cfg}}})"), field);
+            let off = per_node_int(db, &format!("CALL {name}({{{cfg}, consecutiveIds: false}})"), field);
+            let on = per_node_int(db, &format!("CALL {name}({{{cfg}, consecutiveIds: true}})"), field);
             assert_eq!(off, plain, "{name} {cfg}");
             let smallest: Vec<i64> = plain.values().copied().collect::<BTreeSet<_>>().into_iter().collect();
             assert!(smallest.len() > 4, "{name} {cfg}: {} components", smallest.len());
@@ -869,6 +1024,7 @@ fn composes_errors_and_transactions() {
                 "algo.conductance",
                 "algo.k1coloring",
                 "algo.kcore",
+                "algo.labelPropagation",
                 "algo.localClusteringCoefficient",
                 "algo.modularity",
                 "algo.pageRank",
@@ -944,6 +1100,32 @@ fn composes_errors_and_transactions() {
         ("CALL algo.scc({nodeLabels: 1})", "algo.scc: `nodeLabels` must be a string or a list of strings, not INTEGER"),
         ("CALL algo.scc({relationshipTypes: ['L', 2]})", "algo.scc: `relationshipTypes` holds INTEGER, not a string"),
         ("CALL algo.scc(true)", "algo.scc: the configuration must be a map, not BOOLEAN"),
+        (
+            "CALL algo.labelPropagation({minCommunitySize: 2})",
+            "algo.labelPropagation: unknown setting `minCommunitySize` (known: nodeLabels, relationshipTypes, \
+             orientation, relationshipWeightProperty, seedProperty, maxIterations, consecutiveIds)",
+        ),
+        ("CALL algo.labelPropagation({nodeWeightProperty: 'w'})", "unknown setting `nodeWeightProperty`"),
+        ("CALL algo.labelPropagation({randomSeed: 1})", "unknown setting `randomSeed`"),
+        ("CALL algo.labelPropagation({communityProperty: 'n'})", "unknown setting `communityProperty`"),
+        ("CALL algo.labelPropagation({maxIterations: 0})", "algo.labelPropagation: `maxIterations` must be at least 1, not 0"),
+        ("CALL algo.labelPropagation({maxIterations: -3})", "`maxIterations` must be at least 1, not -3"),
+        ("CALL algo.labelPropagation({maxIterations: 2.5})", "algo.labelPropagation: `maxIterations` must be an integer, not FLOAT"),
+        ("CALL algo.labelPropagation({maxIterations: '5'})", "`maxIterations` must be an integer, not STRING"),
+        ("CALL algo.labelPropagation({seedProperty: 1})", "algo.labelPropagation: `seedProperty` must be a string, not INTEGER"),
+        ("CALL algo.labelPropagation({relationshipWeightProperty: ['w']})", "`relationshipWeightProperty` must be a string, not LIST"),
+        ("CALL algo.labelPropagation({consecutiveIds: 'no'})", "algo.labelPropagation: `consecutiveIds` must be a boolean, not STRING"),
+        ("CALL algo.labelPropagation({orientation: 'SIDEWAYS'})", "orientation must be"),
+        (
+            "CALL algo.labelPropagation({nodeLabels: 1})",
+            "algo.labelPropagation: `nodeLabels` must be a string or a list of strings, not INTEGER",
+        ),
+        ("CALL algo.labelPropagation({relationshipTypes: ['L', 2]})", "`relationshipTypes` holds INTEGER, not a string"),
+        ("CALL algo.labelPropagation(3)", "algo.labelPropagation: the configuration must be a map, not INTEGER"),
+        (
+            "CALL algo.labelPropagation({seedProperty: 'n'})",
+            "algo.labelPropagation: a seed must be an integer, but `n` of node",
+        ),
     ] {
         let e = db.execute(q).unwrap_err();
         assert!(e.to_string().contains(msg), "{q}: {e}");
@@ -972,7 +1154,14 @@ fn composes_errors_and_transactions() {
     let strong =
         "CALL algo.scc({consecutiveIds: true}) YIELD node, componentId RETURN node.n + componentId ORDER BY node.n";
     assert_eq!(tx.execute(strong).unwrap().rows, named(&["a0", "b0", "c0", "d1", "e2", "f3"]));
+    // Label propagation: the cycle a, b, c with d, and e with f.
+    let communities = "CALL algo.labelPropagation({consecutiveIds: true}) YIELD node, communityId \
+                       RETURN node.n + communityId ORDER BY node.n";
+    assert_eq!(tx.execute(communities).unwrap().rows, named(&["a0", "b0", "c0", "d0", "e1", "f1"]));
+    let r = tx.execute("CALL algo.labelPropagation({nodeLabels: 'Q'}) YIELD node, communityId RETURN node.n, communityId = id(node)");
+    assert_eq!(r.unwrap().rows, [[ResultValue::String("f".into()), ResultValue::Bool(true)]]);
     tx.rollback();
+    assert_eq!(rows(&db, communities), named(&["a0", "b0", "c0", "d0"]));
     assert_eq!(rows(&db, strong), named(&["a0", "b0", "c0", "d1"]));
     assert_eq!(rows(&db, &cores("")), named(&["a2", "b2", "c2", "d1"]));
     assert_eq!(rows(&db, colours)[0], [ResultValue::Int(4), ResultValue::Int(2)]);
@@ -992,6 +1181,7 @@ fn composes_errors_and_transactions() {
         "CALL algo.k1coloring()",
         "CALL algo.kcore()",
         "CALL algo.scc()",
+        "CALL algo.labelPropagation()",
         "CALL algo.modularity({communityProperty: 'n'})",
         "CALL algo.conductance({communityProperty: 'n'})",
     ] {
@@ -1978,6 +2168,274 @@ fn scc_is_the_same_on_any_number_of_threads() {
         for threads in [1, 2, 3, 8] {
             db.set_kernels(Arc::new(CpuKernels::with_threads(threads)));
             assert!(scc(&db, cfg) == want, "{cfg}: {threads} threads");
+        }
+    }
+}
+
+/// `algo.labelPropagation` with every relationship of `types` (empty = all) weighing its
+/// `weight` property, or 1 without `weighted`, against the reference; with seeds from
+/// node property `seed` if `seeded`. Returns the result.
+fn lpa_checked<S: GraphStore>(
+    db: &Database<S>,
+    cfg: &str,
+    types: &[&str],
+    weighted: bool,
+    seeded: bool,
+    max: usize,
+) -> BTreeMap<i64, i64> {
+    let (nodes, _) = edges(db);
+    let seeds = if seeded { int_property(db, "seed") } else { BTreeMap::new() };
+    let want = label_propagation_ref(&nodes, &weighted_edges(db, "weight"), types, weighted, &seeds, max);
+    let got = lpa(db, cfg);
+    assert_eq!(got, want, "{cfg}");
+    got
+}
+
+/// Rings of r cliques of s nodes, each clique joined to the next by one relationship: each
+/// clique in one community, of better modularity than every node alone, and for these
+/// sizes one community per clique. Two cliques joined by one relationship, separate
+/// components, nodes without relationships and nodes with only self-loops.
+#[test]
+fn label_propagation_known_answers() {
+    let apart = [(3, 5), (3, 6), (4, 5), (4, 7), (6, 4), (8, 7), (12, 4), (30, 6)];
+    let sizes = (3..=6).flat_map(|r| (4..=7).map(move |s| (r, s)));
+    for (r, s) in sizes.chain(apart) {
+        let db = Database::in_memory();
+        rows(&db, &format!("UNWIND range(0, {}) AS i CREATE (:V {{i: i, clique: i / {s}}})", r * s - 1));
+        rows(&db, "MATCH (a:V), (b:V) WHERE a.clique = b.clique AND a.i < b.i CREATE (a)-[:IN]->(b)");
+        rows(
+            &db,
+            &format!("MATCH (a:V), (b:V) WHERE a.i % {s} = {s} - 1 AND b.i = (a.i + 1) % {} CREATE (a)-[:NEXT]->(b)", r * s),
+        );
+        let what = format!("{r} cliques of {s}");
+        let got = lpa_checked(&db, "", &[], false, false, 10);
+        let cliques = members(&int_property(&db, "clique"));
+        for m in cliques.values() {
+            assert!(m.iter().all(|n| got[n] == got[&m[0]]), "{what}: clique {m:?} split");
+        }
+        if apart.contains(&(r, s)) {
+            assert_eq!(members(&got).len(), r as usize, "{what}");
+        }
+        rows(&db, "CALL algo.labelPropagation() YIELD node, communityId SET node.community = communityId");
+        let total = |key: &str| {
+            let q = format!("CALL algo.modularity({{communityProperty: '{key}'}}) YIELD modularity RETURN sum(modularity)");
+            float(&rows(&db, &q)[0][0])
+        };
+        let (found, alone) = (total("community"), total("i"));
+        assert!(found > 0.0 && found > alone, "{what}: modularity {found}, every node alone {alone}");
+    }
+
+    // Two cliques of five joined by one relationship, a triangle, a path, a star and nodes
+    // without relationships or with only self-loops, each a component.
+    let db = Database::in_memory();
+    rows(&db, "UNWIND range(0, 29) AS i CREATE (:V {i: i})");
+    let link = |cond: &str| rows(&db, &format!("MATCH (a:V), (b:V) WHERE {cond} CREATE (a)-[:E]->(b)"));
+    link("a.i < b.i AND (b.i < 5 OR (a.i >= 5 AND b.i < 10))");
+    link("a.i = 4 AND b.i = 5");
+    link("a.i >= 10 AND a.i < b.i AND b.i < 13");
+    link("a.i >= 13 AND a.i < 17 AND b.i = a.i + 1");
+    link("a.i = 18 AND b.i > 18 AND b.i < 24");
+    link("a.i >= 27 AND b.i = a.i");
+    rows(&db, "MATCH (v:V {i: 28}) CREATE (v)-[:E]->(v)");
+    let ids: BTreeMap<i64, i64> = rows(&db, "MATCH (v:V) RETURN v.i, id(v)").iter().map(|r| (int(&r[0]), int(&r[1]))).collect();
+    let (nodes, rels) = edges(&db);
+    for loops in [false, true] {
+        if loops {
+            rows(&db, "MATCH (v:V) WHERE v.i % 4 = 1 CREATE (v)-[:E]->(v)");
+        }
+        let got = lpa_checked(&db, "", &[], false, false, 10);
+        let by_i = |c: &BTreeMap<i64, i64>| -> Vec<Vec<i64>> {
+            let back: BTreeMap<i64, i64> = ids.iter().map(|(i, n)| (*n, *i)).collect();
+            members(c).into_values().map(|m| m.iter().map(|n| back[n]).collect()).collect()
+        };
+        let groups = by_i(&got);
+        let what = if loops { "with more self-loops" } else { "" };
+        assert!(groups.contains(&(0..5).collect()) && groups.contains(&(5..10).collect()), "{what}: {groups:?}");
+        assert!(groups.contains(&vec![10, 11, 12]) && groups.contains(&(18..24).collect()), "{what}: {groups:?}");
+        for i in 24..30 {
+            assert!(groups.contains(&vec![i]), "{what}: {i} not alone in {groups:?}");
+        }
+        // No community spans two components.
+        let component = wcc_ref(&nodes, &rels, &[]);
+        for m in members(&got).values() {
+            assert!(m.iter().all(|n| component[n] == component[&m[0]]), "{what}: {m:?} spans components");
+        }
+        let others = groups.iter().filter(|g| !g.iter().any(|i| (13..17).contains(i))).count();
+        assert_eq!(others, 2 + 1 + 1 + 6, "{what}: {groups:?}");
+    }
+    assert!(lpa(&Database::in_memory(), "").is_empty());
+}
+
+/// Zachary's karate club: the reference's communities, with positive modularity; one
+/// iteration gives other ones.
+#[test]
+fn label_propagation_of_the_karate_club() {
+    let db = Database::in_memory();
+    load_karate(&db);
+    let got = lpa_checked(&db, "", &[], false, false, 10);
+    let groups = members(&got);
+    assert!(groups.len() > 1 && groups.len() < 10, "{groups:?}");
+    rows(&db, "CALL algo.labelPropagation() YIELD node, communityId SET node.community = communityId");
+    let q = "CALL algo.modularity({communityProperty: 'community'}) YIELD modularity RETURN sum(modularity)";
+    let modularity = float(&rows(&db, q)[0][0]);
+    eprintln!("karate club: {} communities, modularity {modularity:.4}", groups.len());
+    assert!(modularity > 0.0, "{modularity}");
+    let once = lpa_checked(&db, "{maxIterations: 1}", &[], false, false, 1);
+    assert_ne!(once, got);
+    for max in [2, 3, 50] {
+        lpa_checked(&db, &format!("{{maxIterations: {max}}}"), &[], false, false, max);
+    }
+    let consecutive = lpa(&db, "{consecutiveIds: true}");
+    let smallest: Vec<i64> = groups.keys().copied().collect();
+    assert_eq!(consecutive, got.iter().map(|(n, c)| (*n, smallest.binary_search(c).unwrap() as i64)).collect());
+}
+
+/// Weights, seeds, `maxIterations`, `consecutiveIds`, `nodeLabels` and
+/// `relationshipTypes` on a small graph, and the errors they give.
+#[test]
+fn label_propagation_settings() {
+    let db = Database::in_memory();
+    // Triangles a, b, c and d, e, f, which `side` seeds apart. x is tied to b and c by
+    // weight 1 each, and to d, e and f by 0.5 each; y to a by weight 0. g and h have no
+    // relationships; i is a Q.
+    rows(
+        &db,
+        "CREATE (a:P {name: 'a', side: 1}), (b:P {name: 'b', side: 1}), (c:P {name: 'c', side: 1}), \
+         (d:P {name: 'd', side: 2}), (e:P {name: 'e', side: 2}), (f:P {name: 'f', side: 2}), \
+         (x:P {name: 'x'}), (y:P {name: 'y'}), (g:P {name: 'g'}), (h:P {name: 'h'}), (i:Q {name: 'i'}), \
+         (a)-[:T]->(b), (b)-[:T]->(c), (c)-[:T]->(a), (d)-[:T]->(e), (e)-[:T]->(f), (f)-[:T]->(d), \
+         (x)-[:L]->(b), (x)-[:L {weight: 1}]->(c), (d)-[:L {weight: 0.5}]->(x), (x)-[:L {weight: 0.5}]->(e), \
+         (f)-[:L {weight: 0.5}]->(x), (y)-[:L {weight: 0}]->(a), (i)-[:T]->(f)",
+    );
+    rows(&db, "MATCH (n) SET n.seed = n.side");
+    let ids = ids_by_name(&db);
+    let names = |c: &BTreeMap<i64, i64>| -> Vec<Vec<String>> {
+        let back: BTreeMap<i64, String> = ids.iter().map(|(n, i)| (*i, n.clone())).collect();
+        let mut out: Vec<Vec<String>> = members(c).into_values().map(|m| m.iter().map(|n| back[n].clone()).collect()).collect();
+        for m in &mut out {
+            m.sort();
+        }
+        out.sort();
+        out
+    };
+    let want = |groups: &[&str]| -> Vec<Vec<String>> {
+        let mut out: Vec<Vec<String>> = groups.iter().map(|g| g.split(' ').map(String::from).collect()).collect();
+        out.sort();
+        out
+    };
+    let plain = lpa_checked(&db, "", &[], false, false, 10);
+    assert!(names(&plain).contains(&vec!["g".to_string()]) && names(&plain).contains(&vec!["h".to_string()]));
+    lpa_checked(&db, "{relationshipWeightProperty: 'weight'}", &[], true, false, 10);
+    // With the triangles seeded apart: unweighted, x goes with d, e and f (3 votes to 2);
+    // weighted, with b and c (2 to 1.5). y follows a only unweighted.
+    let sides = lpa_checked(&db, "{seedProperty: 'side'}", &[], false, true, 10);
+    assert_eq!(names(&sides), want(&["a b c y", "d e f i x", "g", "h"]));
+    let cfg = "{seedProperty: 'side', relationshipWeightProperty: 'weight'}";
+    let weighted = lpa_checked(&db, cfg, &[], true, true, 10);
+    assert_eq!(names(&weighted), want(&["a b c x", "d e f i", "g", "h", "y"]));
+    // Types: without L, x and y are alone.
+    let t = lpa_checked(&db, "{relationshipTypes: 'T', seedProperty: 'side'}", &["T"], false, true, 10);
+    assert_eq!(names(&t), want(&["a b c", "d e f i", "g", "h", "x", "y"]));
+    lpa_checked(&db, "{relationshipTypes: ['L'], relationshipWeightProperty: 'weight'}", &["L"], true, false, 10);
+    lpa_checked(&db, "{relationshipTypes: ['L', 'T', 'L'], orientation: 'REVERSE'}", &["L", "T"], false, false, 10);
+    // Labels: without i, and i alone.
+    let p = lpa(&db, "{nodeLabels: 'P', seedProperty: 'side', relationshipWeightProperty: 'weight'}");
+    assert_eq!(names(&p), want(&["a b c x", "d e f", "g", "h", "y"]));
+    let q = lpa(&db, "{nodeLabels: ['Q'], consecutiveIds: true}");
+    assert_eq!(q, BTreeMap::from([(ids["i"], 0)]));
+    assert_eq!(lpa(&db, "{nodeLabels: ['Q', 'P']}"), plain);
+    assert!(lpa(&db, "{nodeLabels: 'Missing'}").is_empty());
+    // consecutiveIds: 0, 1, 2, … in the order of the smallest ids.
+    let smallest: Vec<i64> = members(&weighted).into_keys().collect();
+    let consecutive = lpa(&db, &with_setting(cfg, "consecutiveIds: true"));
+    assert_eq!(consecutive, weighted.iter().map(|(n, c)| (*n, smallest.binary_search(c).unwrap() as i64)).collect());
+
+    // Seeds: one seed joins the triangles, x and i, and g with h though they have no
+    // relationships. A missing, null or negative seed leaves a node to itself: y, whose
+    // relationship weighs 0.
+    rows(&db, "MATCH (n) WHERE n.name IN ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] SET n.seed = 7");
+    rows(&db, "MATCH (n {name: 'y'}) SET n.seed = -7");
+    rows(&db, "MATCH (n {name: 'x'}) SET n.seed = null");
+    let cfg = "{seedProperty: 'seed', relationshipWeightProperty: 'weight'}";
+    let seeded = lpa_checked(&db, cfg, &[], true, true, 10);
+    assert_eq!(names(&seeded), want(&["a b c d e f g h i x", "y"]));
+    assert_eq!(seeded[&ids["g"]], ids["a"], "the smallest node id, not the seed");
+    rows(&db, "MATCH (n) WHERE n.name IN ['g', 'h'] SET n.seed = 3");
+    rows(&db, "MATCH (n) WHERE n.name IN ['d', 'e', 'f'] SET n.seed = 0");
+    let seeded = lpa_checked(&db, cfg, &[], true, true, 10);
+    assert_eq!(names(&seeded), want(&["a b c x", "d e f i", "g h", "y"]));
+    lpa_checked(&db, "{seedProperty: 'seed', maxIterations: 1}", &[], false, true, 1);
+    assert_eq!(lpa(&db, "{seedProperty: 'missing'}"), plain);
+    for (q, msg) in [
+        ("MATCH (n {name: 'h'}) SET n.seed = 1.5", "a seed must be an integer, but `seed` of node {h} is FLOAT"),
+        ("MATCH (n {name: 'h'}) SET n.seed = 'one'", "a seed must be an integer, but `seed` of node {h} is STRING"),
+        ("MATCH (n {name: 'h'}) SET n.seed = [1]", "a seed must be an integer, but `seed` of node {h} is LIST"),
+    ] {
+        rows(&db, q);
+        let e = db.execute("CALL algo.labelPropagation({seedProperty: 'seed'})").unwrap_err();
+        let msg = format!("algo.labelPropagation: {}", msg.replace("{h}", &ids["h"].to_string()));
+        assert!(e.to_string().contains(&msg), "{q}: {e}");
+        // Outside the subgraph, the value is not read.
+        assert!(db.execute("CALL algo.labelPropagation({seedProperty: 'seed', nodeLabels: 'Q'})").is_ok(), "{q}");
+    }
+    rows(&db, "MATCH (n {name: 'h'}) SET n.seed = 3");
+    // Bad weights.
+    for (value, what) in [("-1", "-1"), ("'heavy'", "STRING")] {
+        rows(&db, &format!("MATCH (:P {{name: 'x'}})-[r]->(:P {{name: 'e'}}) SET r.weight = {value}"));
+        let e = db.execute("CALL algo.labelPropagation({relationshipWeightProperty: 'weight'})").unwrap_err();
+        assert!(matches!(e, Error::Type(_)), "{e}");
+        let msg = "algo.labelPropagation: a relationship weight must be a finite number of at least 0, but `weight`";
+        assert!(e.to_string().contains(msg) && e.to_string().ends_with(what), "{e}");
+    }
+}
+
+/// `algo.labelPropagation` gives the same communities on any number of CPU threads, on a
+/// graph large enough for its colour classes to be split over them.
+#[test]
+fn label_propagation_is_the_same_on_any_number_of_threads() {
+    let mut g = MemoryGraph::new();
+    let mut state = 0xa54f_f53a_5f1d_36f1u64;
+    g.begin().unwrap();
+    let ids: Vec<NodeId> = (0..40_000).map(|_| g.create_node(&[], BTreeMap::new()).unwrap()).collect();
+    for k in 0..120_000 {
+        // Mostly inside blocks of 20 nodes, some across; some self-loops, some parallel or
+        // two-way relationships; weights whole and fractional, some missing.
+        let mut uniform = || splitmix64(&mut state) as usize % ids.len();
+        let a = uniform();
+        let b = match k % 20 {
+            0 => a,
+            1 | 2 => uniform(),
+            _ => a / 20 * 20 + uniform() % 20,
+        };
+        let w = match k % 4 {
+            0 => None,
+            1 => Some(graphbuff::Value::Int((k % 7) as i64)),
+            _ => Some(graphbuff::Value::Float((k % 13) as f64 / 3.0)),
+        };
+        let props: BTreeMap<String, graphbuff::Value> = w.map(|w| ("weight".to_string(), w)).into_iter().collect();
+        let t = ["A", "B"][k % 2];
+        g.create_relationship(ids[a], ids[b], t, props.clone()).unwrap();
+        if k % 10 == 0 {
+            g.create_relationship(ids[b], ids[a], t, props).unwrap();
+        }
+    }
+    g.commit().unwrap();
+    let db = Database::with_store(g);
+    let (nodes, _) = edges(&db);
+    let rels = weighted_edges(&db, "weight");
+    let none = BTreeMap::new();
+    for (types, weighted, cfg) in [
+        (vec![], false, ""),
+        (vec![], true, "{relationshipWeightProperty: 'weight'}"),
+        (vec!["B"], true, "{relationshipTypes: 'B', relationshipWeightProperty: 'weight'}"),
+    ] {
+        let want = label_propagation_ref(&nodes, &rels, &types, weighted, &none, 10);
+        let groups = members(&want);
+        let large = groups.values().filter(|m| m.len() > 5).count();
+        assert!(groups.len() > 1_000 && large > 500, "{cfg}: {} communities, {large} of more than 5", groups.len());
+        for threads in [1, 2, 3, 8] {
+            db.set_kernels(Arc::new(CpuKernels::with_threads(threads)));
+            assert!(lpa(&db, cfg) == want, "{cfg}: {threads} threads");
         }
     }
 }

@@ -73,6 +73,7 @@ the call; a null value counts as left out.
 | `algo.localClusteringCoefficient(config)` | `node, localClusteringCoefficient` | `2T / (d(d-1))` as an undirected simple graph; 0 where `d < 2`, below |
 | `algo.k1coloring(config)` | `node, color` | distance-1 colouring as an undirected simple graph: colours 0, 1, 2, … that no two neighbours share; `randomSeed` (0), below |
 | `algo.kcore(config)` | `node, coreValue` | core value as an undirected simple graph: the largest `k` with the node in the k-core, below |
+| `algo.labelPropagation(config)` | `node, communityId` | label propagation communities as an undirected weighted graph; `relationshipWeightProperty` (none: weight 1), `seedProperty` (none), `maxIterations` (10), `consecutiveIds` (false), below |
 | `algo.modularity(config)` | `communityId, modularity` | each community's share of the modularity of the communities in `communityProperty` (required); `relationshipWeightProperty` (none: weight 1), below |
 | `algo.conductance(config)` | `community, conductance` | each community's conductance; `communityProperty` (required), `relationshipWeightProperty` (none: weight 1), below |
 | `algo.bfs(sourceNode, config)` | `node, depth` | from a node or a list (those outside `nodeLabels` left out); `maxDepth` (-1 = none); nearest first |
@@ -120,6 +121,41 @@ same colouring; another seed can give another one. A node without neighbours has
   or on the number of threads; it runs on the CPU with the GPU backend too.
 * Names and columns follow Neo4j GDS's `gds.kcore.stream`, with `node` for `nodeId`;
   GDS yields `coreValue` as a float, this procedure as an integer.
+
+`algo.labelPropagation` finds communities by label propagation, deterministically:
+
+* The graph is undirected: `orientation` is accepted and ignored, and parallel
+  relationships and the two directions between a pair add up. Each relationship weighs 1,
+  or with `relationshipWeightProperty` the value of that property (1 where it is missing
+  or `null`; a negative, infinite, NaN or non-numeric value fails the call). Self-loops
+  and pairs of weight 0 do not vote.
+* Start: every node has a label of its own. With `seedProperty`, nodes with the same
+  integer from 0 up start with one label. A node with a negative value, `null` or no value
+  starts alone; any other value fails the call, naming the node.
+* Update order: the graph is coloured once as `algo.k1coloring` does with `randomSeed` 0.
+  An iteration updates colour 0, then 1, 2, …; the nodes of one colour update together
+  from their neighbours' current labels. They are never neighbours, so the result does not
+  depend on the order within a colour or on the number of threads.
+* Update rule: a node takes the label with the largest summed weight among its
+  neighbours. On a tie it keeps its own label if that is among the tied ones, else takes
+  the smallest tied label (a label is that of the node it started at, or of the smallest
+  node with its seed). A node without votes keeps its label. Weights are added in a fixed
+  order, so the sums are the same on every run.
+* It stops after an iteration that changes no label, or after `maxIterations` (a positive
+  integer).
+* `communityId` is the smallest node id in the community, as for `algo.wcc`, or with
+  `consecutiveIds: true` 0, 1, 2, … in the order of those smallest ids. Seed values only
+  group the start; they are not ids.
+* In the first iteration most labels are distinct, so most votes tie and the smallest
+  label wins: it can cross a single relationship between two dense groups and merge them.
+  In a ring of three 4-cliques, for example, two of the cliques end in one community.
+  Seeds avoid this where the groups are known.
+* One kernel call per iteration, on the CPU with the GPU backend too; the call can be
+  cancelled or time out between iterations.
+* Names and columns follow Neo4j GDS's `gds.labelPropagation.stream`, with `node` for
+  `nodeId`. Unlike GDS: the update order is fixed rather than set by GDS's threads, so the
+  result is the same on every run; a seed value is not kept as the community id; and
+  `nodeWeightProperty` and `minCommunitySize` are not taken.
 
 `algo.triangleCount` and `algo.localClusteringCoefficient` count on the simple undirected
 graph of the chosen nodes and types: direction is ignored (`orientation` is accepted and
@@ -213,10 +249,10 @@ cargo run --release -p graphbuff-server --features gpu   # with gpu = true in [q
 BFS, weakly connected components, triangle counts and, on devices with 64-bit floats,
 PageRank run on the GPU, with the CPU's results exactly (PageRank bit for bit). Filters,
 aggregates, Top-N, expansions, strongly connected components, colouring, core values,
-modularity and conductance stay on the CPU, as do kernels reading fewer than 262,144
-relationships (`WgpuKernels::with_min_work`) and any the device cannot hold; after a device
-error the backend runs everything on the CPU. On a Radeon RX 5700 XT against 4 CPU threads,
-13 million relationships
+label propagation, modularity and conductance stay on the CPU, as do kernels reading fewer
+than 262,144 relationships (`WgpuKernels::with_min_work`) and any the device cannot hold;
+after a device error the backend runs everything on the CPU. On a Radeon RX 5700 XT
+against 4 CPU threads, 13 million relationships
 (`cargo run --release -p graphbuff --features gpu --example gpubench`):
 three-hop walk counts 180 → 19 ms, BFS 510 → 21 ms, PageRank (20 iterations)
 1,293 → 557 ms, Cypher's two-hop `count(*)` 154 → 31 ms.

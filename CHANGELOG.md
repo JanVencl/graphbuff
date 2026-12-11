@@ -63,6 +63,19 @@ the same notes.
   `Kernels::scc`, Tarjan's algorithm with an explicit stack (no recursion, so long paths
   do not overflow the stack), on the CPU with the GPU backend too. See
   [Graph algorithms](docs/Kernels.md#graph-algorithms).
+- `algo.labelPropagation` (`node, communityId`): communities by label propagation over
+  the undirected graph, weighted by `relationshipWeightProperty` or not. Every node starts
+  with a label of its own, or with `seedProperty` one per seed value. The graph is
+  coloured once as by `algo.k1coloring` (seed 0), and each iteration updates colour 0,
+  1, 2, … in turn, the nodes of one colour together: a node takes the label with the
+  largest summed weight among its neighbours, on a tie its own if tied, else the smallest.
+  It stops when an iteration changes nothing or after `maxIterations` (10). The result is
+  the same on every run and any number of threads. `communityId` is the smallest node id
+  in the community, or with `consecutiveIds: true` 0, 1, 2, … in that order; seed values
+  are not kept as ids, unlike Neo4j GDS. Takes `nodeLabels` and `relationshipTypes`. In
+  Rust: `Kernels::label_propagation_step`, one iteration over an `UndirectedGraph` and the
+  colour classes from `color_classes`, on the CPU with the GPU backend too. See
+  [Graph algorithms](docs/Kernels.md#graph-algorithms).
 
 ### Changed
 

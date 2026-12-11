@@ -26,6 +26,7 @@
 //!   `db.create.setRelationshipVectorProperty()`;
 //! * graph algorithms: `algo.pageRank`, `algo.wcc`, `algo.scc`, `algo.triangleCount`,
 //!   `algo.localClusteringCoefficient`, `algo.k1coloring`, `algo.kcore`, `algo.bfs`;
+//! * community detection: `algo.labelPropagation`;
 //! * community quality: `algo.modularity`, `algo.conductance`.
 //!
 //! ## Graph algorithms
@@ -39,8 +40,10 @@
 //!   * `relationshipTypes`: a type or a list; default all;
 //!   * `orientation`: `'NATURAL'`, `'REVERSE'` or `'UNDIRECTED'`;
 //!   * `maxIterations`, `dampingFactor`, `tolerance` (PageRank), `consecutiveIds` (WCC, SCC),
-//!     `randomSeed` (colouring), `maxDepth` (BFS), or `communityProperty` and
-//!     `relationshipWeightProperty` (modularity, conductance).
+//!     `randomSeed` (colouring), `maxDepth` (BFS), `communityProperty` and
+//!     `relationshipWeightProperty` (modularity, conductance), or
+//!     `relationshipWeightProperty`, `seedProperty`, `maxIterations` and `consecutiveIds`
+//!     (label propagation).
 //! * Each setting has a type and a default. A value of another type, or an unknown key,
 //!   fails the call; a null value counts as left out.
 //!
@@ -61,13 +64,13 @@
 //! ```
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use graphbuff_core::{
     Bits, Column, CommunityWeights, CpuKernels, Csr, Direction, Error, GraphStore, Kernels, NodeId, Num, RelWeights,
-    Result, UndirectedGraph, Value, label_mask,
+    Result, UndirectedGraph, Value, color_classes, label_mask,
 };
 
 /// The rows a procedure returns: one value per output field, in signature order.
@@ -856,28 +859,31 @@ fn community_weights(ctx: &ProcedureContext<'_>, name: &str, config: &Value) -> 
     };
     let csr = ctx.subgraph(&cfg.labels)?;
     ctx.check_interrupt()?;
-    let community = communities(ctx, name, &csr, key)?;
+    let community = node_groups(ctx, name, "community id", &csr, key)?;
     ctx.check_interrupt()?;
-    let weight = cfg.get("relationshipWeightProperty").as_str();
-    let view = ctx.undirected(&csr, &csr.type_ids(&cfg.types), weight).map_err(|e| match e {
-        Error::Type(m) => Error::Type(format!("{name}: {m}")),
-        e => e,
-    })?;
+    let view = weighted_view(ctx, name, &cfg, &csr)?;
     ctx.check_interrupt()?;
     let weights = CommunityWeights::build(&view, &community, &CpuKernels::new());
     ctx.check_interrupt()?;
     Ok(weights)
 }
 
-/// Per node index of `csr`, its community: its property `key`, an integer. A node without
-/// it, with `null` or with a negative integer is in none. Any other value fails.
-fn communities(ctx: &ProcedureContext<'_>, name: &str, csr: &Csr, key: &str) -> Result<Vec<Option<u64>>> {
+/// The undirected view of `csr` over the configured relationship types, weighted by
+/// `relationshipWeightProperty` or not; a bad weight's error names procedure `name`.
+fn weighted_view(ctx: &ProcedureContext<'_>, name: &str, cfg: &AlgoConfig, csr: &Csr) -> Result<Arc<UndirectedGraph>> {
+    let weight = cfg.get("relationshipWeightProperty").as_str();
+    ctx.undirected(csr, &csr.type_ids(&cfg.types), weight).map_err(|e| match e {
+        Error::Type(m) => Error::Type(format!("{name}: {m}")),
+        e => e,
+    })
+}
+
+/// Per node index of `csr`, its group (a community, a seed; `what` names one): its property
+/// `key`, an integer. A node without it, with `null` or with a negative integer is in none.
+/// Any other value fails.
+fn node_groups(ctx: &ProcedureContext<'_>, name: &str, what: &str, csr: &Csr, key: &str) -> Result<Vec<Option<u64>>> {
     let bad = |node: NodeId, v: &Value| {
-        Error::Type(format!(
-            "{name}: a community id must be an integer, but `{key}` of node {} is {}",
-            node.0,
-            v.type_name()
-        ))
+        Error::Type(format!("{name}: a {what} must be an integer, but `{key}` of node {} is {}", node.0, v.type_name()))
     };
     let column = match ctx.column(csr, key) {
         Ok(column) => column,
@@ -900,6 +906,52 @@ fn communities(ctx: &ProcedureContext<'_>, name: &str, csr: &Csr, key: &str) -> 
             Some(Num::Float(f)) => Err(bad(csr.node_id(i), &Value::Float(f))),
         })
         .collect()
+}
+
+fn algo_label_propagation(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
+    const NAME: &str = "algo.labelPropagation";
+    let cfg = AlgoConfig::parse(
+        NAME,
+        &args[0],
+        &[
+            ("relationshipWeightProperty", ProcedureType::String, Value::Null),
+            ("seedProperty", ProcedureType::String, Value::Null),
+            ("maxIterations", ProcedureType::Integer, Value::Int(10)),
+            ("consecutiveIds", ProcedureType::Boolean, Value::Bool(false)),
+        ],
+    )?;
+    let iterations = cfg.int("maxIterations");
+    if iterations < 1 {
+        return Err(Error::Semantic(format!("{NAME}: `maxIterations` must be at least 1, not {iterations}")));
+    }
+    let csr = ctx.subgraph(&cfg.labels)?;
+    ctx.check_interrupt()?;
+    // A label is a node index: every node starts with its own, or with that of the first
+    // node with the same seed.
+    let mut labels: Vec<u32> = (0..csr.node_count() as u32).collect();
+    if let Some(key) = cfg.get("seedProperty").as_str() {
+        let mut first: HashMap<u64, u32> = HashMap::new();
+        for (i, seed) in node_groups(ctx, NAME, "seed", &csr, key)?.into_iter().enumerate() {
+            if let Some(seed) = seed {
+                labels[i] = *first.entry(seed).or_insert(i as u32);
+            }
+        }
+        ctx.check_interrupt()?;
+    }
+    let view = weighted_view(ctx, NAME, &cfg, &csr)?;
+    ctx.check_interrupt()?;
+    let kernels = ctx.kernels();
+    let classes = color_classes(&kernels.k1_coloring(&view, 0));
+    ctx.check_interrupt()?;
+    for _ in 0..iterations {
+        let changed = kernels.label_propagation_step(&view, &classes, &mut labels);
+        ctx.check_interrupt()?;
+        if changed == 0 {
+            break;
+        }
+    }
+    let ids = community_ids(&csr, &labels, cfg.flag("consecutiveIds"));
+    Ok(per_node(&csr, |i| Value::Int(ids[i])))
 }
 
 fn algo_modularity(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
@@ -1207,6 +1259,20 @@ fn register_builtins(p: &mut Procedures) {
                  without neighbours. Config: nodeLabels, relationshipTypes.",
             ),
         algo_k_core,
+    );
+    add(
+        ProcedureSignature::new("algo.labelPropagation", NONE, ["node", "communityId"])
+            .optional("config", config())
+            .description(
+                "Label propagation communities, as an undirected weighted graph: every node starts with a \
+                 label of its own (or one per seed), then the colour classes of a distance-1 colouring take \
+                 in turn the label with the most relationship weight among their neighbours (on a tie their \
+                 own if tied, else the smallest), until nothing changes. communityId: the smallest node id in \
+                 the community, or with consecutiveIds 0, 1, 2, … in that order. Config: nodeLabels, \
+                 relationshipTypes, relationshipWeightProperty, seedProperty, maxIterations (10), \
+                 consecutiveIds (false).",
+            ),
+        algo_label_propagation,
     );
     add(
         ProcedureSignature::new("algo.modularity", NONE, ["communityId", "modularity"])
