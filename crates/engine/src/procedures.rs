@@ -24,7 +24,7 @@
 //! * `dbms.procedures()`, `dbms.components()`;
 //! * writing: `db.create.setNodeVectorProperty()`,
 //!   `db.create.setRelationshipVectorProperty()`;
-//! * graph algorithms: `algo.pageRank`, `algo.wcc`, `algo.triangleCount`,
+//! * graph algorithms: `algo.pageRank`, `algo.wcc`, `algo.scc`, `algo.triangleCount`,
 //!   `algo.localClusteringCoefficient`, `algo.k1coloring`, `algo.kcore`, `algo.bfs`;
 //! * community quality: `algo.modularity`, `algo.conductance`.
 //!
@@ -38,7 +38,7 @@
 //!     induced by the nodes with any of them ([`Csr::induced`], cached with the export);
 //!   * `relationshipTypes`: a type or a list; default all;
 //!   * `orientation`: `'NATURAL'`, `'REVERSE'` or `'UNDIRECTED'`;
-//!   * `maxIterations`, `dampingFactor`, `tolerance` (PageRank), `consecutiveIds` (WCC),
+//!   * `maxIterations`, `dampingFactor`, `tolerance` (PageRank), `consecutiveIds` (WCC, SCC),
 //!     `randomSeed` (colouring), `maxDepth` (BFS), or `communityProperty` and
 //!     `relationshipWeightProperty` (modularity, conductance).
 //! * Each setting has a type and a default. A value of another type, or an unknown key,
@@ -778,6 +778,17 @@ fn algo_wcc(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows>
     Ok(per_node(&csr, |i| Value::Int(ids[i])))
 }
 
+fn algo_scc(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
+    let consecutive = ("consecutiveIds", ProcedureType::Boolean, Value::Bool(false));
+    let cfg = AlgoConfig::parse("algo.scc", &args[0], &[consecutive])?;
+    let csr = ctx.subgraph(&cfg.labels)?;
+    ctx.check_interrupt()?;
+    let comp = ctx.kernels().scc(&csr, &csr.type_ids(&cfg.types), cfg.dir);
+    ctx.check_interrupt()?;
+    let ids = community_ids(&csr, &comp, cfg.flag("consecutiveIds"));
+    Ok(per_node(&csr, |i| Value::Int(ids[i])))
+}
+
 fn algo_triangles(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
     let cfg = AlgoConfig::parse("algo.triangleCount", &args[0], &[])?;
     let csr = ctx.subgraph(&cfg.labels)?;
@@ -1147,6 +1158,17 @@ fn register_builtins(p: &mut Procedures) {
                  consecutiveIds (false).",
             ),
         algo_wcc,
+    );
+    add(
+        ProcedureSignature::new("algo.scc", NONE, ["node", "componentId"])
+            .optional("config", config())
+            .description(
+                "Strongly connected components: per node, the id of the smallest node in its component, \
+                 or with consecutiveIds 0, 1, 2, … in that order. NATURAL and REVERSE give the same \
+                 components, UNDIRECTED the weakly connected ones. Config: nodeLabels, relationshipTypes, \
+                 orientation, consecutiveIds (false).",
+            ),
+        algo_scc,
     );
     add(
         ProcedureSignature::new("algo.triangleCount", NONE, ["node", "triangleCount"])

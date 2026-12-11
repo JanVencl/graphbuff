@@ -131,6 +131,9 @@ fn compare_graph_kernels(cpu: &CpuKernels, gpu: &WgpuKernels, csr: &Csr, rng: &m
         let view = UndirectedGraph::build(csr, &types, None, cpu);
         assert_eq!(cpu.k1_coloring(&view, 7), gpu.k1_coloring(&view, 7), "k1_coloring {types:?}");
         assert_eq!(cpu.k_core(&view), gpu.k_core(&view), "k_core {types:?}");
+        for dir in DIRS {
+            assert_eq!(cpu.scc(csr, &types, dir), gpu.scc(csr, &types, dir), "scc {dir:?} {types:?}");
+        }
     }
 }
 

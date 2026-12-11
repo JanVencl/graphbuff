@@ -54,6 +54,15 @@ the same notes.
   `nodeLabels` and `relationshipTypes`. In Rust: `Kernels::k_core` over an
   `UndirectedGraph`, by bucket peeling in linear time, on the CPU with the GPU backend
   too. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
+- `algo.scc` (`node, componentId`): strongly connected components of the directed graph
+  over the chosen relationship types, two nodes together when each reaches the other. A
+  node on no cycle is a component of its own. `componentId` is the smallest node id in the
+  component, or with `consecutiveIds: true` 0, 1, 2, … in that order, as for `algo.wcc`.
+  `orientation` `NATURAL` (default) and `REVERSE` give the same components, `UNDIRECTED`
+  the weakly connected ones. Takes `nodeLabels` and `relationshipTypes`. In Rust:
+  `Kernels::scc`, Tarjan's algorithm with an explicit stack (no recursion, so long paths
+  do not overflow the stack), on the CPU with the GPU backend too. See
+  [Graph algorithms](docs/Kernels.md#graph-algorithms).
 
 ### Changed
 
