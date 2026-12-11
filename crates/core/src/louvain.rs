@@ -53,6 +53,9 @@ pub struct Levels {
     pub levels: Vec<Vec<u32>>,
     /// Per level, the modularity of its communities at the settings' resolution.
     pub modularities: Vec<f64>,
+    /// Whether the run stopped at a level that merged nothing, rather than at
+    /// `max_levels`.
+    pub converged: bool,
 }
 
 impl Levels {
@@ -144,6 +147,7 @@ pub(crate) fn levels(
             out.modularities.push(modularity);
         }
         if !merged || level + 1 >= settings.max_levels {
+            out.converged = !merged;
             break;
         }
         // Per node of the next graph, the first of them in its local moving community.

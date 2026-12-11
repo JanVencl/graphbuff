@@ -307,7 +307,7 @@ impl Kernels for WgpuKernels {
         damping: f64,
         max_iterations: u32,
         tolerance: f64,
-    ) -> (Vec<f64>, u32) {
+    ) -> (Vec<f64>, u32, bool) {
         if self.gpu.page_rank.is_some()
             && self.on_gpu(pull_work(csr, dir.reverse(), types))
             && let Some(r) = self.ran(self.gpu.page_rank(csr, types, dir, damping, max_iterations, tolerance))
@@ -908,7 +908,7 @@ impl Gpu {
         damping: f64,
         max_iterations: u32,
         tolerance: f64,
-    ) -> Option<(Vec<f64>, u32)> {
+    ) -> Option<(Vec<f64>, u32, bool)> {
         let pipeline = self.page_rank.as_ref()?;
         let n = csr.node_count();
         let base = 1.0 - damping;
@@ -940,10 +940,10 @@ impl Gpu {
             let moved = next.iter().zip(&score).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
             score = next;
             if moved <= tolerance {
-                break;
+                return Some((score, iterations, true));
             }
         }
-        Some((score, iterations))
+        Some((score, iterations, false))
     }
 
     fn wcc(&self, csr: &Csr, types: &[u32]) -> Option<Vec<u32>> {

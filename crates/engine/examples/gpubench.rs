@@ -86,7 +86,7 @@ fn main() -> Result<()> {
     })?;
     row("WCC", &|k| Ok(format!("{:?}", k.wcc(&csr, &all).iter().sum::<u32>())))?;
     row("PageRank, 20 iterations", &|k| {
-        let (s, it) = k.page_rank(&csr, &all, Direction::Outgoing, 0.85, 20, 0.0);
+        let (s, it, _) = k.page_rank(&csr, &all, Direction::Outgoing, 0.85, 20, 0.0);
         Ok(format!("{it} {:x}", s.iter().fold(0u64, |h, x| h.rotate_left(5) ^ x.to_bits())))
     })?;
     row("triangles", &|k| Ok(k.triangles(&csr, &all).iter().sum::<u64>().to_string()))?;

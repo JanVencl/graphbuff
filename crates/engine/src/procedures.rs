@@ -27,7 +27,9 @@
 //! * graph algorithms: `algo.pageRank`, `algo.wcc`, `algo.scc`, `algo.triangleCount`,
 //!   `algo.localClusteringCoefficient`, `algo.k1coloring`, `algo.kcore`, `algo.bfs`;
 //! * community detection: `algo.labelPropagation`, `algo.louvain`, `algo.leiden`;
-//! * community quality: `algo.modularity`, `algo.conductance`.
+//! * community quality: `algo.modularity`, `algo.conductance`;
+//! * the `.stats` and writing `.write` forms of every graph algorithm above but `algo.bfs`
+//!   and the community quality ones, such as `algo.wcc.stats` and `algo.wcc.write`.
 //!
 //! ## Graph algorithms
 //!
@@ -47,6 +49,9 @@
 //!     `includeIntermediateCommunities` (Louvain), and `theta` and `randomSeed` (Leiden).
 //! * Each setting has a type and a default. A value of another type, or an unknown key,
 //!   fails the call; a null value counts as left out.
+//! * The per-node algorithms (all but `algo.bfs`, `algo.modularity` and `algo.conductance`)
+//!   also have a `.stats` form, one summary row, and a `.write` form, which sets node
+//!   property `writeProperty` and yields the summary.
 //!
 //! ```
 //! use graphbuff::{Database, ProcedureSignature, Value};
@@ -68,6 +73,10 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
+
+mod modes;
+
+use modes::{NodeAlgorithm, NodeOutput};
 
 use graphbuff_core::{
     Bits, Column, CommunityWeights, CpuKernels, Csr, Direction, Error, GraphStore, Kernels, LeidenSettings, Levels,
@@ -749,10 +758,10 @@ fn per_node(csr: &Csr, value: impl Fn(usize) -> Value) -> ProcedureRows {
     csr.nodes().iter().enumerate().map(|(i, n)| vec![Value::Node(*n), value(i)]).collect()
 }
 
-fn algo_page_rank(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
+fn algo_page_rank(ctx: &ProcedureContext<'_>, config: &Value) -> Result<NodeOutput> {
     let cfg = AlgoConfig::parse(
         "algo.pageRank",
-        &args[0],
+        config,
         &[
             ("maxIterations", ProcedureType::Integer, Value::Int(20)),
             ("dampingFactor", ProcedureType::Float, Value::Float(0.85)),
@@ -768,43 +777,69 @@ fn algo_page_rank(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<Procedur
     let csr = ctx.subgraph(&cfg.labels)?;
     ctx.check_interrupt()?;
     let types = csr.type_ids(&cfg.types);
-    let (scores, _) = ctx.kernels().page_rank(&csr, &types, cfg.dir, damping, iterations as u32, tolerance);
+    let (scores, ran, converged) = ctx.kernels().page_rank(&csr, &types, cfg.dir, damping, iterations as u32, tolerance);
     ctx.check_interrupt()?;
-    Ok(per_node(&csr, |i| Value::Float(scores[i])))
+    let rows = per_node(&csr, |i| Value::Float(scores[i]));
+    Ok(NodeOutput::new(rows, move || {
+        vec![Value::Int(i64::from(ran)), Value::Bool(converged), modes::value_distribution(&scores)]
+    }))
 }
 
-fn algo_wcc(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
-    let cfg = AlgoConfig::parse("algo.wcc", &args[0], &[("consecutiveIds", ProcedureType::Boolean, Value::Bool(false))])?;
+/// The output of a component or community algorithm: per node, its id (`ids`, by node
+/// index). The summary is the number of ids, the columns of `extra`, and the distribution
+/// of their sizes.
+fn components(csr: &Csr, ids: Vec<i64>, extra: Vec<Value>) -> NodeOutput {
+    let rows = per_node(csr, |i| Value::Int(ids[i]));
+    NodeOutput::new(rows, move || community_summary(&ids, extra, Vec::new()))
+}
+
+/// `count, before…, after…, distribution` for the community or component ids `ids`.
+fn community_summary(ids: &[i64], before: Vec<Value>, after: Vec<Value>) -> Vec<Value> {
+    let (count, distribution) = modes::size_distribution(ids);
+    let mut row = vec![count];
+    row.extend(before);
+    row.extend(after);
+    row.push(distribution);
+    row
+}
+
+fn algo_wcc(ctx: &ProcedureContext<'_>, config: &Value) -> Result<NodeOutput> {
+    let cfg = AlgoConfig::parse("algo.wcc", config, &[("consecutiveIds", ProcedureType::Boolean, Value::Bool(false))])?;
     let csr = ctx.subgraph(&cfg.labels)?;
     ctx.check_interrupt()?;
     let comp = ctx.kernels().wcc(&csr, &csr.type_ids(&cfg.types));
     ctx.check_interrupt()?;
     let ids = community_ids(&csr, &comp, cfg.flag("consecutiveIds"));
-    Ok(per_node(&csr, |i| Value::Int(ids[i])))
+    Ok(components(&csr, ids, Vec::new()))
 }
 
-fn algo_scc(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
+fn algo_scc(ctx: &ProcedureContext<'_>, config: &Value) -> Result<NodeOutput> {
     let consecutive = ("consecutiveIds", ProcedureType::Boolean, Value::Bool(false));
-    let cfg = AlgoConfig::parse("algo.scc", &args[0], &[consecutive])?;
+    let cfg = AlgoConfig::parse("algo.scc", config, &[consecutive])?;
     let csr = ctx.subgraph(&cfg.labels)?;
     ctx.check_interrupt()?;
     let comp = ctx.kernels().scc(&csr, &csr.type_ids(&cfg.types), cfg.dir);
     ctx.check_interrupt()?;
     let ids = community_ids(&csr, &comp, cfg.flag("consecutiveIds"));
-    Ok(per_node(&csr, |i| Value::Int(ids[i])))
+    Ok(components(&csr, ids, Vec::new()))
 }
 
-fn algo_triangles(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
-    let cfg = AlgoConfig::parse("algo.triangleCount", &args[0], &[])?;
+fn algo_triangles(ctx: &ProcedureContext<'_>, config: &Value) -> Result<NodeOutput> {
+    let cfg = AlgoConfig::parse("algo.triangleCount", config, &[])?;
     let csr = ctx.subgraph(&cfg.labels)?;
     ctx.check_interrupt()?;
     let t = ctx.kernels().triangles(&csr, &csr.type_ids(&cfg.types));
     ctx.check_interrupt()?;
-    Ok(per_node(&csr, |i| Value::Int(t[i] as i64)))
+    let rows = per_node(&csr, |i| Value::Int(t[i] as i64));
+    Ok(NodeOutput::new(rows, move || {
+        // Each triangle is counted at its three nodes.
+        let global = t.iter().sum::<u64>() / 3;
+        vec![Value::Int(global as i64), Value::Int(t.len() as i64)]
+    }))
 }
 
-fn algo_local_clustering(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
-    let cfg = AlgoConfig::parse("algo.localClusteringCoefficient", &args[0], &[])?;
+fn algo_local_clustering(ctx: &ProcedureContext<'_>, config: &Value) -> Result<NodeOutput> {
+    let cfg = AlgoConfig::parse("algo.localClusteringCoefficient", config, &[])?;
     let csr = ctx.subgraph(&cfg.labels)?;
     ctx.check_interrupt()?;
     let types = csr.type_ids(&cfg.types);
@@ -812,17 +847,26 @@ fn algo_local_clustering(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<P
     ctx.check_interrupt()?;
     let view = ctx.undirected(&csr, &types, None)?;
     ctx.check_interrupt()?;
-    Ok(per_node(&csr, |i| {
-        // Distinct neighbours in the simple graph: the view's row without a self-loop.
-        let row = view.neighbors(i as u32);
-        let d = (row.len() - usize::from(row.binary_search(&(i as u32)).is_ok())) as u64;
-        // Both integers are exact, so the quotient is rounded once.
-        Value::Float(if d < 2 { 0.0 } else { (2 * t[i]) as f64 / (d * (d - 1)) as f64 })
+    let coefficients: Vec<f64> = (0..csr.node_count())
+        .map(|i| {
+            // Distinct neighbours in the simple graph: the view's row without a self-loop.
+            let row = view.neighbors(i as u32);
+            let d = (row.len() - usize::from(row.binary_search(&(i as u32)).is_ok())) as u64;
+            // Both integers are exact, so the quotient is rounded once.
+            if d < 2 { 0.0 } else { (2 * t[i]) as f64 / (d * (d - 1)) as f64 }
+        })
+        .collect();
+    let rows = per_node(&csr, |i| Value::Float(coefficients[i]));
+    Ok(NodeOutput::new(rows, move || {
+        let mut sorted = coefficients;
+        sorted.sort_unstable_by(f64::total_cmp);
+        let average = if sorted.is_empty() { Value::Null } else { Value::Float(modes::mean(&sorted)) };
+        vec![average, Value::Int(sorted.len() as i64)]
     }))
 }
 
-fn algo_k1_coloring(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
-    let cfg = AlgoConfig::parse("algo.k1coloring", &args[0], &[("randomSeed", ProcedureType::Integer, Value::Int(0))])?;
+fn algo_k1_coloring(ctx: &ProcedureContext<'_>, config: &Value) -> Result<NodeOutput> {
+    let cfg = AlgoConfig::parse("algo.k1coloring", config, &[("randomSeed", ProcedureType::Integer, Value::Int(0))])?;
     let csr = ctx.subgraph(&cfg.labels)?;
     ctx.check_interrupt()?;
     let view = ctx.undirected(&csr, &csr.type_ids(&cfg.types), None)?;
@@ -830,18 +874,24 @@ fn algo_k1_coloring(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<Proced
     // Any integer is a seed: a negative one stands for its two's-complement bits.
     let color = ctx.kernels().k1_coloring(&view, cfg.int("randomSeed") as u64);
     ctx.check_interrupt()?;
-    Ok(per_node(&csr, |i| Value::Int(i64::from(color[i]))))
+    let rows = per_node(&csr, |i| Value::Int(i64::from(color[i])));
+    Ok(NodeOutput::new(rows, move || {
+        // Greedy colours are 0, 1, 2, … without gaps; the colouring is done in one pass.
+        let colors = color.iter().max().map_or(0, |&c| i64::from(c) + 1);
+        vec![Value::Int(color.len() as i64), Value::Int(colors), Value::Int(1), Value::Bool(true)]
+    }))
 }
 
-fn algo_k_core(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
-    let cfg = AlgoConfig::parse("algo.kcore", &args[0], &[])?;
+fn algo_k_core(ctx: &ProcedureContext<'_>, config: &Value) -> Result<NodeOutput> {
+    let cfg = AlgoConfig::parse("algo.kcore", config, &[])?;
     let csr = ctx.subgraph(&cfg.labels)?;
     ctx.check_interrupt()?;
     let view = ctx.undirected(&csr, &csr.type_ids(&cfg.types), None)?;
     ctx.check_interrupt()?;
     let core = ctx.kernels().k_core(&view);
     ctx.check_interrupt()?;
-    Ok(per_node(&csr, |i| Value::Int(i64::from(core[i]))))
+    let rows = per_node(&csr, |i| Value::Int(i64::from(core[i])));
+    Ok(NodeOutput::new(rows, move || vec![Value::Int(core.iter().max().map_or(0, |&k| i64::from(k)))]))
 }
 
 /// The communities `algo.modularity` and `algo.conductance` (`name`) score, with their
@@ -910,11 +960,11 @@ fn node_groups(ctx: &ProcedureContext<'_>, name: &str, what: &str, csr: &Csr, ke
         .collect()
 }
 
-fn algo_label_propagation(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
+fn algo_label_propagation(ctx: &ProcedureContext<'_>, config: &Value) -> Result<NodeOutput> {
     const NAME: &str = "algo.labelPropagation";
     let cfg = AlgoConfig::parse(
         NAME,
-        &args[0],
+        config,
         &[
             ("relationshipWeightProperty", ProcedureType::String, Value::Null),
             ("seedProperty", ProcedureType::String, Value::Null),
@@ -934,15 +984,18 @@ fn algo_label_propagation(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<
     let kernels = ctx.kernels();
     let classes = color_classes(&kernels.k1_coloring(&view, 0));
     ctx.check_interrupt()?;
-    for _ in 0..iterations {
+    let (mut ran, mut converged) = (0, false);
+    while ran < iterations {
         let changed = kernels.label_propagation_step(&view, &classes, &mut labels);
+        ran += 1;
         ctx.check_interrupt()?;
         if changed == 0 {
+            converged = true;
             break;
         }
     }
     let ids = community_ids(&csr, &labels, cfg.flag("consecutiveIds"));
-    Ok(per_node(&csr, |i| Value::Int(ids[i])))
+    Ok(components(&csr, ids, vec![Value::Int(ran), Value::Bool(converged)]))
 }
 
 /// Per node index of `csr`, the node index standing for its starting community: its own,
@@ -1008,14 +1061,17 @@ fn louvain_config(name: &str, arg: &Value, extra: &[Setting]) -> Result<(AlgoCon
 }
 
 /// Runs `algo.louvain` or `algo.leiden` (`name`) with `run` over the weighted view and the
-/// seeded start, and yields `node, communityId, intermediateCommunityIds`.
+/// seeded start: rows `node, communityId, intermediateCommunityIds`, writing
+/// `intermediateCommunityIds` if `intermediate`, else `communityId`. The summary is
+/// `communityCount, ranLevels, modularity, modularities`, then `nodeCount` if
+/// `node_count`, then `didConverge, communityDistribution`.
 fn level_rows(
     ctx: &ProcedureContext<'_>,
     name: &str,
     cfg: &AlgoConfig,
-    (intermediate, consecutive): (bool, bool),
+    (intermediate, consecutive, node_count): (bool, bool, bool),
     run: impl Fn(&dyn Kernels, &UndirectedGraph, &[u32]) -> Result<Levels>,
-) -> Result<ProcedureRows> {
+) -> Result<NodeOutput> {
     let csr = ctx.subgraph(&cfg.labels)?;
     ctx.check_interrupt()?;
     let start = seeded_start(ctx, name, cfg, &csr)?;
@@ -1025,7 +1081,7 @@ fn level_rows(
     let ids = community_ids(&csr, result.communities(), consecutive);
     let levels: Vec<Vec<i64>> =
         if intermediate { result.levels.iter().map(|l| community_ids(&csr, l, false)).collect() } else { Vec::new() };
-    Ok(csr
+    let rows = csr
         .nodes()
         .iter()
         .enumerate()
@@ -1033,22 +1089,34 @@ fn level_rows(
             let list = if intermediate { Value::list(levels.iter().map(|l| Value::Int(l[i])).collect()) } else { Value::Null };
             vec![Value::Node(*n), Value::Int(ids[i]), list]
         })
-        .collect())
+        .collect();
+    let summary = move || {
+        let mut before = vec![
+            Value::Int(result.levels.len() as i64),
+            Value::Float(result.modularity()),
+            Value::list(result.modularities.iter().map(|&q| Value::Float(q)).collect()),
+        ];
+        if node_count {
+            before.push(Value::Int(ids.len() as i64));
+        }
+        community_summary(&ids, before, vec![Value::Bool(result.converged)])
+    };
+    Ok(NodeOutput { rows, write: if intermediate { 2 } else { 1 }, summary: Box::new(summary) })
 }
 
-fn algo_louvain(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
+fn algo_louvain(ctx: &ProcedureContext<'_>, config: &Value) -> Result<NodeOutput> {
     const NAME: &str = "algo.louvain";
-    let (cfg, settings, intermediate, consecutive) = louvain_config(NAME, &args[0], &[])?;
-    level_rows(ctx, NAME, &cfg, (intermediate, consecutive), |kernels, view, start| {
+    let (cfg, settings, intermediate, consecutive) = louvain_config(NAME, config, &[])?;
+    level_rows(ctx, NAME, &cfg, (intermediate, consecutive, false), |kernels, view, start| {
         louvain(kernels, view, start, &settings, &|| ctx.check_interrupt())
     })
 }
 
-fn algo_leiden(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
+fn algo_leiden(ctx: &ProcedureContext<'_>, config: &Value) -> Result<NodeOutput> {
     const NAME: &str = "algo.leiden";
     let extra =
         [("theta", ProcedureType::Float, Value::Float(0.01)), ("randomSeed", ProcedureType::Integer, Value::Int(0))];
-    let (cfg, louvain, intermediate, consecutive) = louvain_config(NAME, &args[0], &extra)?;
+    let (cfg, louvain, intermediate, consecutive) = louvain_config(NAME, config, &extra)?;
     let (theta, seed) = (cfg.float("theta"), cfg.int("randomSeed"));
     if !(theta.is_finite() && theta > 0.0) {
         return Err(Error::Semantic(format!("{NAME}: `theta` must be a finite number above 0, not {theta}")));
@@ -1057,7 +1125,7 @@ fn algo_leiden(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRo
         return Err(Error::Semantic(format!("{NAME}: `randomSeed` must be at least 0, not {seed}")));
     }
     let settings = LeidenSettings { louvain, theta, random_seed: seed as u64 };
-    level_rows(ctx, NAME, &cfg, (intermediate, consecutive), |kernels, view, start| {
+    level_rows(ctx, NAME, &cfg, (intermediate, consecutive, true), |kernels, view, start| {
         leiden(kernels, view, start, &settings, &|| ctx.check_interrupt())
     })
 }
@@ -1301,120 +1369,6 @@ fn register_builtins(p: &mut Procedures) {
     );
     let config = || Value::map(BTreeMap::new());
     add(
-        ProcedureSignature::new("algo.pageRank", NONE, ["node", "score"])
-            .optional("config", config())
-            .description(
-                "PageRank of every node (Neo4j GDS formula). Config: nodeLabels, relationshipTypes, \
-                 orientation, maxIterations (20), dampingFactor (0.85), tolerance (1e-7).",
-            ),
-        algo_page_rank,
-    );
-    add(
-        ProcedureSignature::new("algo.wcc", NONE, ["node", "componentId"])
-            .optional("config", config())
-            .description(
-                "Weakly connected components: per node, the id of the smallest node in its component, \
-                 or with consecutiveIds 0, 1, 2, … in that order. Config: nodeLabels, relationshipTypes, \
-                 consecutiveIds (false).",
-            ),
-        algo_wcc,
-    );
-    add(
-        ProcedureSignature::new("algo.scc", NONE, ["node", "componentId"])
-            .optional("config", config())
-            .description(
-                "Strongly connected components: per node, the id of the smallest node in its component, \
-                 or with consecutiveIds 0, 1, 2, … in that order. NATURAL and REVERSE give the same \
-                 components, UNDIRECTED the weakly connected ones. Config: nodeLabels, relationshipTypes, \
-                 orientation, consecutiveIds (false).",
-            ),
-        algo_scc,
-    );
-    add(
-        ProcedureSignature::new("algo.triangleCount", NONE, ["node", "triangleCount"])
-            .optional("config", config())
-            .description(
-                "Triangles through each node, as an undirected simple graph. Config: nodeLabels, \
-                 relationshipTypes.",
-            ),
-        algo_triangles,
-    );
-    add(
-        ProcedureSignature::new("algo.localClusteringCoefficient", NONE, ["node", "localClusteringCoefficient"])
-            .optional("config", config())
-            .description(
-                "Local clustering coefficient of each node, as an undirected simple graph: 2T / (d(d-1)), T the \
-                 triangles through it and d its neighbours; 0 if d < 2. Config: nodeLabels, relationshipTypes.",
-            ),
-        algo_local_clustering,
-    );
-    add(
-        ProcedureSignature::new("algo.k1coloring", NONE, ["node", "color"])
-            .optional("config", config())
-            .description(
-                "Distance-1 colouring, as an undirected simple graph: per node, a colour 0, 1, 2, … that no \
-                 neighbour has. Nodes take the smallest free colour by degree, highest first, ties broken by a \
-                 random draw, then by node id. Config: nodeLabels, relationshipTypes, randomSeed (0).",
-            ),
-        algo_k1_coloring,
-    );
-    add(
-        ProcedureSignature::new("algo.kcore", NONE, ["node", "coreValue"])
-            .optional("config", config())
-            .description(
-                "Core value of each node, as an undirected simple graph: the largest k such that the node is in \
-                 the k-core, the largest subgraph in which every node has at least k neighbours; 0 for a node \
-                 without neighbours. Config: nodeLabels, relationshipTypes.",
-            ),
-        algo_k_core,
-    );
-    add(
-        ProcedureSignature::new("algo.labelPropagation", NONE, ["node", "communityId"])
-            .optional("config", config())
-            .description(
-                "Label propagation communities, as an undirected weighted graph: every node starts with a \
-                 label of its own (or one per seed), then the colour classes of a distance-1 colouring take \
-                 in turn the label with the most relationship weight among their neighbours (on a tie their \
-                 own if tied, else the smallest), until nothing changes. communityId: the smallest node id in \
-                 the community, or with consecutiveIds 0, 1, 2, … in that order. Config: nodeLabels, \
-                 relationshipTypes, relationshipWeightProperty, seedProperty, maxIterations (10), \
-                 consecutiveIds (false).",
-            ),
-        algo_label_propagation,
-    );
-    add(
-        ProcedureSignature::new("algo.louvain", NONE, ["node", "communityId", "intermediateCommunityIds"])
-            .optional("config", config())
-            .description(
-                "Louvain communities, as an undirected weighted graph: every node starts alone (or with the \
-                 nodes of its seed); nodes in node-id order join the neighbouring community of largest \
-                 modularity gain (on a tie the smallest) while a pass gains at least tolerance, then the \
-                 communities become the nodes of the next level, until a level merges nothing. communityId: \
-                 the smallest node id in the community, or with consecutiveIds 0, 1, 2, … in that order; \
-                 intermediateCommunityIds: the communityId after each level, or null. Config: nodeLabels, \
-                 relationshipTypes, relationshipWeightProperty, seedProperty, maxLevels (10), maxIterations \
-                 (10), tolerance (0.0001), gamma (1.0), includeIntermediateCommunities (false), \
-                 consecutiveIds (false).",
-            ),
-        algo_louvain,
-    );
-    add(
-        ProcedureSignature::new("algo.leiden", NONE, ["node", "communityId", "intermediateCommunityIds"])
-            .optional("config", config())
-            .description(
-                "Leiden communities, as an undirected weighted graph: each level moves nodes as algo.louvain \
-                 does, then splits each community into refined ones (nodes in node-id order, while alone and \
-                 well connected, join a well-connected refined community of their community with gain at \
-                 least 0, drawn with probability exp(gain / theta)), then the refined communities become the \
-                 nodes of the next level, starting together by community, until a level merges nothing. \
-                 Every community is connected. communityId and intermediateCommunityIds as for algo.louvain. \
-                 Config: nodeLabels, relationshipTypes, relationshipWeightProperty, seedProperty, maxLevels \
-                 (10), maxIterations (10), tolerance (0.0001), gamma (1.0), theta (0.01), randomSeed (0), \
-                 includeIntermediateCommunities (false), consecutiveIds (false).",
-            ),
-        algo_leiden,
-    );
-    add(
         ProcedureSignature::new("algo.modularity", NONE, ["communityId", "modularity"])
             .optional("config", config())
             .description(
@@ -1456,6 +1410,150 @@ fn register_builtins(p: &mut Procedures) {
                 strings([env!("CARGO_PKG_VERSION").to_string()]),
                 Value::String("community".into()),
             ]])
+        },
+    );
+    modes::register(
+        p,
+        NodeAlgorithm {
+            name: "algo.pageRank",
+            columns: &["score"],
+            summary: &["ranIterations", "didConverge", "centralityDistribution"],
+            writes: "its score",
+            description: "PageRank of every node (Neo4j GDS formula). Config: nodeLabels, relationshipTypes, \
+                orientation, maxIterations (20), dampingFactor (0.85), tolerance (1e-7).",
+            run: algo_page_rank,
+        },
+    );
+    modes::register(
+        p,
+        NodeAlgorithm {
+            name: "algo.wcc",
+            columns: &["componentId"],
+            summary: &["componentCount", "componentDistribution"],
+            writes: "its componentId",
+            description: "Weakly connected components: per node, the id of the smallest node in its component, \
+                or with consecutiveIds 0, 1, 2, … in that order. Config: nodeLabels, relationshipTypes, \
+                consecutiveIds (false).",
+            run: algo_wcc,
+        },
+    );
+    modes::register(
+        p,
+        NodeAlgorithm {
+            name: "algo.scc",
+            columns: &["componentId"],
+            summary: &["componentCount", "componentDistribution"],
+            writes: "its componentId",
+            description: "Strongly connected components: per node, the id of the smallest node in its component, \
+                or with consecutiveIds 0, 1, 2, … in that order. NATURAL and REVERSE give the same \
+                components, UNDIRECTED the weakly connected ones. Config: nodeLabels, relationshipTypes, \
+                orientation, consecutiveIds (false).",
+            run: algo_scc,
+        },
+    );
+    modes::register(
+        p,
+        NodeAlgorithm {
+            name: "algo.triangleCount",
+            columns: &["triangleCount"],
+            summary: &["globalTriangleCount", "nodeCount"],
+            writes: "its triangleCount",
+            description: "Triangles through each node, as an undirected simple graph. Config: nodeLabels, \
+                relationshipTypes.",
+            run: algo_triangles,
+        },
+    );
+    modes::register(
+        p,
+        NodeAlgorithm {
+            name: "algo.localClusteringCoefficient",
+            columns: &["localClusteringCoefficient"],
+            summary: &["averageClusteringCoefficient", "nodeCount"],
+            writes: "its localClusteringCoefficient",
+            description: "Local clustering coefficient of each node, as an undirected simple graph: 2T / (d(d-1)), T the \
+                triangles through it and d its neighbours; 0 if d < 2. Config: nodeLabels, relationshipTypes.",
+            run: algo_local_clustering,
+        },
+    );
+    modes::register(
+        p,
+        NodeAlgorithm {
+            name: "algo.k1coloring",
+            columns: &["color"],
+            summary: &["nodeCount", "colorCount", "ranIterations", "didConverge"],
+            writes: "its color",
+            description: "Distance-1 colouring, as an undirected simple graph: per node, a colour 0, 1, 2, … that no \
+                neighbour has. Nodes take the smallest free colour by degree, highest first, ties broken by a \
+                random draw, then by node id. Config: nodeLabels, relationshipTypes, randomSeed (0).",
+            run: algo_k1_coloring,
+        },
+    );
+    modes::register(
+        p,
+        NodeAlgorithm {
+            name: "algo.kcore",
+            columns: &["coreValue"],
+            summary: &["degeneracy"],
+            writes: "its coreValue",
+            description: "Core value of each node, as an undirected simple graph: the largest k such that the node is in \
+                the k-core, the largest subgraph in which every node has at least k neighbours; 0 for a node \
+                without neighbours. Config: nodeLabels, relationshipTypes.",
+            run: algo_k_core,
+        },
+    );
+    modes::register(
+        p,
+        NodeAlgorithm {
+            name: "algo.labelPropagation",
+            columns: &["communityId"],
+            summary: &["communityCount", "ranIterations", "didConverge", "communityDistribution"],
+            writes: "its communityId",
+            description: "Label propagation communities, as an undirected weighted graph: every node starts with a \
+                label of its own (or one per seed), then the colour classes of a distance-1 colouring take \
+                in turn the label with the most relationship weight among their neighbours (on a tie their \
+                own if tied, else the smallest), until nothing changes. communityId: the smallest node id in \
+                the community, or with consecutiveIds 0, 1, 2, … in that order. Config: nodeLabels, \
+                relationshipTypes, relationshipWeightProperty, seedProperty, maxIterations (10), \
+                consecutiveIds (false).",
+            run: algo_label_propagation,
+        },
+    );
+    modes::register(
+        p,
+        NodeAlgorithm {
+            name: "algo.louvain",
+            columns: &["communityId", "intermediateCommunityIds"],
+            summary: &["communityCount", "ranLevels", "modularity", "modularities", "didConverge", "communityDistribution"],
+            writes: "its communityId, or with includeIntermediateCommunities its intermediateCommunityIds",
+            description: "Louvain communities, as an undirected weighted graph: every node starts alone (or with the \
+                nodes of its seed); nodes in node-id order join the neighbouring community of largest \
+                modularity gain (on a tie the smallest) while a pass gains at least tolerance, then the \
+                communities become the nodes of the next level, until a level merges nothing. communityId: \
+                the smallest node id in the community, or with consecutiveIds 0, 1, 2, … in that order; \
+                intermediateCommunityIds: the communityId after each level, or null. Config: nodeLabels, \
+                relationshipTypes, relationshipWeightProperty, seedProperty, maxLevels (10), maxIterations \
+                (10), tolerance (0.0001), gamma (1.0), includeIntermediateCommunities (false), \
+                consecutiveIds (false).",
+            run: algo_louvain,
+        },
+    );
+    modes::register(
+        p,
+        NodeAlgorithm {
+            name: "algo.leiden",
+            columns: &["communityId", "intermediateCommunityIds"],
+            summary: &["communityCount", "ranLevels", "modularity", "modularities", "nodeCount", "didConverge", "communityDistribution"],
+            writes: "its communityId, or with includeIntermediateCommunities its intermediateCommunityIds",
+            description: "Leiden communities, as an undirected weighted graph: each level moves nodes as algo.louvain \
+                does, then splits each community into refined ones (nodes in node-id order, while alone and \
+                well connected, join a well-connected refined community of their community with gain at \
+                least 0, drawn with probability exp(gain / theta)), then the refined communities become the \
+                nodes of the next level, starting together by community, until a level merges nothing. \
+                Every community is connected. communityId and intermediateCommunityIds as for algo.louvain. \
+                Config: nodeLabels, relationshipTypes, relationshipWeightProperty, seedProperty, maxLevels \
+                (10), maxIterations (10), tolerance (0.0001), gamma (1.0), theta (0.01), randomSeed (0), \
+                includeIntermediateCommunities (false), consecutiveIds (false).",
+            run: algo_leiden,
         },
     );
 }

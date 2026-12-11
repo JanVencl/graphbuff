@@ -104,6 +104,21 @@ the same notes.
   In Rust: `Kernels::leiden_refinement`, with `leiden::leiden` running the levels on the
   level loop of `louvain::louvain` (both return `Levels`), on the CPU with the GPU backend
   too. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
+- `.stats` and `.write` forms of the per-node graph algorithms (`algo.wcc`, `algo.scc`,
+  `algo.labelPropagation`, `algo.louvain`, `algo.leiden`, `algo.k1coloring`, `algo.kcore`,
+  `algo.triangleCount`, `algo.localClusteringCoefficient`, `algo.pageRank`), with the
+  columns of Neo4j GDS's `gds.<name>.stats` and `.write` except `preProcessingMillis`,
+  `postProcessingMillis` and `configuration`. `algo.<name>.stats(config)` runs the
+  algorithm without changing anything and yields one row: counts, `ranIterations` /
+  `ranLevels`, `didConverge`, modularities and the like, distribution maps (`min`, `max`,
+  `mean`, `p50` … `p999`, and `stdDev` for scores; nearest-rank percentiles), and
+  `computeMillis`. `algo.<name>.write(config)` also sets node property `writeProperty`
+  (required) of every node the algorithm covered to its result, and adds `writeMillis` and
+  `nodePropertiesWritten`. It is a write procedure: it needs write access, and the values
+  are written when the call returns, visible later in the same transaction. The stream
+  forms are unchanged. In Rust: `Kernels::page_rank` also returns whether it converged,
+  and `Levels` has `converged`. See
+  [Stats and write forms](docs/Kernels.md#stats-and-write-forms).
 
 ### Changed
 

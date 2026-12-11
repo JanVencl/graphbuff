@@ -118,9 +118,9 @@ fn compare_graph_kernels(cpu: &CpuKernels, gpu: &WgpuKernels, csr: &Csr, rng: &m
                 );
             }
             for (damping, iterations, tolerance) in [(0.85, 20, 1e-7), (0.5, 3, 0.0)] {
-                let (a, ia) = cpu.page_rank(csr, &types, dir, damping, iterations, tolerance);
-                let (b, ib) = gpu.page_rank(csr, &types, dir, damping, iterations, tolerance);
-                assert_eq!(ia, ib, "page rank iterations {dir:?} {types:?}");
+                let (a, ia, ca) = cpu.page_rank(csr, &types, dir, damping, iterations, tolerance);
+                let (b, ib, cb) = gpu.page_rank(csr, &types, dir, damping, iterations, tolerance);
+                assert_eq!((ia, ca), (ib, cb), "page rank iterations {dir:?} {types:?}");
                 let (a, b): (Vec<u64>, Vec<u64>) =
                     (a.iter().map(|x| x.to_bits()).collect(), b.iter().map(|x| x.to_bits()).collect());
                 assert!(a == b, "page rank scores {dir:?} {types:?} on {n} nodes");
