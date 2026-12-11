@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use graphbuff::{
     Aggregates, CmpOp, Column, CpuKernels, Csr, Database, Direction, GraphStore, Kernels, Mask, MemoryGraph, NodeId,
-    ResultValue, UndirectedGraph, Value, label_mask,
+    ResultValue, UndirectedGraph, Value, color_classes, label_mask,
 };
 
 const NODES: usize = 20_000;
@@ -329,6 +329,54 @@ fn strong_components_are_the_same_on_any_number_of_threads() {
         // `:B`, at under one relationship a node, has no cycle but its self-loops.
         let joined = types != ["B"];
         assert!(leaders.len() > 1 && (leaders.len() < n) == joined, "{types:?}: {} components", leaders.len());
+    }
+}
+
+#[test]
+fn label_propagation_is_the_same_on_any_number_of_threads() {
+    let f = fixture();
+    let n = f.csr.node_count();
+    for types in [vec![], vec!["A".to_string()], vec!["B".to_string()]] {
+        let ids = f.csr.type_ids(&types);
+        let one = CpuKernels::with_threads(1);
+        let view = UndirectedGraph::build(&f.csr, &ids, None, &one);
+        let classes = color_classes(&one.k1_coloring(&view, 0));
+        // Labels and changes after each iteration, up to a fixed point.
+        let run = |k: &CpuKernels| {
+            let mut labels: Vec<u32> = (0..n as u32).collect();
+            let mut steps = Vec::new();
+            for _ in 0..50 {
+                let changed = k.label_propagation_step(&view, &classes, &mut labels);
+                steps.push((changed, labels.clone()));
+                if changed == 0 {
+                    break;
+                }
+            }
+            steps
+        };
+        let want = run(&one);
+        for threads in [2, 3, 4, 8] {
+            assert!(run(&CpuKernels::with_threads(threads)) == want, "{types:?}: {threads} threads and one differ");
+        }
+        let (changed, labels) = want.last().unwrap();
+        assert_eq!(*changed, 0, "{types:?}: no fixed point in {} iterations", want.len());
+        let linked = (0..n as u32).filter(|&v| view.neighbors(v).iter().any(|&u| u != v)).count();
+        assert!(want[0].0 > linked / 2, "{types:?}: {} of {linked} changed in the first iteration", want[0].0);
+        // At the fixed point every node has a label that most of its neighbours' weight
+        // votes for.
+        for v in 0..n as u32 {
+            let mut votes: BTreeMap<u32, f64> = BTreeMap::new();
+            for (&u, &w) in view.neighbors(v).iter().zip(view.weights(v)) {
+                if u != v {
+                    *votes.entry(labels[u as usize]).or_default() += w;
+                }
+            }
+            let most = votes.values().copied().fold(0.0, f64::max);
+            assert!(votes.is_empty() || votes.get(&labels[v as usize]) == Some(&most), "{types:?}: node {v}");
+        }
+        let communities: BTreeSet<u32> = labels.iter().copied().collect();
+        let alone = n - linked;
+        assert!(communities.len() > 1 && communities.len() < alone + linked / 2, "{types:?}: {} communities", communities.len());
     }
 }
 

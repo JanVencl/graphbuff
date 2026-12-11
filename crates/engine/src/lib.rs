@@ -83,7 +83,7 @@ pub use graphbuff_core::{
     SyncPolicy, Temporal, UndirectedGraph, Value, ValueRange, open_store, temporal, tz, tz::Tz,
 };
 pub use graphbuff_core::kernels::{
-    self, Aggregates, Bits, CmpOp, Column, CpuKernels, ExpandBatch, Hop, Kernels, Mask, Num, label_mask,
+    self, Aggregates, Bits, CmpOp, Column, CpuKernels, ExpandBatch, Hop, Kernels, Mask, Num, color_classes, label_mask,
 };
 pub use graphbuff_core::maintenance::BACKUP_MARKER;
 pub use graphbuff_core::accounting;

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use graphbuff_core::{
     Bits, CpuKernels, Csr, Direction, GraphStore, Hop, Kernels, MemoryGraph, NodeId, UndirectedGraph, VectorRows,
-    VectorSimilarity,
+    VectorSimilarity, color_classes,
 };
 use graphbuff_gpu::WgpuKernels;
 
@@ -133,6 +133,13 @@ fn compare_graph_kernels(cpu: &CpuKernels, gpu: &WgpuKernels, csr: &Csr, rng: &m
         assert_eq!(cpu.k_core(&view), gpu.k_core(&view), "k_core {types:?}");
         for dir in DIRS {
             assert_eq!(cpu.scc(csr, &types, dir), gpu.scc(csr, &types, dir), "scc {dir:?} {types:?}");
+        }
+        let classes = color_classes(&cpu.k1_coloring(&view, 0));
+        let (mut a, mut b): (Vec<u32>, Vec<u32>) = ((0..n as u32).collect(), (0..n as u32).collect());
+        for step in 0..3 {
+            let ca = cpu.label_propagation_step(&view, &classes, &mut a);
+            let cb = gpu.label_propagation_step(&view, &classes, &mut b);
+            assert_eq!((ca, &a), (cb, &b), "label_propagation_step {step} {types:?}");
         }
     }
 }

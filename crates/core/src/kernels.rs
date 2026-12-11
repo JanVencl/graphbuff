@@ -852,6 +852,20 @@ pub trait Kernels: Send + Sync {
     /// the same components; `Both` gives the weakly connected ones, as [`Kernels::wcc`].
     fn scc(&self, csr: &Csr, types: &[u32], dir: Direction) -> Vec<u32>;
 
+    /// One iteration of label propagation over `graph`, updating `labels` in place.
+    ///
+    /// * The classes of `classes` update in order, each all at once from the labels its
+    ///   nodes' neighbours have then. No two nodes of a class may be neighbours
+    ///   ([`color_classes`] of a [`k1_coloring`](Self::k1_coloring)).
+    /// * A node takes the label with the largest summed weight among its neighbours, each
+    ///   label's weights added in neighbour order. Self-loops and entries of weight 0 do
+    ///   not vote.
+    /// * On a tie it keeps its own label if that is tied, else takes the smallest tied one.
+    ///   A node without votes keeps its label.
+    ///
+    /// Returns how many nodes changed label.
+    fn label_propagation_step(&self, graph: &UndirectedGraph, classes: &[Vec<u32>], labels: &mut [u32]) -> usize;
+
     /// Per row of `rows`: the dot product with `query` (cosine; `query` of unit length) or
     /// the squared distance to it (euclidean). Approximate within
     /// [`VectorScores::error_bound`]; callers needing exact scores re-score the rows near
@@ -1502,6 +1516,67 @@ impl Kernels for CpuKernels {
         }
         comp
     }
+
+    fn label_propagation_step(&self, graph: &UndirectedGraph, classes: &[Vec<u32>], labels: &mut [u32]) -> usize {
+        let mut changed = 0;
+        for class in classes {
+            // Every node of the class reads the labels as they were before the class: none
+            // of them is another's neighbour, so the order within it does not matter.
+            let current = &*labels;
+            let parts = self.split_by_work(class.len(), |p| graph.neighbors(class[p]).len(), |r| {
+                let mut votes = Vec::new();
+                let mut moves = Vec::new();
+                for &v in &class[r] {
+                    let label = propagated_label(graph, v, current, &mut votes);
+                    if label != current[v as usize] {
+                        moves.push((v, label));
+                    }
+                }
+                moves
+            });
+            for (v, label) in parts.into_iter().flatten() {
+                labels[v as usize] = label;
+                changed += 1;
+            }
+        }
+        changed
+    }
+}
+
+/// The nodes of each colour of `color` (from [`Kernels::k1_coloring`]), ascending: the
+/// classes of [`Kernels::label_propagation_step`], colour 0 first.
+pub fn color_classes(color: &[u32]) -> Vec<Vec<u32>> {
+    let mut classes: Vec<Vec<u32>> = vec![Vec::new(); color.iter().max().map_or(0, |&c| c as usize + 1)];
+    for (i, &c) in color.iter().enumerate() {
+        classes[c as usize].push(i as u32);
+    }
+    classes
+}
+
+/// The label node `v` of `graph` takes in [`Kernels::label_propagation_step`], its
+/// neighbours having `labels`. `votes` is scratch space.
+fn propagated_label(graph: &UndirectedGraph, v: u32, labels: &[u32], votes: &mut Vec<(u32, f64)>) -> u32 {
+    votes.clear();
+    for (&u, &w) in graph.neighbors(v).iter().zip(graph.weights(v)) {
+        if u != v && w > 0.0 {
+            votes.push((labels[u as usize], w));
+        }
+    }
+    // A stable sort: each label's weights stay in neighbour order.
+    votes.sort_by_key(|&(label, _)| label);
+    let own = labels[v as usize];
+    let (mut best, mut most, mut own_sum) = (own, 0.0, None);
+    for run in votes.chunk_by(|a, b| a.0 == b.0) {
+        let sum = run.iter().fold(0.0, |s, &(_, w)| s + w);
+        // Labels ascend, so a tie keeps the smaller one.
+        if sum > most {
+            (best, most) = (run[0].0, sum);
+        }
+        if run[0].0 == own {
+            own_sum = Some(sum);
+        }
+    }
+    if own_sum == Some(most) { own } else { best }
 }
 
 /// The number of neighbours of node `i` in `graph`, a self-loop not counted.
@@ -1863,6 +1938,17 @@ mod tests {
             for dir in [Direction::Outgoing, Direction::Incoming, Direction::Both] {
                 out.push((format!("scc {dir:?} {names:?}"), wide(cpu.scc(csr, &types, dir))));
             }
+            let classes = color_classes(&cpu.k1_coloring(&view, 0));
+            for w in [None, Some(&weights)] {
+                let view = UndirectedGraph::build(csr, &types, w, cpu);
+                let mut labels: Vec<u32> = (0..view.node_count() as u32).collect();
+                for step in 0..3 {
+                    let changed = cpu.label_propagation_step(&view, &classes, &mut labels);
+                    let mut v = wide(labels.clone());
+                    v.push(changed as u64);
+                    out.push((format!("label_propagation_step {step} {names:?}, weighted: {}", w.is_some()), v));
+                }
+            }
         }
         out
     }
@@ -1908,6 +1994,52 @@ mod tests {
                     let c = core[i as usize];
                     let up = view.neighbors(i).iter().filter(|&&j| j != i && core[j as usize] >= c).count();
                     assert!(up >= c as usize, "node {i}: core {c}, {up} neighbours as high");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn label_propagation_step_takes_the_heaviest_label() {
+        let mut rng = SplitMix64::new(0x1AB);
+        for (nodes, rels) in [(0, 0), (1, 3), (40, 150), (500, 400), (3_000, 30_000)] {
+            let g = random_graph(&mut rng, nodes, rels);
+            let csr = Csr::build(&g).unwrap();
+            for names in [&[][..], &["A", "C"]] {
+                let types = csr.type_ids(&names.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+                let cpu = CpuKernels::new();
+                let weights = RelWeights::build(&g, &csr, &types, "w").unwrap();
+                let view = UndirectedGraph::build(&csr, &types, Some(&weights), &cpu);
+                let n = view.node_count();
+                let color = cpu.k1_coloring(&view, 0);
+                let classes = color_classes(&color);
+                assert_eq!(classes.iter().map(Vec::len).sum::<usize>(), n);
+                let in_class = |c: usize, m: &[u32]| m.is_sorted() && m.iter().all(|&v| color[v as usize] == c as u32);
+                assert!(classes.iter().enumerate().all(|(c, m)| in_class(c, m)));
+                let mut labels: Vec<u32> = (0..n as u32).collect();
+                for step in 0..4 {
+                    let what = format!("{nodes} nodes, {rels} relationships of {names:?}, step {step}");
+                    // One class at a time, each node from the labels before its class.
+                    let mut want = labels.clone();
+                    for class in &classes {
+                        let before = want.clone();
+                        for &v in class {
+                            let mut votes: BTreeMap<u32, f64> = BTreeMap::new();
+                            for (&u, &w) in view.neighbors(v).iter().zip(view.weights(v)) {
+                                if u != v && w > 0.0 {
+                                    *votes.entry(before[u as usize]).or_default() += w;
+                                }
+                            }
+                            let most = votes.values().copied().fold(0.0, f64::max);
+                            let own = before[v as usize];
+                            if votes.get(&own) != Some(&most) && !votes.is_empty() {
+                                want[v as usize] = *votes.iter().find(|(_, w)| **w == most).unwrap().0;
+                            }
+                        }
+                    }
+                    let changed = want.iter().zip(&labels).filter(|(a, b)| a != b).count();
+                    assert_eq!(cpu.label_propagation_step(&view, &classes, &mut labels), changed, "{what}");
+                    assert!(labels == want, "{what}");
                 }
             }
         }
