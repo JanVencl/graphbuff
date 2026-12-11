@@ -27,6 +27,7 @@
 //! * graph algorithms: `algo.pageRank`, `algo.wcc`, `algo.scc`, `algo.triangleCount`,
 //!   `algo.localClusteringCoefficient`, `algo.k1coloring`, `algo.kcore`, `algo.bfs`;
 //! * community detection: `algo.labelPropagation`, `algo.louvain`, `algo.leiden`;
+//! * clustering of node vectors: `algo.kmeans`;
 //! * community quality: `algo.modularity`, `algo.conductance`;
 //! * the `.stats` and writing `.write` forms of every graph algorithm above but `algo.bfs`
 //!   and the community quality ones, such as `algo.wcc.stats` and `algo.wcc.write`.
@@ -74,6 +75,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+mod kmeans;
 mod modes;
 
 use modes::{NodeAlgorithm, NodeOutput};
@@ -639,6 +641,16 @@ struct AlgoConfig {
 
 impl AlgoConfig {
     fn parse(proc_name: &str, v: &Value, settings: &[Setting]) -> Result<AlgoConfig> {
+        AlgoConfig::parse_with(proc_name, v, settings, true)
+    }
+
+    /// [`parse`](Self::parse) for an algorithm over nodes alone: `relationshipTypes` and
+    /// `orientation` are unknown settings.
+    fn parse_nodes(proc_name: &str, v: &Value, settings: &[Setting]) -> Result<AlgoConfig> {
+        AlgoConfig::parse_with(proc_name, v, settings, false)
+    }
+
+    fn parse_with(proc_name: &str, v: &Value, settings: &[Setting], graph: bool) -> Result<AlgoConfig> {
         let bad = |m: String| Error::Semantic(format!("{proc_name}: {m}"));
         let empty = BTreeMap::new();
         let map = match v {
@@ -660,8 +672,8 @@ impl AlgoConfig {
                     cfg.labels.sort_unstable();
                     cfg.labels.dedup();
                 }
-                ("relationshipTypes", v) => cfg.types = names(key, v).map_err(bad)?,
-                ("orientation", Value::String(o)) => {
+                ("relationshipTypes", v) if graph => cfg.types = names(key, v).map_err(bad)?,
+                ("orientation", Value::String(o)) if graph => {
                     cfg.dir = match o.to_ascii_uppercase().as_str() {
                         "NATURAL" => Direction::Outgoing,
                         "REVERSE" => Direction::Incoming,
@@ -669,10 +681,15 @@ impl AlgoConfig {
                         _ => return Err(bad(format!("orientation must be NATURAL, REVERSE or UNDIRECTED, not '{o}'"))),
                     }
                 }
-                ("orientation", o) => return Err(bad(format!("`orientation` must be a string, not {}", o.type_name()))),
+                ("orientation", o) if graph => {
+                    return Err(bad(format!("`orientation` must be a string, not {}", o.type_name())));
+                }
                 (key, v) => {
                     let Some((name, ty, _)) = settings.iter().find(|(name, _, _)| *name == key) else {
-                        let mut known = vec!["nodeLabels", "relationshipTypes", "orientation"];
+                        let mut known = vec!["nodeLabels"];
+                        if graph {
+                            known.extend(["relationshipTypes", "orientation"]);
+                        }
                         known.extend(settings.iter().map(|(name, _, _)| *name));
                         return Err(bad(format!("unknown setting `{key}` (known: {})", known.join(", "))));
                     };
@@ -1554,6 +1571,25 @@ fn register_builtins(p: &mut Procedures) {
                 (10), maxIterations (10), tolerance (0.0001), gamma (1.0), theta (0.01), randomSeed (0), \
                 includeIntermediateCommunities (false), consecutiveIds (false).",
             run: algo_leiden,
+        },
+    );
+    modes::register(
+        p,
+        NodeAlgorithm {
+            name: "algo.kmeans",
+            columns: &["communityId", "distanceFromCentroid", "silhouette"],
+            summary: &["communityDistribution", "centroids", "averageDistanceToCentroid", "averageSilhouette"],
+            writes: "its communityId",
+            description: "k-means clusters of the nodes' vectors in nodeProperty (required; lists of numbers of one \
+                dimension): k centroids from a uniform or k-means++ sample (or seedCentroids), then Lloyd \
+                iterations until at most deltaThreshold of the nodes change cluster; the restart of smallest \
+                total distance wins. communityId: the smallest node id in the cluster, or with consecutiveIds \
+                0, 1, 2, … in that order; distanceFromCentroid: Euclidean, or 1 - cosine; silhouette: with \
+                computeSilhouette, else null. Config: nodeLabels, nodeProperty, k (10), maxIterations (10), \
+                deltaThreshold (0.05), numberOfRestarts (1), initialSampler ('uniform'), seedCentroids, \
+                similarity ('EUCLIDEAN' or 'COSINE'), computeSilhouette (false), randomSeed (0), \
+                consecutiveIds (false).",
+            run: kmeans::algo_kmeans,
         },
     );
 }

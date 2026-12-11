@@ -43,7 +43,8 @@ fn next(state: &mut u64, m: u64) -> u64 {
     *state % m
 }
 
-/// `n` nodes `:N {id}` (even ids also `:X`), some with an integer `seed` (some negative),
+/// `n` nodes `:N {id, v}` (even ids also `:X`; `v` a vector of three numbers), some with
+/// an integer `seed` (some negative),
 /// and `rels` relationships of types `A` and `B`, mostly inside blocks of 30 ids, with a
 /// weight `w` (some 0, some missing); some self-loops, and the last ids without any.
 fn graph(n: u64, rels: u64) -> Database<MemoryGraph> {
@@ -51,6 +52,7 @@ fn graph(n: u64, rels: u64) -> Database<MemoryGraph> {
     run(&db, &format!("UNWIND range(0, {}) AS i CREATE (:N {{id: i}})", n - 1));
     run(&db, "MATCH (n:N) WHERE n.id % 2 = 0 SET n:X");
     run(&db, "MATCH (n:N) WHERE n.id % 5 = 0 SET n.seed = n.id % 7 - 1");
+    run(&db, "MATCH (n:N) SET n.v = [n.id % 7 + n.id / 1000.0, (n.id % 11) / 2.0, 1.5 * (n.id % 5) - 3]");
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     let mut list = Vec::new();
     for k in 0..rels {
@@ -79,7 +81,7 @@ fn graph(n: u64, rels: u64) -> Database<MemoryGraph> {
 
 /// The per-node algorithms: name, the stream column `.write` stores, and configurations
 /// to test (each a map literal's entries, without braces).
-const ALGORITHMS: [(&str, &str, &[&str]); 10] = [
+const ALGORITHMS: [(&str, &str, &[&str]); 11] = [
     ("algo.wcc", "componentId", &["", "consecutiveIds: true", "nodeLabels: 'X'", "relationshipTypes: 'A'"]),
     ("algo.scc", "componentId", &["", "orientation: 'REVERSE', consecutiveIds: true", "nodeLabels: 'X'"]),
     (
@@ -109,6 +111,15 @@ const ALGORITHMS: [(&str, &str, &[&str]); 10] = [
         "communityId",
         &["", "relationshipWeightProperty: 'w', randomSeed: 3", "maxLevels: 1", "nodeLabels: 'X', theta: 0.5"],
     ),
+    (
+        "algo.kmeans",
+        "communityId",
+        &[
+            "nodeProperty: 'v'",
+            "nodeProperty: 'v', k: 4, computeSilhouette: true, consecutiveIds: true",
+            "nodeProperty: 'v', nodeLabels: 'X', similarity: 'COSINE', initialSampler: 'kmeans++', numberOfRestarts: 2",
+        ],
+    ),
     ("algo.k1coloring", "color", &["", "randomSeed: 5, nodeLabels: 'X'"]),
     ("algo.kcore", "coreValue", &["", "nodeLabels: 'X', relationshipTypes: 'B'"]),
     ("algo.triangleCount", "triangleCount", &["", "nodeLabels: 'X', relationshipTypes: 'B'"]),
@@ -119,6 +130,11 @@ const ALGORITHMS: [(&str, &str, &[&str]); 10] = [
         &["", "dampingFactor: 0.5, tolerance: 0.001, orientation: 'UNDIRECTED'", "maxIterations: 3, nodeLabels: 'X'"],
     ),
 ];
+
+/// The settings `name` requires, as map entries.
+fn required(name: &str) -> &'static str {
+    if name == "algo.kmeans" { "nodeProperty: 'v'" } else { "" }
+}
 
 /// `{entries}` with `more` entries added.
 fn map(entries: &str, more: &str) -> String {
@@ -300,6 +316,70 @@ fn expected_stats<S: GraphStore>(db: &Database<S>, name: &str, config: &str) -> 
             }
             out.extend([("didConverge", ResultValue::Bool(converged)), ("communityDistribution", dist)]);
             named(out)
+        }
+        "algo.kmeans" => {
+            let ids = stream_int(db, name, &cfg, "communityId");
+            let distances = stream_float(db, name, &cfg, "distanceFromCentroid");
+            let silhouettes = stream(db, name, &cfg, "silhouette");
+            let (_, dist) = sizes(&ids);
+            let cosine = setting(config, "similarity").is_some_and(|s| s.to_uppercase().contains("COSINE"));
+            // The vectors as the procedure keeps them: f32, for cosine of unit length.
+            let vectors: BTreeMap<i64, Vec<f32>> = rows(db, "MATCH (n) RETURN id(n), n.v")
+                .into_iter()
+                .filter(|r| ids.contains_key(&int(&r[0])))
+                .map(|r| {
+                    let ResultValue::List(l) = &r[1] else { panic!("{:?}", r[1]) };
+                    let v: Vec<f64> = l.iter().map(|x| if let ResultValue::Int(i) = x { *i as f64 } else { float(x) }).collect();
+                    let scale = if cosine { 1.0 / v.iter().map(|x| x * x).sum::<f64>().sqrt() } else { 1.0 };
+                    (int(&r[0]), v.iter().map(|x| (x * scale) as f32).collect())
+                })
+                .collect();
+            // Each community's centroid: the mean of its vectors, summed in f64 in node
+            // order (for cosine, the sum scaled to unit length), communities in the order
+            // of their smallest node.
+            let mut groups: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+            for (n, c) in &ids {
+                groups.entry(*c).or_default().push(*n);
+            }
+            let mut groups: Vec<Vec<i64>> = groups.into_values().collect();
+            groups.sort();
+            let centroids: Vec<ResultValue> = groups
+                .iter()
+                .map(|m| {
+                    let d = vectors[&m[0]].len();
+                    let mut sums = vec![0f64; d];
+                    for n in m {
+                        for (s, x) in sums.iter_mut().zip(&vectors[n]) {
+                            *s += f64::from(*x);
+                        }
+                    }
+                    let c: Vec<f32> = if cosine {
+                        let row: Vec<f32> = sums.iter().map(|s| *s as f32).collect();
+                        let norm = row.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+                        row.iter().map(|x| (f64::from(*x) / norm) as f32).collect()
+                    } else {
+                        sums.iter().map(|s| (s / m.len() as f64) as f32).collect()
+                    };
+                    ResultValue::List(c.iter().map(|x| ResultValue::Float(f64::from(*x))).collect())
+                })
+                .collect();
+            let average = |values: Vec<f64>| {
+                let mut v = values;
+                v.sort_by(f64::total_cmp);
+                if v.is_empty() { ResultValue::Null } else { ResultValue::Float(v.iter().sum::<f64>() / v.len() as f64) }
+            };
+            let silhouette = if setting(config, "computeSilhouette").as_deref() == Some("true") {
+                average(silhouettes.values().map(float).collect())
+            } else {
+                assert!(silhouettes.values().all(|s| *s == ResultValue::Null));
+                ResultValue::Null
+            };
+            named(vec![
+                ("communityDistribution", dist),
+                ("centroids", ResultValue::List(centroids)),
+                ("averageDistanceToCentroid", average(distances.into_values().collect())),
+                ("averageSilhouette", silhouette),
+            ])
         }
         "algo.k1coloring" => {
             let colors = stream_int(db, name, &cfg, "color");
@@ -487,9 +567,9 @@ fn write_in_transactions_and_access() {
     let refused = err(&db, "MATCH (n) CALL db.create.setNodeVectorProperty(n, 'v', [1])");
     assert!(matches!(refused, Error::Forbidden(_)), "{refused}");
     for name in ALGORITHMS.map(|a| a.0) {
-        let e = err(&db, &format!("CALL {name}.write({{writeProperty: 'ro'}})"));
+        let e = err(&db, &format!("CALL {name}.write({})", map(required(name), "writeProperty: 'ro'")));
         assert_eq!(e.to_string(), refused.to_string(), "{name}");
-        run(&db, &format!("CALL {name}.stats()"));
+        run(&db, &format!("CALL {name}.stats({})", map(required(name), "")));
     }
     db.set_read_only(false);
     assert!(rows(&db, "MATCH (n) WHERE n.ro IS NOT NULL RETURN n").is_empty());
@@ -558,14 +638,15 @@ fn timeouts_stop_stats_and_write() {
     let db = graph(60, 150);
     let opts = graphbuff::QueryOptions::default().with_timeout(std::time::Duration::ZERO);
     for name in ALGORITHMS.map(|a| a.0) {
-        for q in [format!("CALL {name}.stats()"), format!("CALL {name}.write({{writeProperty: 'late'}})")] {
+        let (stats, write) = (map(required(name), ""), map(required(name), "writeProperty: 'late'"));
+        for q in [format!("CALL {name}.stats({stats})"), format!("CALL {name}.write({write})")] {
             let e = db.execute_with_options(&q, &Default::default(), &opts).unwrap_err();
             assert!(matches!(e, Error::Timeout(_)), "{q}: {e}");
         }
         // Inside a transaction: the failed statement rolls it back.
         let mut tx = db.begin().unwrap();
         tx.execute("CREATE (:Before)").unwrap();
-        let q = format!("CALL {name}.write({{writeProperty: 'late'}})");
+        let q = format!("CALL {name}.write({write})");
         let e = tx.execute_with_options(&q, &Default::default(), &opts).unwrap_err();
         assert!(matches!(e, Error::Timeout(_)), "{q}: {e}");
         assert!(tx.commit().is_err());
@@ -599,6 +680,15 @@ fn empty_graph() {
         ("modularity", ResultValue::Float(0.0)),
         ("modularities", ResultValue::List(vec![ResultValue::Float(0.0)])),
     ])[..]);
+    assert_eq!(
+        untimed(&single(run(&db, "CALL algo.kmeans.stats({nodeProperty: 'v', computeSilhouette: true})"))),
+        named(vec![
+            ("communityDistribution", nulls(false)),
+            ("centroids", ResultValue::List(Vec::new())),
+            ("averageDistanceToCentroid", ResultValue::Null),
+            ("averageSilhouette", ResultValue::Null),
+        ])
+    );
     let r = single(run(&db, "CALL algo.wcc.write({writeProperty: 'c'})"));
     assert_eq!(r.last().unwrap().1, ResultValue::Int(0));
 }
@@ -632,6 +722,11 @@ fn signatures() {
             "node, communityId, intermediateCommunityIds",
             "communityCount, ranLevels, modularity, modularities, nodeCount, didConverge, communityDistribution",
         ),
+        (
+            "algo.kmeans",
+            "node, communityId, distanceFromCentroid, silhouette",
+            "communityDistribution, centroids, averageDistanceToCentroid, averageSilhouette",
+        ),
         ("algo.k1coloring", "node, color", "nodeCount, colorCount, ranIterations, didConverge"),
         ("algo.kcore", "node, coreValue", "degeneracy"),
         ("algo.triangleCount", "node, triangleCount", "globalTriangleCount, nodeCount"),
@@ -651,7 +746,7 @@ fn signatures() {
             ]
         );
         // The columns match the signatures.
-        let r = run(&db, &format!("CALL {name}.write({{writeProperty: 'x'}})"));
+        let r = run(&db, &format!("CALL {name}.write({})", map(required(name), "writeProperty: 'x'")));
         assert_eq!(r.columns.join(", "), format!("{summary}, computeMillis, writeMillis, nodePropertiesWritten"));
     }
     for name in ["algo.bfs", "algo.modularity", "algo.conductance"] {

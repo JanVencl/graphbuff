@@ -3,8 +3,8 @@
 //!
 //! * Queries: a whole-graph two-hop count (also as a plain loop over the CSR arrays), a
 //!   two-hop aggregate, a filtered aggregate, and an `ORDER BY … LIMIT`.
-//! * Graph: `--people` `(:P {id})` nodes, each with 10 `:FOLLOWS` skewed towards low ids
-//!   (as in `adjbench`) and 3 `:LIKES` to uniformly chosen people.
+//! * Graph: `--people` `(:P {id, v})` nodes, each with 10 `:FOLLOWS` skewed towards low ids
+//!   (as in `adjbench`) and 3 `:LIKES` to uniformly chosen people; `v` is a point for `algo.kmeans`.
 //!
 //! ```text
 //! cargo run --release -p graphbuff --example csrbench
@@ -195,6 +195,7 @@ fn run<S: GraphStore>(name: &str, mut store: S, cfg: &Config) -> Result<()> {
         ("algo.labelPropagation", "CALL algo.labelPropagation() YIELD communityId RETURN count(DISTINCT communityId)"),
         ("algo.louvain", "CALL algo.louvain() YIELD communityId RETURN count(DISTINCT communityId)"),
         ("algo.leiden", "CALL algo.leiden() YIELD communityId RETURN count(DISTINCT communityId)"),
+        ("algo.kmeans", "CALL algo.kmeans({nodeProperty: 'v'}) YIELD communityId RETURN count(DISTINCT communityId)"),
         ("algo.triangleCount", "CALL algo.triangleCount() YIELD triangleCount RETURN sum(triangleCount) / 3"),
         (
             "algo.localClusteringCoefficient",
@@ -260,7 +261,7 @@ fn load<S: GraphStore>(s: &mut S, cfg: &Config) -> Result<()> {
     s.begin()?;
     let mut people: Vec<NodeId> = Vec::with_capacity(cfg.people);
     for i in 0..cfg.people {
-        let props = BTreeMap::from([("id".to_string(), Value::Int(i as i64))]);
+        let props = BTreeMap::from([("id".to_string(), Value::Int(i as i64)), ("v".to_string(), position(i))]);
         people.push(s.create_node(&["P".into()], props)?);
         tick(s)?;
     }
@@ -279,6 +280,12 @@ fn load<S: GraphStore>(s: &mut S, cfg: &Config) -> Result<()> {
         }
     }
     s.commit()
+}
+
+/// A point on a spiral, from the id: the `v` that `algo.kmeans` clusters.
+fn position(i: usize) -> Value {
+    let t = i as f64 * 0.001;
+    Value::list(vec![Value::Float(t.cos() * (1.0 + t)), Value::Float(t.sin() * (1.0 + t))])
 }
 
 fn next(state: &mut u64) -> u64 {

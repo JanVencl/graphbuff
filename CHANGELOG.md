@@ -119,6 +119,20 @@ the same notes.
   forms are unchanged. In Rust: `Kernels::page_rank` also returns whether it converged,
   and `Levels` has `converged`. See
   [Stats and write forms](docs/Kernels.md#stats-and-write-forms).
+- `algo.kmeans` (`node, communityId, distanceFromCentroid, silhouette`), with `.stats`
+  (`communityDistribution, centroids, averageDistanceToCentroid, averageSilhouette`) and
+  `.write` (`communityId`): k-means clusters of the vectors in `nodeProperty`, by Lloyd's
+  method from `'uniform'` or `'kmeans++'` starts or `seedCentroids`, with `'EUCLIDEAN'` or
+  `'COSINE'` (spherical) `similarity`. It runs `maxIterations` (10) or until at most
+  `deltaThreshold` (0.05) of the nodes change cluster; of `numberOfRestarts` runs the one
+  with the smallest total distance wins. An empty cluster takes the node farthest from its
+  centroid. `silhouette` is computed exactly with `computeSilhouette`. Ids are the smallest
+  node id per cluster, or 0, 1, 2, … with `consecutiveIds`; `randomSeed` defaults to 0.
+  Vectors come from a vector index on the property with the same similarity where one
+  keeps them, with the same result as from the property. The same result on any number of
+  threads. In Rust: `Kernels::kmeans_assign` (one call per iteration, on the CPU with the
+  GPU backend too) and `graphbuff_ann::kmeans`, which PLAID now trains its codebooks with,
+  unchanged. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
 
 ### Changed
 

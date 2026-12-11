@@ -2161,7 +2161,37 @@ mod tests {
                 out.push((format!("leiden {what}"), v));
             }
         }
+        // k-means assignments of a vector per node to 16 centroids, both metrics.
+        let d = 24;
+        let n = csr.node_count();
+        let vectors: Vec<f32> = (0..n * d).map(|i| ((i * 7919 % 1009) as f32 - 504.0) / 97.0).collect();
+        let mut units = vectors.clone();
+        for u in units.chunks_exact_mut(d) {
+            let norm = u.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+            u.iter_mut().for_each(|x| *x = (f64::from(*x) / norm) as f32);
+        }
+        for (v, metric) in [(&vectors, KMeansMetric::Euclidean), (&units, KMeansMetric::Cosine)] {
+            let centroids: Vec<f32> = v.iter().copied().step_by(3).take(16 * d).collect();
+            if centroids.len() < d {
+                continue;
+            }
+            let (cluster, distance) = cpu.kmeans_assign(v, d, &centroids, metric);
+            let mut out_v = wide(cluster);
+            out_v.extend(bits(&distance));
+            out.push((format!("kmeans_assign {metric:?}"), out_v));
+        }
         out
+    }
+
+    #[test]
+    fn kmeans_assign_takes_the_nearest_centroid() {
+        let k = CpuKernels::with_threads(2);
+        // Ties go to the lower centroid.
+        let (c, dist) = k.kmeans_assign(&[0.0, 1.0, 2.0, 3.0], 1, &[1.0, 3.0, 1.0], KMeansMetric::Euclidean);
+        assert_eq!((c, dist), (vec![0, 0, 0, 1], vec![1.0, 0.0, 1.0, 0.0]));
+        let (c, dist) = k.kmeans_assign(&[1.0, 0.0, 0.0, 1.0, -1.0, 0.0], 2, &[0.0, 1.0, 1.0, 0.0], KMeansMetric::Cosine);
+        assert_eq!((c, dist), (vec![1, 0, 0], vec![0.0, 0.0, 2.0]));
+        assert_eq!(dot_f32(&[1.0, 2.0, 3.0, 4.0, 5.0], &[1.0; 5]), 15.0);
     }
 
     /// Core values by peeling, one node at a time: a node of the smallest degree left goes,

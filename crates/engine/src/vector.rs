@@ -26,6 +26,7 @@ mod functions;
 mod index;
 mod matrix;
 mod options;
+mod rows;
 mod search;
 #[cfg(test)]
 mod tests;
@@ -36,4 +37,5 @@ pub(crate) use functions::*;
 pub(crate) use index::*;
 pub(crate) use matrix::*;
 pub(crate) use options::*;
+pub(crate) use rows::*;
 pub(crate) use search::*;
