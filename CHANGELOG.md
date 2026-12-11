@@ -39,6 +39,13 @@ the same notes.
   its community and twice in its node's degree. In Rust: `CommunityWeights` over an
   `UndirectedGraph`; weighted views are kept with the export like unweighted ones. See
   [Graph algorithms](docs/Kernels.md#graph-algorithms).
+- `algo.localClusteringCoefficient` (`node, localClusteringCoefficient`): per node
+  `2T / (d(d-1))`, with `T` its triangles (as `algo.triangleCount`) and `d` its number of
+  distinct neighbours; 0 when `d` is below 2. Like `algo.triangleCount` it counts on the
+  simple undirected graph: direction is ignored, parallel and two-way relationships count
+  once, self-loops not at all. Takes `nodeLabels` and `relationshipTypes`; on the GPU
+  backend the triangles are counted there, with the same result. See
+  [Graph algorithms](docs/Kernels.md#graph-algorithms).
 
 ### Changed
 

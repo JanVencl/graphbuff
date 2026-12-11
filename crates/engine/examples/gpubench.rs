@@ -101,6 +101,10 @@ fn main() -> Result<()> {
         ("algo.pageRank (20 iterations)", "CALL algo.pageRank() YIELD score RETURN max(score)"),
         ("algo.wcc", "CALL algo.wcc() YIELD componentId RETURN count(DISTINCT componentId)"),
         ("algo.triangleCount", "CALL algo.triangleCount() YIELD triangleCount RETURN sum(triangleCount) / 3"),
+        (
+            "algo.localClusteringCoefficient",
+            "CALL algo.localClusteringCoefficient() YIELD localClusteringCoefficient RETURN avg(localClusteringCoefficient)",
+        ),
     ] {
         let mut outs = Vec::new();
         let mut times = Vec::new();

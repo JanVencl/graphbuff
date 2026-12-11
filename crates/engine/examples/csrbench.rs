@@ -192,6 +192,10 @@ fn run<S: GraphStore>(name: &str, mut store: S, cfg: &Config) -> Result<()> {
         ("algo.pageRank (20 iterations)", "CALL algo.pageRank() YIELD score RETURN max(score)"),
         ("algo.wcc", "CALL algo.wcc() YIELD componentId RETURN count(DISTINCT componentId)"),
         ("algo.triangleCount", "CALL algo.triangleCount() YIELD triangleCount RETURN sum(triangleCount) / 3"),
+        (
+            "algo.localClusteringCoefficient",
+            "CALL algo.localClusteringCoefficient() YIELD localClusteringCoefficient RETURN avg(localClusteringCoefficient)",
+        ),
         ("algo.k1coloring", "CALL algo.k1coloring() YIELD color RETURN max(color) + 1"),
         (
             "algo.modularity (community = id)",
