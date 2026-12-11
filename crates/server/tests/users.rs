@@ -195,6 +195,11 @@ fn http_transactions_check_roles_and_owners() {
     let set = "MATCH (n) CALL db.create.setNodeVectorProperty(n, 'v', [1])";
     assert_eq!(run(&rita, set).status, 403);
     assert_eq!(query(addr, &rita, set).status, 403);
+    // So is the write form of a graph algorithm; its stats form only reads.
+    let algo = "CALL algo.wcc.write({writeProperty: 'c'})";
+    assert_eq!(run(&rita, algo).status, 403);
+    assert_eq!(query(addr, &rita, algo).status, 403);
+    assert_eq!(query(addr, &rita, "CALL algo.wcc.stats()").status, 200);
     assert_eq!(run(&rita, "MATCH (n) RETURN count(n)").status, 200);
     // Another user cannot use it.
     assert_eq!(run(&ed, "MATCH (n) RETURN count(n)").status, 404);
@@ -207,6 +212,7 @@ fn http_transactions_check_roles_and_owners() {
     assert_eq!(r.status, 400, "{}", r.body);
     assert_eq!(http(addr, "DELETE", &path, Some(&basic("root", "rootpw")), None).status, 200);
     assert_eq!(query(addr, &ed, set).status, 200);
+    assert_eq!(query(addr, &ed, algo).status, 200);
 }
 
 #[test]
@@ -965,12 +971,13 @@ fn api_tokens_over_http() {
 
     // What each may do: (statement, its status with each token).
     let all = [&admin_write, &admin_read, &ed_write, &ed_read, &rita_write, &nobody_write, &movies, &given];
-    let cases: [(&str, [u16; 8]); 20] = [
+    let cases: [(&str, [u16; 8]); 21] = [
         ("MATCH (n) RETURN count(n)", [200, 200, 200, 200, 200, 403, 403, 200]),
         ("EXPLAIN CREATE (:P)", [200, 200, 200, 200, 200, 403, 403, 200]),
         ("PROFILE CREATE (:P)", [200, 403, 200, 403, 403, 403, 403, 200]),
         ("CREATE (:P {n: 1})", [200, 403, 200, 403, 403, 403, 403, 200]),
         ("MATCH (p:P) CALL db.create.setNodeVectorProperty(p, 'v', [1.0])", [200, 403, 200, 403, 403, 403, 403, 200]),
+        ("CALL algo.wcc.write({writeProperty: 'c'})", [200, 403, 200, 403, 403, 403, 403, 200]),
         ("CREATE INDEX i IF NOT EXISTS FOR (p:P) ON (p.n)", [200, 403, 200, 403, 403, 403, 403, 200]),
         ("USE movies MATCH (n) RETURN count(n)", [200, 200, 200, 200, 200, 403, 200, 200]),
         ("USE films CREATE (:M)", [200, 403, 200, 403, 403, 403, 200, 200]),

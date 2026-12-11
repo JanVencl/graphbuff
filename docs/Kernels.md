@@ -80,6 +80,9 @@ the call; a null value counts as left out.
 | `algo.conductance(config)` | `community, conductance` | each community's conductance; `communityProperty` (required), `relationshipWeightProperty` (none: weight 1), below |
 | `algo.bfs(sourceNode, config)` | `node, depth` | from a node or a list (those outside `nodeLabels` left out); `maxDepth` (-1 = none); nearest first |
 
+Every algorithm but `algo.bfs`, `algo.modularity` and `algo.conductance` also has a
+`.stats` and a `.write` form ([Stats and write forms](#stats-and-write-forms)).
+
 Every `algo.*` procedure returns the same result on any number of CPU threads, and the
 same on the GPU backend as on the CPU (PageRank scores bit for bit). A component is
 identified by its smallest node id, or with `consecutiveIds` by 0, 1, 2, … in the order of
@@ -299,6 +302,100 @@ RETURN node.name, score ORDER BY score DESC LIMIT 10
 
 On the `csrbench` graph (100,000 nodes, 1.3 million relationships, in memory): PageRank
 104 ms, components 52 ms, triangles 184 ms.
+
+### Stats and write forms
+
+The per-node algorithms (all of the above but `algo.bfs`, `algo.modularity` and
+`algo.conductance`) come in three forms, as in Neo4j GDS:
+
+* `algo.<name>(config)`: the stream form above, one row per node.
+* `algo.<name>.stats(config)`: runs the same computation and changes nothing. It yields
+  one row: a summary of the result, then `computeMillis`.
+* `algo.<name>.write(config)`: runs it and sets node property `writeProperty` of every
+  node it covered. It yields the stats row, then `writeMillis` and
+  `nodePropertiesWritten`.
+
+All three take the same configuration. The write form also takes `writeProperty`, a
+non-empty string, which it requires; for the stream and stats forms it is an unknown
+setting.
+
+| Procedure | `.stats` columns before `computeMillis` | `.write` stores |
+|---|---|---|
+| `algo.wcc`, `algo.scc` | `componentCount, componentDistribution` | `componentId` |
+| `algo.labelPropagation` | `communityCount, ranIterations, didConverge, communityDistribution` | `communityId` |
+| `algo.louvain` | `communityCount, ranLevels, modularity, modularities, didConverge, communityDistribution` | `communityId`, or with `includeIntermediateCommunities` the list `intermediateCommunityIds` |
+| `algo.leiden` | `communityCount, ranLevels, modularity, modularities, nodeCount, didConverge, communityDistribution` | as `algo.louvain` |
+| `algo.k1coloring` | `nodeCount, colorCount, ranIterations, didConverge` | `color` |
+| `algo.kcore` | `degeneracy` | `coreValue` |
+| `algo.triangleCount` | `globalTriangleCount, nodeCount` | `triangleCount` |
+| `algo.localClusteringCoefficient` | `averageClusteringCoefficient, nodeCount` | `localClusteringCoefficient` |
+| `algo.pageRank` | `ranIterations, didConverge, centralityDistribution` | `score` |
+
+The columns:
+
+* `nodeCount`: the nodes the computation covered (those of `nodeLabels`).
+* `componentCount`, `communityCount`: the distinct ids among them.
+* `componentDistribution`, `communityDistribution`: the sizes of the components or
+  communities. `min`, `max`, `p50`, `p75`, `p90`, `p95`, `p99` and `p999` are integers;
+  `mean`, the nodes per component, is a float.
+* `centralityDistribution`: the PageRank scores, with the same keys and `stdDev`, all
+  floats.
+* `ranIterations` and `didConverge`:
+  * label propagation: the iterations run, and whether the last one changed no label
+    (rather than reaching `maxIterations`);
+  * PageRank: the iterations run, and whether the last one moved no score by more than
+    `tolerance`;
+  * k1coloring: always 1 and `true`, since the greedy colouring has no conflicts to fix.
+* `ranLevels`: the levels kept, the length of `intermediateCommunityIds`.
+* `modularities`: the modularity of each level at `gamma`; `modularity` is the last one.
+  At `gamma` 1, `algo.modularity` on the written `communityId` gives the same value, up
+  to rounding.
+* `didConverge` (Louvain, Leiden): whether the run stopped at a level that merged nothing,
+  rather than at `maxLevels`.
+* `colorCount`: the colours used. `degeneracy`: the largest core value.
+* `globalTriangleCount`: the triangles in the graph, the sum of `triangleCount` over 3.
+* `averageClusteringCoefficient`: the mean of `localClusteringCoefficient`.
+* `computeMillis`: the time from the start of the call to the end of the computation.
+  `writeMillis`: the time to hand the values over for writing.
+
+Percentiles and means:
+
+* A percentile is the nearest rank: over the `n` sorted values, `pX` is the value at rank
+  `ceil(X/100 × n)`, counted from 1 (`p999` is the 99.9th percentile, at rank
+  `ceil(0.999 × n)`). The rank is worked out in integers, so it is exact.
+* Means and `stdDev` (the population standard deviation) add the values in ascending
+  order.
+* Without nodes, every entry of a distribution map is `null`, as is
+  `averageClusteringCoefficient`; `degeneracy` is 0.
+* Like the stream results, the stats are the same on every run and on any number of
+  threads; only `computeMillis` and `writeMillis` vary.
+
+Writing:
+
+* The write form is a write procedure (mode `WRITE`). A query that calls it is a writing
+  query: it needs write access, and a read-only database, transaction or user refuses it
+  with the error of any other write.
+* It writes only the nodes the computation covered: with `nodeLabels`, those with one of
+  the labels. Other nodes keep their values. A value already there is replaced, whatever
+  its type. `consecutiveIds` applies to the written ids as to the streamed ones.
+* The values are written when the call returns, as for every write procedure. The rest of
+  the query and later statements of the same transaction see them, and a rollback undoes
+  them. A call that fails, times out or is cancelled writes nothing.
+* It runs on the graph the writing query sees, with the CPU kernels, as calls inside a
+  transaction do; the results are the same as on the cached export.
+
+Unlike Neo4j GDS: there are no `mutate` or `estimate` forms, no `writeConcurrency`
+setting, and no relationship writes. The only timing columns are `computeMillis` and
+`writeMillis`: there is no `preProcessingMillis`, `postProcessingMillis` or
+`configuration`. Percentiles are exact nearest-rank values rather than histogram
+estimates. `algo.louvain.stats` also yields `didConverge`.
+
+```cypher
+CALL algo.louvain.write({writeProperty: 'community'}) YIELD communityCount, modularity;
+CALL algo.modularity({communityProperty: 'community'}) YIELD modularity RETURN sum(modularity);
+CALL algo.pageRank.stats({maxIterations: 50}) YIELD ranIterations, didConverge, centralityDistribution
+RETURN ranIterations, didConverge, centralityDistribution.p99;
+```
 
 ## Kernels in query plans
 

@@ -815,7 +815,8 @@ pub trait Kernels: Send + Sync {
     /// `1 - damping` and becomes `(1 - damping) + damping * sum(score(u) / degree(u))` over
     /// the relationships reaching it; nodes without relationships pass nothing on.
     /// Stops after `max_iterations`, or once no score moved by more than `tolerance`.
-    /// Returns the scores and the iterations run.
+    /// Returns the scores, the iterations run, and whether it stopped because no score
+    /// moved by more than `tolerance` (converged).
     fn page_rank(
         &self,
         csr: &Csr,
@@ -824,7 +825,7 @@ pub trait Kernels: Send + Sync {
         damping: f64,
         max_iterations: u32,
         tolerance: f64,
-    ) -> (Vec<f64>, u32);
+    ) -> (Vec<f64>, u32, bool);
 
     /// Weakly connected components over the relationships of `types` (direction
     /// ignored): per node, the smallest node index in its component.
@@ -1265,7 +1266,7 @@ impl Kernels for CpuKernels {
         damping: f64,
         max_iterations: u32,
         tolerance: f64,
-    ) -> (Vec<f64>, u32) {
+    ) -> (Vec<f64>, u32, bool) {
         let n = csr.node_count();
         let base = 1.0 - damping;
         // Hops each node passes its score along.
@@ -1311,10 +1312,10 @@ impl Kernels for CpuKernels {
             let moved = next.iter().zip(&score).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
             score = next;
             if moved <= tolerance {
-                break;
+                return (score, iterations, true);
             }
         }
-        (score, iterations)
+        (score, iterations, false)
     }
 
     fn wcc(&self, csr: &Csr, types: &[u32]) -> Vec<u32> {
@@ -1857,12 +1858,12 @@ mod tests {
         for k in [CpuKernels::with_threads(1), CpuKernels::with_threads(3)] {
             assert_eq!(k.wcc(&csr, &all), [0, 0, 0, 0, 4, 4, 6]);
             assert_eq!(k.triangles(&csr, &all), [1, 2, 2, 1, 0, 0, 0]);
-            let (s, it) = k.page_rank(&csr, &all, Direction::Outgoing, 0.85, 1000, 1e-12);
-            assert!(it < 1000);
+            let (s, it, converged) = k.page_rank(&csr, &all, Direction::Outgoing, 0.85, 1000, 1e-12);
+            assert!(it < 1000 && converged);
             assert_eq!((s[5], s[6]), (1.0 - 0.85, 1.0 - 0.85));
             assert!((s[4] - (0.15 + 0.85 * 0.15)).abs() < 1e-12);
-            let (one, it) = k.page_rank(&csr, &all, Direction::Outgoing, 0.85, 1, 0.0);
-            assert_eq!(it, 1);
+            let (one, it, converged) = k.page_rank(&csr, &all, Direction::Outgoing, 0.85, 1, 0.0);
+            assert_eq!((it, converged), (1, false));
             // Node 0 gets 2 of node 2's 3 hops (two parallel 2 -> 0).
             assert!((one[0] - (0.15 + 0.85 * 0.15 * 2.0 / 3.0)).abs() < 1e-12);
             // 1 and 2 have three neighbours and come first, then 0 and 3 (the self-loop
@@ -1982,7 +1983,7 @@ mod tests {
             for dir in [Direction::Outgoing, Direction::Incoming, Direction::Both] {
                 // `algo.pageRank`'s damping and tolerance; few iterations, as each runs the
                 // same code.
-                let (scores, ran) = cpu.page_rank(csr, &types, dir, 0.85, 5, 1e-7);
+                let (scores, ran, _) = cpu.page_rank(csr, &types, dir, 0.85, 5, 1e-7);
                 let mut v = bits(&scores);
                 v.push(u64::from(ran));
                 out.push((format!("page_rank {dir:?} {names:?}"), v));
