@@ -69,6 +69,7 @@ the call; a null value counts as left out.
 | `algo.pageRank(config)` | `node, score` | `maxIterations` (20), `dampingFactor` (0.85), `tolerance` (1e-7); Neo4j GDS formula |
 | `algo.wcc(config)` | `node, componentId` | weakly connected components; the id of the smallest node in each, or with `consecutiveIds` (false) 0, 1, 2, … in that order |
 | `algo.triangleCount(config)` | `node, triangleCount` | as an undirected simple graph |
+| `algo.localClusteringCoefficient(config)` | `node, localClusteringCoefficient` | `2T / (d(d-1))` as an undirected simple graph; 0 where `d < 2`, below |
 | `algo.k1coloring(config)` | `node, color` | distance-1 colouring as an undirected simple graph: colours 0, 1, 2, … that no two neighbours share; `randomSeed` (0), below |
 | `algo.modularity(config)` | `communityId, modularity` | each community's share of the modularity of the communities in `communityProperty` (required); `relationshipWeightProperty` (none: weight 1), below |
 | `algo.conductance(config)` | `community, conductance` | each community's conductance; `communityProperty` (required), `relationshipWeightProperty` (none: weight 1), below |
@@ -85,6 +86,19 @@ the highest degree. Nodes with more neighbours (a self-loop does not count) come
 then those with a higher draw from a generator seeded with `randomSeed` (any integer; one
 draw per node in id order), then those with a smaller id. The same graph and seed give the
 same colouring; another seed can give another one. A node without neighbours has colour 0.
+
+`algo.triangleCount` and `algo.localClusteringCoefficient` count on the simple undirected
+graph of the chosen nodes and types: direction is ignored (`orientation` is accepted and
+ignored), parallel relationships and the two directions between a pair count once, and
+self-loops do not count.
+
+* `triangleCount` (`T`) is the number of triangles through the node.
+* `localClusteringCoefficient` is `2T / (d(d-1))`, where `d` is the node's number of
+  distinct neighbours, itself left out: the share of its pairs of neighbours that are
+  neighbours too. It is 0 when `d` is 0 or 1. Names and columns follow Neo4j GDS's
+  `gds.localClusteringCoefficient.stream` (`triangleCountProperty` is not taken).
+* The triangle counts come from the same kernel on the CPU and the GPU, and `T` and `d`
+  are integers, so the coefficient is one correctly rounded division, the same on both.
 
 `algo.modularity` and `algo.conductance` score the communities that a node property
 assigns, with the names and columns of Neo4j GDS's `gds.modularity.stream` and

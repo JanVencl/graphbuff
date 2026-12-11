@@ -266,6 +266,25 @@ fn simple_graph(nodes: &[i64], rels: &Rels, types: &[&str]) -> BTreeMap<i64, BTr
     adj
 }
 
+/// The local clustering coefficient of each node of the simple graph over `types`: the
+/// share of its pairs of neighbours that are neighbours too, 0 with fewer than two.
+fn clustering_ref(nodes: &[i64], rels: &Rels, types: &[&str]) -> BTreeMap<i64, f64> {
+    let adj = simple_graph(nodes, rels, types);
+    let coefficient = |n: &i64| {
+        let nb = &adj[n];
+        let d = nb.len() as u64;
+        let linked = nb.iter().map(|b| nb.range(b + 1..).filter(|c| adj[b].contains(c)).count() as u64).sum::<u64>();
+        if d < 2 { 0.0 } else { (2 * linked) as f64 / (d * (d - 1)) as f64 }
+    };
+    nodes.iter().map(|n| (*n, coefficient(n))).collect()
+}
+
+/// node id → local clustering coefficient, from `algo.localClusteringCoefficient(cfg)`.
+fn clustering<S: GraphStore>(db: &Database<S>, cfg: &str) -> BTreeMap<i64, f64> {
+    let call = format!("CALL algo.localClusteringCoefficient({cfg})");
+    per_node(db, &call, "localClusteringCoefficient").into_iter().map(|(n, c)| (n, float(&c))).collect()
+}
+
 /// The next number of SplitMix64 (Vigna's `splitmix64.c`) from `state`.
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -359,6 +378,31 @@ fn check<S: GraphStore>(db: &Database<S>) {
     }
     assert!(cypher.values().sum::<i64>() > 30);
 
+    // Local clustering coefficients: 2T / (d(d-1)) from the triangle counts above and
+    // Cypher's count of distinct neighbours, and the reference over the edge list.
+    let degree: BTreeMap<i64, i64> =
+        rows(db, "MATCH (n) OPTIONAL MATCH (n)--(m) WHERE m <> n RETURN id(n), count(DISTINCT m)")
+            .iter()
+            .map(|r| (int(&r[0]), int(&r[1])))
+            .collect();
+    let got = clustering(db, "");
+    assert_eq!(got.len(), nodes.len());
+    for &n in &nodes {
+        let (t, d) = (cypher.get(&n).copied().unwrap_or(0), degree[&n]);
+        let want = if d < 2 { 0.0 } else { (2 * t) as f64 / (d * (d - 1)) as f64 };
+        assert_eq!(got[&n], want, "clustering at {n}: {t} triangles, {d} neighbours");
+    }
+    assert!(got.values().filter(|c| **c > 0.0 && **c < 1.0).count() > 10, "{got:?}");
+    assert_eq!(got, clustering_ref(&nodes, &rels, &[]));
+    for (types, cfg) in [
+        (vec!["A"], "{relationshipTypes: 'A', orientation: 'REVERSE'}"),
+        (vec!["B", "A"], "{relationshipTypes: ['B', 'A', 'B'], orientation: 'NATURAL'}"),
+        (vec!["B"], "{relationshipTypes: 'B'}"),
+        (vec!["Missing"], "{relationshipTypes: 'Missing', orientation: 'UNDIRECTED'}"),
+    ] {
+        assert_eq!(clustering(db, cfg), clustering_ref(&nodes, &rels, &types), "{cfg}");
+    }
+
     // BFS: hop distances, against shortestPath and the reference.
     let start = nodes[1];
     let got = rows(db, &format!("MATCH (s) WHERE id(s) = {start} CALL algo.bfs(s, {{maxDepth: 3}}) YIELD node, depth RETURN id(node), depth"));
@@ -450,6 +494,11 @@ fn check_node_labels<S: GraphStore>(db: &Database<S>, nodes: &[i64], rels: &Rels
         let got = per_node_int(db, &format!("CALL algo.triangleCount({{{cfg}}})"), "triangleCount");
         assert_eq!(got, triangles_ref(&sub, &sub_rels), "{cfg}: triangles");
         triangles += got.values().sum::<i64>();
+
+        let got = clustering(db, &format!("{{{cfg}}}"));
+        assert_eq!(got, clustering_ref(&sub, &sub_rels, &[]), "{cfg}: clustering");
+        let got = clustering(db, &format!("{{{cfg}, relationshipTypes: 'A'}}"));
+        assert_eq!(got, clustering_ref(&sub, &sub_rels, &["A"]), "{cfg}: clustering of A");
 
         let got = per_node_int(db, &format!("CALL algo.k1coloring({{{cfg}, relationshipTypes: 'A', randomSeed: 5}})"), "color");
         assert_eq!(got, coloring_ref(&sub, &sub_rels, &["A"], 5), "{cfg}: colouring");
@@ -705,6 +754,7 @@ fn composes_errors_and_transactions() {
                 "algo.bfs",
                 "algo.conductance",
                 "algo.k1coloring",
+                "algo.localClusteringCoefficient",
                 "algo.modularity",
                 "algo.pageRank",
                 "algo.triangleCount",
@@ -743,6 +793,18 @@ fn composes_errors_and_transactions() {
         ("CALL algo.k1coloring({orientation: 'SIDEWAYS'})", "orientation must be"),
         ("CALL algo.k1coloring({nodeLabels: ['P', 1]})", "algo.k1coloring: `nodeLabels` holds INTEGER, not a string"),
         ("CALL algo.k1coloring('P')", "algo.k1coloring: the configuration must be a map, not STRING"),
+        (
+            "CALL algo.localClusteringCoefficient({triangleCountProperty: 't'})",
+            "algo.localClusteringCoefficient: unknown setting `triangleCountProperty` (known: nodeLabels, \
+             relationshipTypes, orientation)",
+        ),
+        ("CALL algo.localClusteringCoefficient({randomSeed: 1})", "unknown setting `randomSeed`"),
+        ("CALL algo.localClusteringCoefficient({orientation: 'SIDEWAYS'})", "orientation must be"),
+        (
+            "CALL algo.localClusteringCoefficient({relationshipTypes: 1})",
+            "algo.localClusteringCoefficient: `relationshipTypes` must be a string or a list of strings, not INTEGER",
+        ),
+        ("CALL algo.localClusteringCoefficient(1)", "the configuration must be a map, not INTEGER"),
     ] {
         let e = db.execute(q).unwrap_err();
         assert!(e.to_string().contains(msg), "{q}: {e}");
@@ -776,6 +838,7 @@ fn composes_errors_and_transactions() {
     let opts = graphbuff::QueryOptions::default().with_timeout(std::time::Duration::ZERO);
     for q in [
         "CALL algo.triangleCount()",
+        "CALL algo.localClusteringCoefficient()",
         "CALL algo.k1coloring()",
         "CALL algo.modularity({communityProperty: 'n'})",
         "CALL algo.conductance({communityProperty: 'n'})",
@@ -951,32 +1014,39 @@ fn quality_of_rings_of_cliques() {
     }
 }
 
-/// Zachary's karate club, its 78 friendships among 34 members numbered from 1, split into
-/// its two factions: modularity 0.3715 to four places.
-#[test]
-fn quality_of_the_karate_club() {
-    const FRIENDS: [(i64, i64); 78] = [
-        (2, 1), (3, 1), (3, 2), (4, 1), (4, 2), (4, 3), (5, 1), (6, 1), (7, 1), (7, 5), (7, 6), (8, 1), (8, 2),
-        (8, 3), (8, 4), (9, 1), (9, 3), (10, 3), (11, 1), (11, 5), (11, 6), (12, 1), (13, 1), (13, 4), (14, 1),
-        (14, 2), (14, 3), (14, 4), (17, 6), (17, 7), (18, 1), (18, 2), (20, 1), (20, 2), (22, 1), (22, 2),
-        (26, 24), (26, 25), (28, 3), (28, 24), (28, 25), (29, 3), (30, 24), (30, 27), (31, 2), (31, 9), (32, 1),
-        (32, 25), (32, 26), (32, 29), (33, 3), (33, 9), (33, 15), (33, 16), (33, 19), (33, 21), (33, 23),
-        (33, 24), (33, 30), (33, 31), (33, 32), (34, 9), (34, 10), (34, 14), (34, 15), (34, 16), (34, 19),
-        (34, 20), (34, 21), (34, 23), (34, 24), (34, 27), (34, 28), (34, 29), (34, 30), (34, 31), (34, 32),
-        (34, 33),
-    ];
+/// Zachary's karate club: its 78 friendships among 34 members numbered from 1.
+const KARATE: [(i64, i64); 78] = [
+    (2, 1), (3, 1), (3, 2), (4, 1), (4, 2), (4, 3), (5, 1), (6, 1), (7, 1), (7, 5), (7, 6), (8, 1), (8, 2),
+    (8, 3), (8, 4), (9, 1), (9, 3), (10, 3), (11, 1), (11, 5), (11, 6), (12, 1), (13, 1), (13, 4), (14, 1),
+    (14, 2), (14, 3), (14, 4), (17, 6), (17, 7), (18, 1), (18, 2), (20, 1), (20, 2), (22, 1), (22, 2),
+    (26, 24), (26, 25), (28, 3), (28, 24), (28, 25), (29, 3), (30, 24), (30, 27), (31, 2), (31, 9), (32, 1),
+    (32, 25), (32, 26), (32, 29), (33, 3), (33, 9), (33, 15), (33, 16), (33, 19), (33, 21), (33, 23),
+    (33, 24), (33, 30), (33, 31), (33, 32), (34, 9), (34, 10), (34, 14), (34, 15), (34, 16), (34, 19),
+    (34, 20), (34, 21), (34, 23), (34, 24), (34, 27), (34, 28), (34, 29), (34, 30), (34, 31), (34, 32),
+    (34, 33),
+];
+
+/// The karate club in `db`: `Member` nodes with `id` 1 to 34, `faction` 1 for the officer's
+/// side and 0 for the instructor's, joined by `FRIEND` relationships.
+fn load_karate<S: GraphStore>(db: &Database<S>) {
     // The officer's faction; the others side with the instructor.
     const OFFICER: [i64; 18] = [9, 10, 15, 16, 19, 21, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34];
-    let db = Database::in_memory();
-    rows(&db, &format!("UNWIND range(1, 34) AS i CREATE (:Member {{id: i, faction: CASE WHEN i IN {OFFICER:?} THEN 1 ELSE 0 END}})"));
-    let pairs: Vec<String> = FRIENDS.iter().map(|(a, b)| format!("[{a}, {b}]")).collect();
+    rows(db, &format!("UNWIND range(1, 34) AS i CREATE (:Member {{id: i, faction: CASE WHEN i IN {OFFICER:?} THEN 1 ELSE 0 END}})"));
+    let pairs: Vec<String> = KARATE.iter().map(|(a, b)| format!("[{a}, {b}]")).collect();
     rows(
-        &db,
+        db,
         &format!(
             "UNWIND [{}] AS p MATCH (a:Member {{id: p[0]}}), (b:Member {{id: p[1]}}) CREATE (a)-[:FRIEND]->(b)",
             pairs.join(", ")
         ),
     );
+}
+
+/// The karate club split into its two factions: modularity 0.3715 to four places.
+#[test]
+fn quality_of_the_karate_club() {
+    let db = Database::in_memory();
+    load_karate(&db);
     let cfg = "{communityProperty: 'faction'}";
     // m = 78; L = 33 and 35, d = 76 and 80: (4 m L - d^2) / 4 m^2 = 565/3042 for both.
     let q = modularity_rows(&db, cfg);
@@ -1091,4 +1161,201 @@ fn quality_edge_cases() {
     let empty = Database::in_memory();
     assert!(modularity_rows(&empty, "{communityProperty: 'c'}").is_empty());
     assert!(conductance_rows(&empty, "{communityProperty: 'c', relationshipWeightProperty: 'w'}").is_empty());
+}
+
+/// name → local clustering coefficient, from `algo.localClusteringCoefficient(cfg)` on
+/// nodes with a `name`.
+fn clustering_by_name<S: GraphStore>(db: &Database<S>, cfg: &str) -> BTreeMap<String, f64> {
+    rows(db, &format!("CALL algo.localClusteringCoefficient({cfg}) YIELD node, localClusteringCoefficient RETURN node.name, localClusteringCoefficient"))
+        .iter()
+        .map(|r| {
+            let ResultValue::String(name) = &r[0] else { panic!("{r:?}") };
+            (name.to_string(), float(&r[1]))
+        })
+        .collect()
+}
+
+/// The example of the Neo4j GDS documentation for `gds.localClusteringCoefficient.stream`:
+/// GDS's values.
+#[test]
+fn clustering_of_the_gds_example() {
+    let db = Database::in_memory();
+    rows(
+        &db,
+        "CREATE (alice:Person {name: 'Alice'}), (michael:Person {name: 'Michael'}), \
+         (karin:Person {name: 'Karin'}), (chris:Person {name: 'Chris'}), (will:Person {name: 'Will'}), \
+         (mark:Person {name: 'Mark'}), \
+         (michael)-[:KNOWS]->(karin), (michael)-[:KNOWS]->(chris), (will)-[:KNOWS]->(michael), \
+         (mark)-[:KNOWS]->(michael), (mark)-[:KNOWS]->(will), (alice)-[:KNOWS]->(michael), \
+         (will)-[:KNOWS]->(chris), (chris)-[:KNOWS]->(karin)",
+    );
+    let got = clustering_by_name(&db, "");
+    let want = [
+        ("Alice", 0.0),
+        ("Chris", 0.6666666666666666),
+        ("Karin", 1.0),
+        ("Mark", 1.0),
+        ("Michael", 0.3),
+        ("Will", 0.6666666666666666),
+    ];
+    assert_eq!(got, want.map(|(n, c)| (n.to_string(), c)).into_iter().collect());
+    let avg = rows(&db, "CALL algo.localClusteringCoefficient() YIELD localClusteringCoefficient RETURN avg(localClusteringCoefficient)");
+    assert_eq!(float(&avg[0][0]), 0.6055555555555555);
+    // As GDS's undirected projection of KNOWS, in any orientation.
+    for orientation in ["NATURAL", "REVERSE", "UNDIRECTED"] {
+        let cfg = format!("{{nodeLabels: 'Person', relationshipTypes: 'KNOWS', orientation: '{orientation}'}}");
+        assert_eq!(clustering_by_name(&db, &cfg), got, "{orientation}");
+    }
+    let (nodes, rels) = edges(&db);
+    assert_eq!(clustering(&db, ""), clustering_ref(&nodes, &rels, &[]));
+}
+
+/// Graphs whose coefficients are known: 1 in a complete graph and a lone triangle, 0 in a
+/// star and in cycles of 4 or more.
+#[test]
+fn clustering_known_answers() {
+    let nodes = |n: i64| format!("UNWIND range(0, {}) AS i CREATE (:V {{i: i}})", n - 1);
+    let cycle = |n: i64| {
+        vec![nodes(n), format!("MATCH (a:V), (b:V) WHERE b.i = (a.i + 1) % {n} CREATE (a)-[:E]->(b)")]
+    };
+    let cases: Vec<(&str, Vec<String>, f64)> = vec![
+        ("K2", vec![nodes(2), "MATCH (a:V {i: 0}), (b:V {i: 1}) CREATE (a)-[:E]->(b)".into()], 0.0),
+        ("a triangle", cycle(3), 1.0),
+        ("K5", vec![nodes(5), "MATCH (a:V), (b:V) WHERE a.i < b.i CREATE (a)-[:E]->(b)".into()], 1.0),
+        ("K8", vec![nodes(8), "MATCH (a:V), (b:V) WHERE a.i <> b.i CREATE (a)-[:E]->(b)".into()], 1.0),
+        ("a star", vec!["CREATE (h:V {i: 0}) WITH h UNWIND range(1, 7) AS i CREATE (h)-[:E]->(:V {i: i})".into()], 0.0),
+        ("a cycle of 4", cycle(4), 0.0),
+        ("a cycle of 5", cycle(5), 0.0),
+        ("a cycle of 12", cycle(12), 0.0),
+    ];
+    for (what, statements, want) in cases {
+        let db = Database::in_memory();
+        for s in &statements {
+            rows(&db, s);
+        }
+        let got = clustering(&db, "");
+        assert!(!got.is_empty() && got.values().all(|c| *c == want), "{what}: {got:?}");
+        let (nodes, rels) = edges(&db);
+        assert_eq!(got, clustering_ref(&nodes, &rels, &[]), "{what}");
+    }
+    assert!(clustering(&Database::in_memory(), "").is_empty());
+}
+
+/// Zachary's karate club: average coefficient 0.5706 to four places, as networkx's
+/// `average_clustering` (0.5706384782076823).
+#[test]
+fn clustering_of_the_karate_club() {
+    let db = Database::in_memory();
+    load_karate(&db);
+    let got = clustering(&db, "{relationshipTypes: 'FRIEND'}");
+    assert_eq!(got.len(), 34);
+    let avg = rows(&db, "CALL algo.localClusteringCoefficient() YIELD localClusteringCoefficient RETURN avg(localClusteringCoefficient)");
+    let avg = float(&avg[0][0]);
+    assert_eq!(format!("{avg:.4}"), "0.5706");
+    assert!((avg - 0.5706384782076823).abs() < 1e-12, "{avg}");
+    let (nodes, rels) = edges(&db);
+    assert_eq!(got, clustering_ref(&nodes, &rels, &[]));
+}
+
+/// Self-loops, parallel and two-way relationships, nodes without neighbours or with one,
+/// `nodeLabels` and `relationshipTypes`, and a transaction's own changes.
+#[test]
+fn clustering_edge_cases() {
+    let db = Database::in_memory();
+    // The simple graph: a {b, c, d}, b {a, c, g}, c {a, b, g}, d {a}, e and f none, g {b, c};
+    // triangles a b c and b c g.
+    rows(
+        &db,
+        "CREATE (a:P {name: 'a'}), (b:P {name: 'b'}), (c:P {name: 'c'}), (d:P {name: 'd'}), \
+         (e:P {name: 'e'}), (f:P {name: 'f'}), (g:Q {name: 'g'}), \
+         (a)-[:L]->(b), (b)-[:L]->(a), (b)-[:L]->(c), (b)-[:L]->(c), (c)-[:L]->(a), (a)-[:L]->(a), \
+         (a)-[:L]->(d), (f)-[:L]->(f), (f)-[:L]->(f), \
+         (g)-[:M]->(b), (c)-[:M]->(g), (g)-[:M]->(g), (b)-[:M]->(c)",
+    );
+    let (nodes, rels) = edges(&db);
+    let third = 1.0 / 3.0;
+    let two_thirds = 2.0 / 3.0;
+    for (cfg, types, want) in [
+        ("", vec![], vec![("a", third), ("b", two_thirds), ("c", two_thirds), ("d", 0.0), ("e", 0.0), ("f", 0.0), ("g", 1.0)]),
+        (
+            "{relationshipTypes: 'L', orientation: 'REVERSE'}",
+            vec!["L"],
+            vec![("a", third), ("b", 1.0), ("c", 1.0), ("d", 0.0), ("e", 0.0), ("f", 0.0), ("g", 0.0)],
+        ),
+        (
+            "{relationshipTypes: ['M']}",
+            vec!["M"],
+            vec![("a", 0.0), ("b", 1.0), ("c", 1.0), ("d", 0.0), ("e", 0.0), ("f", 0.0), ("g", 1.0)],
+        ),
+        (
+            "{relationshipTypes: '*', orientation: 'UNDIRECTED'}",
+            vec![],
+            vec![("a", third), ("b", two_thirds), ("c", two_thirds), ("d", 0.0), ("e", 0.0), ("f", 0.0), ("g", 1.0)],
+        ),
+    ] {
+        let want: BTreeMap<String, f64> = want.into_iter().map(|(n, c)| (n.to_string(), c)).collect();
+        assert_eq!(clustering_by_name(&db, cfg), want, "{cfg}");
+        assert_eq!(clustering(&db, cfg), clustering_ref(&nodes, &rels, &types), "{cfg}");
+    }
+    // Without g, b and c lose a triangle and a neighbour each.
+    let want = [("a", third), ("b", 1.0), ("c", 1.0), ("d", 0.0), ("e", 0.0), ("f", 0.0)];
+    assert_eq!(clustering_by_name(&db, "{nodeLabels: 'P'}"), want.map(|(n, c)| (n.to_string(), c)).into_iter().collect());
+    assert!(clustering_by_name(&db, "{nodeLabels: 'Missing'}").is_empty());
+    let want = [("g", 0.0)];
+    assert_eq!(clustering_by_name(&db, "{nodeLabels: 'Q'}"), want.map(|(n, c)| (n.to_string(), c)).into_iter().collect());
+
+    // Inside a transaction, the procedure sees its changes: h joins a, b and c, so a has the
+    // triangles a b c, a b h, a c h among four neighbours.
+    let q = "CALL algo.localClusteringCoefficient({nodeLabels: 'P'}) YIELD node, localClusteringCoefficient \
+             WHERE node.name IN ['a', 'h'] RETURN node.name, localClusteringCoefficient ORDER BY node.name";
+    let mut tx = db.begin().unwrap();
+    tx.execute("MATCH (a {name: 'a'}), (b {name: 'b'}), (c {name: 'c'}) CREATE (h:P {name: 'h'}), (h)-[:L]->(a), (b)-[:L]->(h), (h)-[:M]->(c)")
+        .unwrap();
+    let got = tx.execute(q).unwrap().rows;
+    assert_eq!(
+        got,
+        [
+            [ResultValue::String("a".into()), ResultValue::Float(0.5)],
+            [ResultValue::String("h".into()), ResultValue::Float(1.0)],
+        ]
+    );
+    tx.rollback();
+    assert_eq!(rows(&db, q), [[ResultValue::String("a".into()), ResultValue::Float(third)]]);
+}
+
+/// `algo.localClusteringCoefficient` gives the same coefficients on any number of CPU
+/// threads, on a graph large enough for the triangle count and the undirected view to be
+/// split over them.
+#[test]
+fn clustering_is_the_same_on_any_number_of_threads() {
+    let mut g = MemoryGraph::new();
+    let mut state = 0x6a09_e667_f3bc_c908u64;
+    g.begin().unwrap();
+    let ids: Vec<NodeId> = (0..40_000).map(|_| g.create_node(&[], BTreeMap::new()).unwrap()).collect();
+    for k in 0..80_000 {
+        // Mostly inside blocks of 6 nodes, so there are triangles; some self-loops, some
+        // parallel or two-way relationships.
+        let a = splitmix64(&mut state) as usize % ids.len();
+        let b = match k % 25 {
+            0 => a,
+            1 => splitmix64(&mut state) as usize % ids.len(),
+            _ => (a / 6 * 6 + splitmix64(&mut state) as usize % 6).min(ids.len() - 1),
+        };
+        let t = ["A", "B"][k % 2];
+        g.create_relationship(ids[a], ids[b], t, BTreeMap::new()).unwrap();
+        if k % 10 == 0 {
+            g.create_relationship(ids[b], ids[a], t, BTreeMap::new()).unwrap();
+        }
+    }
+    g.commit().unwrap();
+    let db = Database::with_store(g);
+    let (nodes, rels) = edges(&db);
+    for (types, cfg) in [(vec![], ""), (vec!["B"], "{relationshipTypes: 'B'}")] {
+        let want = clustering_ref(&nodes, &rels, &types);
+        assert!(want.values().filter(|c| **c > 0.0 && **c < 1.0).count() > 1000, "{cfg}");
+        for threads in [1, 2, 3, 8] {
+            db.set_kernels(Arc::new(CpuKernels::with_threads(threads)));
+            assert!(clustering(&db, cfg) == want, "{cfg}: {threads} threads");
+        }
+    }
 }

@@ -25,7 +25,7 @@
 //! * writing: `db.create.setNodeVectorProperty()`,
 //!   `db.create.setRelationshipVectorProperty()`;
 //! * graph algorithms: `algo.pageRank`, `algo.wcc`, `algo.triangleCount`,
-//!   `algo.k1coloring`, `algo.bfs`;
+//!   `algo.localClusteringCoefficient`, `algo.k1coloring`, `algo.bfs`;
 //! * community quality: `algo.modularity`, `algo.conductance`.
 //!
 //! ## Graph algorithms
@@ -787,6 +787,24 @@ fn algo_triangles(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<Procedur
     Ok(per_node(&csr, |i| Value::Int(t[i] as i64)))
 }
 
+fn algo_local_clustering(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
+    let cfg = AlgoConfig::parse("algo.localClusteringCoefficient", &args[0], &[])?;
+    let csr = ctx.subgraph(&cfg.labels)?;
+    ctx.check_interrupt()?;
+    let types = csr.type_ids(&cfg.types);
+    let t = ctx.kernels().triangles(&csr, &types);
+    ctx.check_interrupt()?;
+    let view = ctx.undirected(&csr, &types, None)?;
+    ctx.check_interrupt()?;
+    Ok(per_node(&csr, |i| {
+        // Distinct neighbours in the simple graph: the view's row without a self-loop.
+        let row = view.neighbors(i as u32);
+        let d = (row.len() - usize::from(row.binary_search(&(i as u32)).is_ok())) as u64;
+        // Both integers are exact, so the quotient is rounded once.
+        Value::Float(if d < 2 { 0.0 } else { (2 * t[i]) as f64 / (d * (d - 1)) as f64 })
+    }))
+}
+
 fn algo_k1_coloring(ctx: &ProcedureContext<'_>, args: &[Value]) -> Result<ProcedureRows> {
     let cfg = AlgoConfig::parse("algo.k1coloring", &args[0], &[("randomSeed", ProcedureType::Integer, Value::Int(0))])?;
     let csr = ctx.subgraph(&cfg.labels)?;
@@ -1127,6 +1145,15 @@ fn register_builtins(p: &mut Procedures) {
                  relationshipTypes.",
             ),
         algo_triangles,
+    );
+    add(
+        ProcedureSignature::new("algo.localClusteringCoefficient", NONE, ["node", "localClusteringCoefficient"])
+            .optional("config", config())
+            .description(
+                "Local clustering coefficient of each node, as an undirected simple graph: 2T / (d(d-1)), T the \
+                 triangles through it and d its neighbours; 0 if d < 2. Config: nodeLabels, relationshipTypes.",
+            ),
+        algo_local_clustering,
     );
     add(
         ProcedureSignature::new("algo.k1coloring", NONE, ["node", "color"])
