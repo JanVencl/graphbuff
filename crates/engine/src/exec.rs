@@ -327,10 +327,15 @@ impl Executor<'_> {
             self.check_interrupt()?;
             let env = Env::new(&frame.scope, &row);
             let values: Vec<Value> = args.iter().map(|a| self.eval(a, &env)).collect::<Result<_>>()?;
+            // While the transaction has changed nothing, the store is the committed state
+            // and the procedure can read its cached export; once it has, never again.
+            if self.committed.is_some() && !self.store().pending_changes().is_empty() {
+                self.committed = None;
+            }
             let ctx = crate::procedures::ProcedureContext {
                 store: self.store(),
                 procedures: &self.procedures,
-                accel: None,
+                accel: self.committed.as_ref(),
                 interrupt: self.interrupt.as_ref(),
                 embedder: self.embedder.as_ref(),
                 writes: Some(Default::default()),

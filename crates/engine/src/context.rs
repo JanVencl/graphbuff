@@ -169,6 +169,10 @@ pub(crate) struct Executor<'s> {
     /// Kernels for a read query on a committed state ([`crate::accel`]); `None` runs
     /// everything on rows.
     pub accel: Option<crate::accel::Accel>,
+    /// For a writing query: the kernels and caches of the last committed state, which the
+    /// open transaction starts from. A write procedure called before the transaction has
+    /// changed anything reads the cached export through them; the first change drops them.
+    pub committed: Option<crate::accel::Accel>,
     /// What `vector.embed` runs; `None`: it fails.
     pub embedder: Option<std::sync::Arc<dyn crate::embed::Embedder>>,
     /// Nodes this query deleted, and the relationships it deleted with their types:
@@ -247,6 +251,7 @@ impl<'s> Executor<'s> {
             procedures: crate::procedures::Procedures::builtin(),
             interrupt: None,
             accel: None,
+            committed: None,
             embedder: None,
             deleted_nodes: Default::default(),
             deleted_rels: HashMap::new(),

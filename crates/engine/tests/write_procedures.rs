@@ -172,3 +172,61 @@ fn inside_transactions() {
     tx.commit().unwrap();
     assert_eq!(rows(&db, "MATCH (p:P) RETURN p.v"), ["[1.0, 2.0]"]);
 }
+
+/// `test.export(node)`: the id of the CSR export the call reads (`ctx.csr()`), after which
+/// it sets `seen` on `node`, so that a later call in the same transaction follows a change.
+fn with_export(db: &Database) {
+    db.register_procedure(
+        ProcedureSignature::new("test.export", ["node"], ["export"]).input_types([ProcedureType::Node]).writes(),
+        |ctx, args| {
+            let id = ctx.csr()?.id();
+            ctx.set_property(&args[0], "seen", Value::Bool(true))?;
+            Ok(vec![vec![Value::Int(id as i64)]])
+        },
+    )
+    .unwrap();
+}
+
+/// A write procedure reads the committed state's cached export while its transaction has
+/// changed nothing, and one built for the call once it has.
+#[test]
+fn write_procedures_read_the_cached_export_until_a_change() {
+    let db = Database::in_memory();
+    with_export(&db);
+    run(&db, "CREATE (:P {k: 1}), (:P {k: 2})-[:R]->(:P {k: 3})");
+    let ids = |r: QueryResult| r.rows.iter().map(|row| row[0].to_string()).collect::<Vec<_>>();
+    let cached = || db.csr().unwrap().id().to_string();
+
+    // Nothing changed before the call: the cached export.
+    let before = cached();
+    assert_eq!(ids(run(&db, "MATCH (p:P {k: 1}) CALL test.export(p) YIELD export RETURN export")), [before]);
+
+    // The first call's change comes before the second: only the first reads the cache.
+    let before = cached();
+    let got = ids(run(&db, "MATCH (p:P) WITH p ORDER BY p.k CALL test.export(p) YIELD export RETURN export"));
+    assert_eq!(got[0], before);
+    assert!(got[1..].iter().all(|id| *id != before), "{got:?}");
+
+    // A write clause before the call: built for the call.
+    let before = cached();
+    let got = ids(run(&db, "CREATE (q:P {k: 4}) WITH q CALL test.export(q) YIELD export RETURN export"));
+    assert_ne!(got[0], before);
+
+    // In an explicit transaction: the cache until its first change.
+    let before = cached();
+    let mut tx = db.begin().unwrap();
+    let first = ids(tx.execute("MATCH (p:P {k: 1}) CALL test.export(p) YIELD export RETURN export").unwrap());
+    let second = ids(tx.execute("MATCH (p:P {k: 2}) CALL test.export(p) YIELD export RETURN export").unwrap());
+    tx.commit().unwrap();
+    assert_eq!(first, [before.as_str()]);
+    assert_ne!(second, [before]);
+
+    // The results follow the transaction's own changes all the same.
+    run(&db, "CREATE (:Q {k: 1})");
+    let mut tx = db.begin().unwrap();
+    tx.execute("CREATE (:Q {k: 2})").unwrap();
+    let r = tx.execute("CALL algo.wcc.write({writeProperty: 'c'}) YIELD componentCount RETURN componentCount").unwrap();
+    tx.rollback();
+    let committed = rows(&db, "CALL algo.wcc.stats() YIELD componentCount RETURN componentCount");
+    assert_eq!(r.rows[0][0].to_string().parse::<i64>().unwrap(), committed[0].parse::<i64>().unwrap() + 1);
+}

@@ -464,8 +464,14 @@ Writing:
 * The values are written when the call returns, as for every write procedure. The rest of
   the query and later statements of the same transaction see them, and a rollback undoes
   them. A call that fails, times out or is cancelled writes nothing.
-* It runs on the graph the writing query sees, with the CPU kernels, as calls inside a
-  transaction do; the results are the same as on the cached export.
+* It runs on the graph the writing query sees. While the query's transaction has changed
+  nothing (a `CALL algo.<name>.write(…)` on its own, or the first statement of a
+  transaction), that is the last committed state, so the call uses its cached export,
+  undirected views and columns, and the database's kernels (the GPU's with the GPU
+  backend). After a change (a write clause before the call, an earlier statement of the
+  transaction, or an earlier call's writes in the same query) it builds an export of the
+  transaction's state for the call and runs on the CPU kernels. The results are the same
+  either way.
 
 Unlike Neo4j GDS: there are no `mutate` or `estimate` forms, no `writeConcurrency`
 setting, and no relationship writes. The only timing columns are `computeMillis` and
