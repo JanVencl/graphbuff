@@ -534,7 +534,9 @@ listed as planted / Louvain / Leiden / label propagation.
   to about 0.
 * Label propagation merges communities from `mu` 0.2. From 0.5 it ends in one community.
   It converges there (in 8 iterations at 0.5), so the 10-iteration limit is not the
-  cause.
+  cause. The cause is the tie-break: every node takes the smallest of the tied labels, so
+  the same labels win ties everywhere and spread across communities in the first
+  iteration. With ties broken at random per node instead, it does not collapse at 0.5.
 * WCC finds one component at every `mu`, so its NMI and modularity are 0.
 
 ## Kernels in query plans
