@@ -22,9 +22,9 @@
 //! * On [`CpuKernels`]: expand, filter, select, aggregates and Top-N (one pass over host
 //!   data, where the copy would cost as much as the pass), [`Kernels::scc`],
 //!   [`Kernels::louvain_local_moving`], [`Kernels::aggregate_communities`],
-//!   [`Kernels::leiden_refinement`], kernels below [`WgpuKernels::with_min_work`]
-//!   relationships (entries of an undirected view, values of k-means vectors), and anything
-//!   the device cannot hold.
+//!   [`Kernels::leiden_refinement`], [`Kernels::sllpa_listen`], kernels below
+//!   [`WgpuKernels::with_min_work`] relationships (entries of an undirected view, values of
+//!   k-means vectors), and anything the device cannot hold.
 //! * A device error (out of memory, lost device) turns the backend off; everything runs on
 //!   the CPU from then on.
 //! * The CSR adjacency is copied to the GPU once per export ([`Csr::id`]), one layout (type
@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use graphbuff_core::{
-    Aggregates, CmpOp, Column, CpuKernels, Csr, Direction, Error, ExpandBatch, Hop, KMeansMetric, Kernels, LeidenSettings, LocalMoving,
+    Aggregates, CmpOp, Column, CpuKernels, Csr, Direction, Error, ExpandBatch, Hop, KMeansMetric, Kernels, LabelMemory, LeidenSettings, LocalMoving,
     LouvainSettings, Refinement,
     Mask, Result, UndirectedGraph, Value, VectorRows, VectorScores, VectorSimilarity, hop_degree, kernels::tie_key,
     layouts, rng::SplitMix64,
@@ -439,6 +439,10 @@ impl Kernels for WgpuKernels {
             return r;
         }
         self.cpu.label_propagation_step(graph, classes, labels, seed)
+    }
+
+    fn sllpa_listen(&self, graph: &UndirectedGraph, memory: &LabelMemory, seed: u64) -> Vec<u32> {
+        self.cpu.sllpa_listen(graph, memory, seed)
     }
 
     fn louvain_local_moving(

@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use crate::leiden::{LeidenSettings, Refinement};
 use crate::louvain::{LocalMoving, LouvainSettings};
 use crate::rng::SplitMix64;
+use crate::sllpa::LabelMemory;
 use crate::store::VectorSimilarity;
 use crate::{Csr, CsrAdjacency, Direction, Error, GraphStore, RelId, Result, UndirectedGraph, Value};
 
@@ -939,6 +940,14 @@ pub trait Kernels: Send + Sync {
     fn label_propagation_step(&self, graph: &UndirectedGraph, classes: &[Vec<u32>], labels: &mut [u32], seed: u64)
     -> usize;
 
+    /// One iteration of speaker–listener label propagation over `graph` at the iteration
+    /// `memory` is at (`memory.size() - 1`): every node speaks a label drawn from its
+    /// memory ([`spoken_label`](crate::sllpa::spoken_label)), then each hears the label its
+    /// neighbours' weight votes for most ([`heard_label`](crate::sllpa::heard_label)).
+    /// Returns the heard labels. Every node draws from a stream of its own and reads
+    /// `memory` as given, so the order of nodes does not matter.
+    fn sllpa_listen(&self, graph: &UndirectedGraph, memory: &LabelMemory, seed: u64) -> Vec<u32>;
+
     /// One level of Louvain's local moving over `graph`, updating `community` (per node,
     /// a node index standing for its community) in place.
     ///
@@ -1677,6 +1686,16 @@ impl Kernels for CpuKernels {
             }
         }
         changed
+    }
+
+    fn sllpa_listen(&self, graph: &UndirectedGraph, memory: &LabelMemory, seed: u64) -> Vec<u32> {
+        let n = graph.node_count();
+        let spoken = self.split(n, |r| r.map(|v| crate::sllpa::spoken_label(memory, v as u32, seed)).collect::<Vec<u32>>()).concat();
+        let parts = self.split_by_work(n, |v| graph.neighbors(v as u32).len(), |r| {
+            let mut votes = Vec::new();
+            r.map(|v| crate::sllpa::heard_label(graph, memory, &spoken, v as u32, seed, &mut votes)).collect::<Vec<u32>>()
+        });
+        parts.concat()
     }
 
     fn louvain_local_moving(

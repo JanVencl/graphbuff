@@ -165,6 +165,22 @@ the same notes.
   and community file given by path (`--snap`), loaded through the bulk import. `csrbench`
   has rows for `algo.wcc.stats` and `algo.wcc.write`, `gpubench` one for
   `algo.k1coloring`. See [Community detection quality](docs/Kernels.md#community-detection-quality).
+- `algo.sllpa` (`node, communityIds`), with `.stats` (`communityCount, ranIterations,
+  overlappingNodeCount, communityDistribution`) and `.write` (the list `communityIds`):
+  overlapping communities by speaker–listener label propagation over the undirected
+  graph, weighted by `relationshipWeightProperty` or not, as Neo4j GDS's `gds.sllpa`.
+  Every node remembers its own label; in each of `maxIterations` (20) iterations every
+  node speaks a label drawn from its memory to all its neighbours and remembers the label
+  heard with the most weight, a tie drawn. A node keeps the labels of at least
+  `minAssociationStrength` (0.2) of its memory, and at least its most frequent one. All
+  draws come from SplitMix64 streams per node and iteration of `randomSeed` (0, any
+  integer), so the result is the same on every run and any number of threads. A
+  community's id is the node id its label started at (labels kept by the same nodes are
+  one community), or with `consecutiveIds: true` 0, 1, 2, … in that order; a node's ids
+  are ascending. Takes `nodeLabels` and `relationshipTypes`. CPU only: on the GPU backend
+  it runs on the CPU. In Rust: `sllpa::sllpa` with `SllpaSettings`, a
+  `LabelMemory`, `Kernels::sllpa_listen` (one iteration), and `SplitMix64::stream` for
+  derived streams. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
 
 ### Changed
 

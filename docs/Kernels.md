@@ -74,6 +74,7 @@ the call; a null value counts as left out.
 | `algo.k1coloring(config)` | `node, color` | distance-1 colouring as an undirected simple graph: colours 0, 1, 2, … that no two neighbours share; `randomSeed` (0), below |
 | `algo.kcore(config)` | `node, coreValue` | core value as an undirected simple graph: the largest `k` with the node in the k-core, below |
 | `algo.labelPropagation(config)` | `node, communityId` | label propagation communities as an undirected weighted graph; `relationshipWeightProperty` (none: weight 1), `seedProperty` (none), `maxIterations` (10), `randomSeed` (0), `consecutiveIds` (false), below |
+| `algo.sllpa(config)` | `node, communityIds` | overlapping communities by speaker–listener label propagation as an undirected weighted graph; `relationshipWeightProperty` (none: weight 1), `maxIterations` (20), `minAssociationStrength` (0.2), `randomSeed` (0), `consecutiveIds` (false), below |
 | `algo.louvain(config)` | `node, communityId, intermediateCommunityIds` | Louvain communities as an undirected weighted graph; `relationshipWeightProperty` (none: weight 1), `seedProperty` (none), `maxLevels` (10), `maxIterations` (10), `tolerance` (0.0001), `gamma` (1.0), `includeIntermediateCommunities` (false), `consecutiveIds` (false), below |
 | `algo.leiden(config)` | `node, communityId, intermediateCommunityIds` | Leiden communities, each connected, as an undirected weighted graph; the settings of `algo.louvain` with `theta` (0.01) and `randomSeed` (0), below |
 | `algo.kmeans(config)` | `node, communityId, distanceFromCentroid, silhouette` | k-means clusters of a vector property; `nodeProperty` (required), `k` (10), `maxIterations` (10), `deltaThreshold` (0.05), `numberOfRestarts` (1), `initialSampler` (`'uniform'`), `seedCentroids` (none), `similarity` (`'EUCLIDEAN'`), `computeSilhouette` (false), `randomSeed` (0), `consecutiveIds` (false); no relationships, below |
@@ -175,6 +176,59 @@ It runs on the GPU with the GPU backend ([GPU kernels](#gpu-kernels)).
   `nodeId`. Unlike GDS: the update order is fixed rather than set by GDS's threads, so the
   result is the same on every run; a seed value is not kept as the community id; and
   `nodeWeightProperty` and `minCommunitySize` are not taken.
+
+`algo.sllpa` finds overlapping communities by speaker–listener label propagation (SLPA,
+Xie, Szymanski and Liu, 2011), deterministically for a given `randomSeed`. A node can be
+in several communities:
+
+* The graph is undirected and weighted as for `algo.labelPropagation`: `orientation` is
+  accepted and ignored, parallel relationships and the two directions between a pair add
+  up, and `relationshipWeightProperty` gives the weights (1 where missing or `null`).
+  Self-loops and pairs of weight 0 do not vote.
+* Memory: every node starts remembering its own label once. Each iteration adds one label
+  to every node's memory, so after `maxIterations` (default 20; 1 to 1,000,000) each
+  holds `maxIterations + 1` labels, counted with repeats.
+* An iteration:
+  * Speaking: every node draws one label from its memory, each with probability count /
+    size, and sends it to all its neighbours.
+  * Listening: every node takes the label with the largest summed weight among the labels
+    its neighbours sent, and adds it to its memory. A tie is drawn among the tied labels.
+    A node without votes adds the label it spoke.
+  * Every node reads the memories as they were before the iteration.
+* Randomness comes only from SplitMix64. In iteration `t` (from 0), node `v` draws from
+  `SplitMix64::new(seed).stream(t).stream(v)`, where `stream(k)` is a generator seeded
+  with the number the parent would give after `k` others. Its first number picks the
+  label it speaks (the label at which the counts, added by label, pass the number modulo
+  the memory's size); its second breaks a tie (modulo the number of tied labels, counted
+  by label). `v` is the position in node-id order among the nodes the call covers, and
+  `seed` is `randomSeed` (any integer; a negative one stands for its two's-complement
+  bits). Every node has its own stream, so the result does not depend on the order of
+  nodes or the number of threads.
+* After the last iteration a node keeps each label whose share of its memory (count /
+  size) is at least `minAssociationStrength` (default 0.2, from 0 to 1). A node with no
+  such label keeps its most frequent one, the smallest on a tie, so every node is in at
+  least one community. At strength `s` a node is in at most `1 / s` communities; at 1, in
+  exactly one.
+* Communities: the nodes keeping a label form a community; labels kept by exactly the same
+  nodes are one community. A community's id is the id of the node its label started at
+  (for merged labels, the smallest of those). That node need not be a member. The rule
+  of `algo.wcc` does not carry over: overlapping communities can share their smallest
+  node, but never their starting node. With `consecutiveIds: true` the ids are 0, 1,
+  2, … in the order of those node ids.
+* `communityIds` lists a node's community ids, ascending.
+* One kernel call per iteration (`Kernels::sllpa_listen`), on the CPU with the GPU backend
+  too; the call can be cancelled or time out between iterations.
+* How a node splits its memory between two groups depends on how uniform each group's
+  memories became, so a node shared by two dense groups can end up on one side for some
+  seeds. In two 8-cliques sharing a node, with `maxIterations: 100` and
+  `minAssociationStrength: 0.1`, the shared node keeps both cliques' labels for 34 of the
+  seeds 0 to 39. More iterations make memories more uniform; a lower strength keeps weaker
+  memberships, and some noise from the first iterations.
+* Names and columns follow Neo4j GDS's `gds.sllpa.stream`, with `node` for `nodeId` and
+  `communityIds` as a column of its own rather than in a `values` map. Unlike GDS:
+  `maxIterations` has a default; the draws come from per-node streams of `randomSeed`, so
+  the result is the same on every run and on any number of threads; and relationship
+  weights are taken.
 
 `algo.louvain` finds communities by the Louvain method, deterministically:
 
@@ -400,6 +454,7 @@ setting.
 |---|---|---|
 | `algo.wcc`, `algo.scc` | `componentCount, componentDistribution` | `componentId` |
 | `algo.labelPropagation` | `communityCount, ranIterations, didConverge, communityDistribution` | `communityId` |
+| `algo.sllpa` | `communityCount, ranIterations, overlappingNodeCount, communityDistribution` | the list `communityIds` |
 | `algo.louvain` | `communityCount, ranLevels, modularity, modularities, didConverge, communityDistribution` | `communityId`, or with `includeIntermediateCommunities` the list `intermediateCommunityIds` |
 | `algo.leiden` | `communityCount, ranLevels, modularity, modularities, nodeCount, didConverge, communityDistribution` | as `algo.louvain` |
 | `algo.kmeans` | `communityDistribution, centroids, averageDistanceToCentroid, averageSilhouette` | `communityId` |
@@ -415,7 +470,9 @@ The columns:
 * `componentCount`, `communityCount`: the distinct ids among them.
 * `componentDistribution`, `communityDistribution`: the sizes of the components or
   communities. `min`, `max`, `p50`, `p75`, `p90`, `p95`, `p99` and `p999` are integers;
-  `mean`, the nodes per component, is a float.
+  `mean`, the nodes per component, is a float. For `algo.sllpa` a node counts in each of
+  its communities, so `mean` is the memberships per community.
+* `overlappingNodeCount` (SLLPA): the nodes in more than one community.
 * `centralityDistribution`: the PageRank scores, with the same keys and `stdDev`, all
   floats.
 * `ranIterations` and `didConverge`:
@@ -423,7 +480,8 @@ The columns:
     (rather than reaching `maxIterations`);
   * PageRank: the iterations run, and whether the last one moved no score by more than
     `tolerance`;
-  * k1coloring: always 1 and `true`, since the greedy colouring has no conflicts to fix.
+  * k1coloring: always 1 and `true`, since the greedy colouring has no conflicts to fix;
+  * SLLPA: `ranIterations` only, always `maxIterations`, since it runs them all.
 * `ranLevels`: the levels kept, the length of `intermediateCommunityIds`.
 * `modularities`: the modularity of each level at `gamma`; `modularity` is the last one.
   At `gamma` 1, `algo.modularity` on the written `communityId` gives the same value, up
@@ -608,7 +666,7 @@ distances bit for bit).
 | Label propagation iterations | when the weights give exact sums (below); long rows vote on the CPU |
 | k-means assignment (each Lloyd iteration of `algo.kmeans`) | 16 centroids or more (Euclidean), 48 or more (cosine); near ties on the CPU |
 
-Filters, aggregates, Top-N, expansions, strongly connected components, Louvain, Leiden,
+Filters, aggregates, Top-N, expansions, strongly connected components, SLLPA, Louvain, Leiden,
 k-means++ seeding, centroid updates, `distanceFromCentroid`, silhouettes, modularity and
 conductance stay on the CPU, as do kernels reading fewer than 262,144 relationships
 (`WgpuKernels::with_min_work`; entries of the undirected view for colouring, core values
