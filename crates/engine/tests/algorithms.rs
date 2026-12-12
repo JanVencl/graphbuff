@@ -203,6 +203,48 @@ fn wcc_ref(nodes: &[i64], rels: &Rels, types: &[&str]) -> BTreeMap<i64, i64> {
     nodes.iter().map(|&n| (n, reach(n))).collect()
 }
 
+/// Seeded weakly connected components: groups of nodes joined by relationships of `types`
+/// or by a shared seed in `seeds` (node id → seed; a negative one: none). A group's id is
+/// its smallest seed, or without one the largest seed + 1 + its smallest node id.
+fn wcc_seeded_ref(nodes: &[i64], rels: &Rels, types: &[&str], seeds: &BTreeMap<i64, i64>) -> BTreeMap<i64, i64> {
+    let seed = |n: &i64| seeds.get(n).copied().filter(|s| *s >= 0);
+    let mut adj: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (a, b) in hops(rels, types, "UNDIRECTED") {
+        adj.entry(a).or_default().push(b);
+    }
+    let mut by_seed: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for n in nodes {
+        if let Some(s) = seed(n) {
+            by_seed.entry(s).or_default().push(*n);
+        }
+    }
+    for group in by_seed.values() {
+        for pair in group.windows(2) {
+            adj.entry(pair[0]).or_default().push(pair[1]);
+            adj.entry(pair[1]).or_default().push(pair[0]);
+        }
+    }
+    let base = by_seed.keys().last().map_or(0, |s| s + 1);
+    let mut out = BTreeMap::new();
+    for &n in nodes {
+        if out.contains_key(&n) {
+            continue;
+        }
+        let mut seen = BTreeSet::from([n]);
+        let mut queue = VecDeque::from([n]);
+        while let Some(x) = queue.pop_front() {
+            for &y in adj.get(&x).into_iter().flatten() {
+                if seen.insert(y) {
+                    queue.push_back(y);
+                }
+            }
+        }
+        let id = seen.iter().filter_map(seed).min().unwrap_or_else(|| base + seen.first().unwrap());
+        out.extend(seen.into_iter().map(|m| (m, id)));
+    }
+    out
+}
+
 /// Strongly connected components by mutual reachability: per node, the smallest id that it
 /// reaches over `types` (in their direction) and that reaches it.
 fn scc_ref(nodes: &[i64], rels: &Rels, types: &[&str]) -> BTreeMap<i64, i64> {
@@ -645,6 +687,7 @@ fn check<S: GraphStore>(db: &Database<S>) {
     check_consecutive_ids(db);
     check_label_propagation(db);
     check_sllpa(db);
+    check_wcc_seeds(db);
     check_louvain(db);
     check_leiden(db);
     check_quality(db);
@@ -754,6 +797,44 @@ fn check_label_propagation<S: GraphStore>(db: &Database<S>) {
     assert_ne!(lpa(db, ""), lpa(db, "{seedProperty: 'seed'}"));
     assert_ne!(lpa(db, ""), lpa(db, "{randomSeed: 7}"));
     assert_eq!(lpa(db, ""), lpa(db, "{randomSeed: 0}"));
+}
+
+/// `algo.wcc` with `seedProperty`: the seeds of label propagation (some negative or null),
+/// with relationship types and labelled subgraphs; then its own written ids as seeds.
+fn check_wcc_seeds<S: GraphStore>(db: &Database<S>) {
+    let (nodes, rels) = edges(db);
+    let labels = labels(db);
+    let seeds = int_property(db, "seed");
+    for (want, types, cfg) in [
+        (vec![], vec![], "{seedProperty: 'seed'}"),
+        (vec![], vec!["B"], "{seedProperty: 'seed', relationshipTypes: 'B', orientation: 'REVERSE'}"),
+        (vec!["X", "Y"], vec!["A"], "{seedProperty: 'seed', nodeLabels: ['X', 'Y'], relationshipTypes: 'A'}"),
+        (vec!["Missing"], vec![], "{seedProperty: 'seed', nodeLabels: 'Missing'}"),
+    ] {
+        let keep: BTreeSet<i64> = nodes
+            .iter()
+            .copied()
+            .filter(|n| want.is_empty() || labels[n].iter().any(|l| want.contains(&l.as_str())))
+            .collect();
+        let (sub, sub_rels) = induced(&nodes, &rels, &keep);
+        let got = per_node_int(db, &format!("CALL algo.wcc({cfg})"), "componentId");
+        assert_eq!(got, wcc_seeded_ref(&sub, &sub_rels, &types, &seeds), "{cfg}");
+        if want.is_empty() {
+            // Seeds 0, 1 and 2 join components, and others have no seed.
+            let ids: BTreeSet<i64> = got.values().copied().collect();
+            assert!(ids.contains(&0) && ids.iter().filter(|c| **c > 2).count() > 2, "{cfg}: {ids:?}");
+        }
+    }
+    // Without any seed, the ids are those without seedProperty.
+    assert_eq!(per_node_int(db, "CALL algo.wcc({seedProperty: 'noSuchKey'})", "componentId"), wcc_ref(&nodes, &rels, &[]));
+    // Written ids as seeds give the same ids again.
+    for types in ["'A'", "'B'"] {
+        let plain = per_node_int(db, &format!("CALL algo.wcc({{relationshipTypes: {types}}})"), "componentId");
+        rows(db, &format!("CALL algo.wcc.write({{relationshipTypes: {types}, writeProperty: 'wcc'}})"));
+        let cfg = format!("CALL algo.wcc({{relationshipTypes: {types}, seedProperty: 'wcc'}})");
+        assert_eq!(per_node_int(db, &cfg, "componentId"), plain, "{types}");
+    }
+    rows(db, "MATCH (n) REMOVE n.wcc");
 }
 
 /// `algo.k1coloring`: the reference colouring of the chosen types with the chosen seed, the
@@ -1108,6 +1189,9 @@ fn composes_errors_and_transactions() {
                 "algo.kmeans",
                 "algo.kmeans.stats",
                 "algo.kmeans.write",
+                "algo.knn",
+                "algo.knn.stats",
+                "algo.knn.write",
                 "algo.labelPropagation",
                 "algo.labelPropagation.stats",
                 "algo.labelPropagation.write",
@@ -1142,7 +1226,10 @@ fn composes_errors_and_transactions() {
         )
     );
     for (q, msg) in [
-        ("CALL algo.wcc({colour: 1})", "unknown setting `colour` (known: nodeLabels, relationshipTypes, orientation, consecutiveIds)"),
+        (
+            "CALL algo.wcc({colour: 1})",
+            "unknown setting `colour` (known: nodeLabels, relationshipTypes, orientation, seedProperty, consecutiveIds)",
+        ),
         ("CALL algo.pageRank({orientation: 'SIDEWAYS'})", "orientation must be"),
         ("CALL algo.pageRank({dampingFactor: 1.5})", "dampingFactor"),
         ("CALL algo.bfs(1)", "sourceNode must be a node"),
@@ -2109,6 +2196,132 @@ fn kcore_is_the_same_on_any_number_of_threads() {
             assert!(kcore(&db, cfg) == want, "{cfg}: {threads} threads");
         }
     }
+}
+
+/// `algo.wcc` component ids by node name.
+fn wcc_by_name<S: GraphStore>(db: &Database<S>, cfg: &str) -> BTreeMap<String, i64> {
+    rows(db, &format!("CALL algo.wcc({cfg}) YIELD node, componentId RETURN node.name, componentId"))
+        .iter()
+        .map(|r| {
+            let ResultValue::String(name) = &r[0] else { panic!("{r:?}") };
+            (name.to_string(), int(&r[1]))
+        })
+        .collect()
+}
+
+/// `seedProperty`: written ids stay stable across changes, seeded components that join
+/// take the smallest seed, and a component without one gets an id above the largest seed.
+#[test]
+fn wcc_seed_property() {
+    let db = Database::in_memory();
+    rows(&db, "CREATE (:P {name: 'a'})-[:L]->(:P {name: 'b'}), (:P {name: 'c'})-[:L]->(:P {name: 'd'}), (:P {name: 'e'})");
+    rows(&db, "CREATE (:P {name: 'f'})-[:L]->(:P {name: 'g'})");
+    let id = ids_by_name(&db);
+    let named = |pairs: &[(&str, i64)]| pairs.iter().map(|(n, c)| (n.to_string(), *c)).collect::<BTreeMap<_, _>>();
+
+    // The write form stores the ids the stream form yields.
+    let r = rows(&db, "CALL algo.wcc.write({writeProperty: 'comp'}) YIELD componentCount, nodePropertiesWritten");
+    assert_eq!(r[0], [ResultValue::Int(4), ResultValue::Int(7)]);
+    let first = wcc_by_name(&db, "");
+    let written = rows(&db, "MATCH (n) RETURN n.name, n.comp ORDER BY n.name");
+    assert_eq!(written.iter().map(|r| int(&r[1])).collect::<Vec<_>>(), first.values().copied().collect::<Vec<_>>());
+    // Seeded with them, the same ids.
+    assert_eq!(wcc_by_name(&db, "{seedProperty: 'comp'}"), first);
+
+    // A new node, and an edge that joins e to c and d: the old ids stay, and h gets one
+    // above the largest seed (f's id).
+    rows(&db, "CREATE (:P {name: 'h'})");
+    rows(&db, "MATCH (d {name: 'd'}), (e {name: 'e'}) CREATE (d)-[:L]->(e)");
+    let id = {
+        let mut all = id;
+        all.extend(ids_by_name(&db));
+        all
+    };
+    let h = id["f"] + 1 + id["h"];
+    let want = named(&[
+        ("a", id["a"]),
+        ("b", id["a"]),
+        ("c", id["c"]),
+        ("d", id["c"]),
+        ("e", id["c"]),
+        ("f", id["f"]),
+        ("g", id["f"]),
+        ("h", h),
+    ]);
+    assert_eq!(wcc_by_name(&db, "{seedProperty: 'comp'}"), want);
+    // Written back and run again, every id stays.
+    let r = rows(&db, "CALL algo.wcc.write({seedProperty: 'comp', writeProperty: 'comp'}) YIELD componentCount, nodePropertiesWritten");
+    assert_eq!(r[0], [ResultValue::Int(4), ResultValue::Int(8)]);
+    assert_eq!(rows(&db, "MATCH (n {name: 'h'}) RETURN n.comp")[0][0], ResultValue::Int(h));
+    assert_eq!(wcc_by_name(&db, "{seedProperty: 'comp'}"), want);
+    // Without seeds, the ids are the smallest node ids again.
+    assert_eq!(wcc_by_name(&db, "")["h"], id["h"]);
+
+    // Two seeded components joined: both take the smaller seed.
+    rows(&db, "MATCH (b {name: 'b'}), (g {name: 'g'}) CREATE (b)-[:L]->(g)");
+    let got = wcc_by_name(&db, "{seedProperty: 'comp'}");
+    for n in ["a", "b", "f", "g"] {
+        assert_eq!(got[n], id["a"].min(id["f"]), "{n}");
+    }
+    let r = rows(&db, "CALL algo.wcc.stats({seedProperty: 'comp'}) YIELD componentCount");
+    assert_eq!(r[0][0], ResultValue::Int(3));
+
+    // Seeds of their own: the smallest in a component wins, whatever the node order.
+    rows(&db, "MATCH (n) SET n.s = CASE n.name WHEN 'a' THEN 70 WHEN 'g' THEN 30 WHEN 'd' THEN 500 WHEN 'e' THEN -4 END");
+    let got = wcc_by_name(&db, "{seedProperty: 's'}");
+    assert_eq!((got["a"], got["b"], got["f"], got["g"]), (30, 30, 30, 30));
+    assert_eq!((got["c"], got["d"], got["e"]), (500, 500, 500));
+    // h has no seed (null), so it gets the largest seed + 1 + its id.
+    assert_eq!(got["h"], 501 + id["h"]);
+    // The same seed in two components joins them, as if related.
+    rows(&db, "MATCH (h {name: 'h'}) SET h.s = 500");
+    let got = wcc_by_name(&db, "{seedProperty: 's'}");
+    assert_eq!((got["c"], got["h"]), (500, 500));
+    assert_eq!(rows(&db, "CALL algo.wcc.stats({seedProperty: 's'}) YIELD componentCount")[0][0], ResultValue::Int(2));
+
+    // nodeLabels: only the covered nodes' seeds count, the largest among them too.
+    rows(&db, "MATCH (n) WHERE n.name IN ['c', 'h'] SET n:Q");
+    rows(&db, "MATCH (n {name: 'h'}) SET n.s = null");
+    let got = wcc_by_name(&db, "{seedProperty: 's', nodeLabels: 'Q'}");
+    assert_eq!(got, named(&[("c", id["c"]), ("h", id["h"])]));
+    rows(&db, "MATCH (n {name: 'c'}) SET n.s = 9");
+    let got = wcc_by_name(&db, "{seedProperty: 's', nodeLabels: 'Q'}");
+    assert_eq!(got, named(&[("c", 9), ("h", 10 + id["h"])]));
+
+    // An unseeded component's id must fit in an integer; a seeded one may be the largest.
+    rows(&db, "MATCH (n {name: 'c'}), (d {name: 'd'}) SET n.s = 9223372036854775807, d.s = null");
+    let e = db.execute("CALL algo.wcc({seedProperty: 's'})").unwrap_err().to_string();
+    let over = i64::MAX as u128 + 1 + id["h"] as u128;
+    assert!(e.contains(&format!("algo.wcc: a component without a seed would get id {over}")), "{e}");
+    rows(&db, "MATCH (n {name: 'h'}) SET n.s = 1");
+    let got = wcc_by_name(&db, "{seedProperty: 's'}");
+    assert_eq!((got["c"], got["d"], got["e"], got["h"]), (i64::MAX, i64::MAX, i64::MAX, 1));
+
+    // A seed that is not an integer names the node and the property.
+    for (value, kind) in [("1.5", "FLOAT"), ("'x'", "STRING"), ("[1]", "LIST")] {
+        rows(&db, &format!("MATCH (n {{name: 'e'}}) SET n.s = {value}"));
+        for form in ["algo.wcc", "algo.wcc.stats"] {
+            let e = db.execute(&format!("CALL {form}({{seedProperty: 's'}})")).unwrap_err().to_string();
+            let want = format!("algo.wcc: a seed must be an integer, but `s` of node {} is {kind}", id["e"]);
+            assert!(e.contains(&want), "{form} {value}: {e}");
+        }
+    }
+    let e = db.execute("CALL algo.wcc.write({seedProperty: 's', writeProperty: 'out'})").unwrap_err().to_string();
+    assert!(e.contains("a seed must be an integer, but `s` of node"), "{e}");
+    assert_eq!(rows(&db, "MATCH (n) WHERE n.out IS NOT NULL RETURN count(*)")[0][0], ResultValue::Int(0));
+
+    // consecutiveIds is not for seeds; seedProperty must name a property.
+    for (q, msg) in [
+        ("CALL algo.wcc({seedProperty: 'comp', consecutiveIds: true})", "algo.wcc: `consecutiveIds` cannot be combined with `seedProperty`"),
+        ("CALL algo.wcc.stats({seedProperty: 'comp', consecutiveIds: true})", "cannot be combined with `seedProperty`"),
+        ("CALL algo.wcc({seedProperty: 1})", "algo.wcc: `seedProperty` must be a string, not INTEGER"),
+    ] {
+        let e = db.execute(q).unwrap_err().to_string();
+        assert!(e.contains(msg), "{q}: {e}");
+    }
+    // consecutiveIds false, or seedProperty null, is left out.
+    assert_eq!(wcc_by_name(&db, "{seedProperty: 'comp', consecutiveIds: false}"), wcc_by_name(&db, "{seedProperty: 'comp'}"));
+    assert_eq!(wcc_by_name(&db, "{seedProperty: null, consecutiveIds: true}").values().max(), Some(&2));
 }
 
 /// The components of `algo.scc(cfg)` on nodes with a `name`: each as its names, sorted,
@@ -5039,7 +5252,7 @@ fn kmeans_is_the_same_on_any_number_of_threads() {
 }
 
 /// With the `gpu` feature and a GPU: `algo.k1coloring`, `algo.kcore`,
-/// `algo.labelPropagation` and `algo.kmeans` give the same rows on the GPU backend as on
+/// `algo.labelPropagation`, `algo.kmeans` and `algo.knn` give the same rows on the GPU backend as on
 /// the CPU, bit for bit, over a graph with hubs, self-loops and parallel relationships.
 #[cfg(feature = "gpu")]
 #[test]
@@ -5088,6 +5301,10 @@ fn community_procedures_are_the_same_on_the_gpu() {
          YIELD node, communityId, distanceFromCentroid RETURN id(node), communityId, distanceFromCentroid",
         "CALL algo.kmeans({nodeProperty: 'v', k: 6, similarity: 'COSINE', initialSampler: 'kmeans++', computeSilhouette: true}) \
          YIELD node, communityId, distanceFromCentroid, silhouette RETURN id(node), communityId, distanceFromCentroid, silhouette",
+        "CALL algo.knn({nodeProperty: 'v', topK: 1, similarity: 'EUCLIDEAN'}) \
+         YIELD node1, node2, similarity WITH node1 AS node, node2, similarity RETURN id(node), id(node2), similarity",
+        "CALL algo.knn({nodeProperty: 'v', topK: 1}) \
+         YIELD node1, node2, similarity WITH node1 AS node, node2, similarity RETURN id(node), id(node2), similarity",
     ] {
         let q = format!("{q} ORDER BY id(node)");
         db.set_kernels(cpu.clone());

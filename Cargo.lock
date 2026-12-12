@@ -3436,6 +3436,7 @@ name = "graphbuff-gpu"
 version = "0.7.1"
 dependencies = [
  "bytemuck",
+ "graphbuff-ann",
  "graphbuff-core",
  "naga",
  "wgpu",

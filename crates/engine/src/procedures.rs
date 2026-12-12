@@ -10,7 +10,8 @@
 //! * Procedures only read unless their signature says [`ProcedureMode::Write`].
 //! * Writing procedures change the graph through the context:
 //!   [`ProcedureContext::set_property`], [`add_label`](ProcedureContext::add_label),
-//!   [`remove_label`](ProcedureContext::remove_label).
+//!   [`remove_label`](ProcedureContext::remove_label),
+//!   [`create_relationship`](ProcedureContext::create_relationship).
 //! * A query calling one is a writing query: it runs as a write and needs write access.
 //! * Changes are applied in order when the call returns, so the next input row's call sees
 //!   them; the call itself does not.
@@ -28,10 +29,11 @@
 //!   `algo.localClusteringCoefficient`, `algo.k1coloring`, `algo.kcore`, `algo.bfs`;
 //! * community detection: `algo.labelPropagation`, `algo.louvain`, `algo.leiden`;
 //!   overlapping: `algo.sllpa`;
-//! * clustering of node vectors: `algo.kmeans`;
+//! * node vectors: `algo.kmeans` (clusters), `algo.knn` (a k-nearest-neighbour graph);
 //! * community quality: `algo.modularity`, `algo.conductance`;
 //! * the `.stats` and writing `.write` forms of every graph algorithm above but `algo.bfs`
-//!   and the community quality ones, such as `algo.wcc.stats` and `algo.wcc.write`.
+//!   and the community quality ones, such as `algo.wcc.stats` and `algo.wcc.write`;
+//!   `algo.knn.write` creates relationships, the others set node properties.
 //!
 //! ## Graph algorithms
 //!
@@ -44,6 +46,7 @@
 //!   * `relationshipTypes`: a type or a list; default all;
 //!   * `orientation`: `'NATURAL'`, `'REVERSE'` or `'UNDIRECTED'`;
 //!   * `maxIterations`, `dampingFactor`, `tolerance` (PageRank), `consecutiveIds` (WCC, SCC),
+//!     `seedProperty` (WCC),
 //!     `randomSeed` (colouring), `maxDepth` (BFS), `communityProperty` and
 //!     `relationshipWeightProperty` (modularity, conductance), or
 //!     `relationshipWeightProperty`, `seedProperty`, `maxIterations`, `consecutiveIds` and
@@ -77,7 +80,9 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 mod kmeans;
+mod knn;
 mod modes;
+mod node_vectors;
 
 use modes::{NodeAlgorithm, NodeOutput};
 
@@ -335,6 +340,8 @@ pub(crate) enum ProcedureWrite {
     /// Sets (or with `Null` removes) a property of a node or relationship.
     Property { target: Value, key: String, value: Value },
     Label { node: NodeId, label: String, add: bool },
+    /// Creates a relationship.
+    Relationship { start: NodeId, end: NodeId, rel_type: String, props: BTreeMap<String, Value> },
 }
 
 impl<'a> ProcedureContext<'a> {
@@ -363,6 +370,16 @@ impl<'a> ProcedureContext<'a> {
     /// when the call returns.
     pub fn remove_label(&self, node: NodeId, label: &str) -> Result<()> {
         self.write(ProcedureWrite::Label { node, label: label.to_string(), add: false })
+    }
+
+    /// Creates a relationship of type `rel_type` (not empty) from `start` to `end` with
+    /// properties `props`, as `CREATE` does. Only for [`ProcedureMode::Write`] procedures;
+    /// done when the call returns.
+    pub fn create_relationship(&self, start: NodeId, end: NodeId, rel_type: &str, props: BTreeMap<String, Value>) -> Result<()> {
+        if rel_type.is_empty() {
+            return Err(Error::Semantic("a relationship type must not be empty".into()));
+        }
+        self.write(ProcedureWrite::Relationship { start, end, rel_type: rel_type.to_string(), props })
     }
 
     fn write(&self, change: ProcedureWrite) -> Result<()> {
@@ -822,13 +839,90 @@ fn community_summary(ids: &[i64], before: Vec<Value>, after: Vec<Value>) -> Vec<
 }
 
 fn algo_wcc(ctx: &ProcedureContext<'_>, config: &Value) -> Result<NodeOutput> {
-    let cfg = AlgoConfig::parse("algo.wcc", config, &[("consecutiveIds", ProcedureType::Boolean, Value::Bool(false))])?;
+    const NAME: &str = "algo.wcc";
+    let cfg = AlgoConfig::parse(
+        NAME,
+        config,
+        &[
+            ("seedProperty", ProcedureType::String, Value::Null),
+            ("consecutiveIds", ProcedureType::Boolean, Value::Bool(false)),
+        ],
+    )?;
+    let (seed, consecutive) = (cfg.get("seedProperty").as_str(), cfg.flag("consecutiveIds"));
+    if seed.is_some() && consecutive {
+        return Err(Error::Semantic(format!("{NAME}: `consecutiveIds` cannot be combined with `seedProperty`")));
+    }
     let csr = ctx.subgraph(&cfg.labels)?;
     ctx.check_interrupt()?;
     let comp = ctx.kernels().wcc(&csr, &csr.type_ids(&cfg.types));
     ctx.check_interrupt()?;
-    let ids = community_ids(&csr, &comp, cfg.flag("consecutiveIds"));
+    let ids = match seed {
+        Some(key) => {
+            let seeds = node_groups(ctx, NAME, "seed", &csr, key)?;
+            ctx.check_interrupt()?;
+            seeded_component_ids(NAME, &csr, &comp, &seeds)?
+        }
+        None => community_ids(&csr, &comp, consecutive),
+    };
     Ok(components(&csr, ids, Vec::new()))
+}
+
+/// Per node index of `csr`, the id of its component under `seeds` (per node index, from
+/// [`node_groups`]); `comp` gives each node's component as a node index.
+///
+/// * Components that share a seed are one component, with the smallest seed in it as id.
+/// * A component without a seed has id `s + 1 + v`: `s` the largest seed (-1 if none),
+///   `v` its smallest node id.
+/// * An id above `i64::MAX` fails the call (`name` names it).
+fn seeded_component_ids(name: &str, csr: &Csr, comp: &[u32], seeds: &[Option<u64>]) -> Result<Vec<i64>> {
+    fn root(parent: &mut [u32], mut c: u32) -> u32 {
+        while parent[c as usize] != c {
+            let up = parent[parent[c as usize] as usize];
+            parent[c as usize] = up;
+            c = up;
+        }
+        c
+    }
+    // Join the components that share a seed; the smaller index stays the root.
+    let mut parent: Vec<u32> = (0..comp.len() as u32).collect();
+    let mut first: HashMap<u64, u32> = HashMap::new();
+    for (i, seed) in seeds.iter().enumerate() {
+        if let Some(seed) = *seed {
+            let other = *first.entry(seed).or_insert(comp[i]);
+            let (a, b) = (root(&mut parent, comp[i]), root(&mut parent, other));
+            parent[a.max(b) as usize] = a.min(b);
+        }
+    }
+    let roots: Vec<u32> = comp.iter().map(|&c| root(&mut parent, c)).collect();
+    // Per root, the smallest seed of its nodes.
+    let mut smallest: Vec<Option<u64>> = vec![None; comp.len()];
+    for (i, seed) in seeds.iter().enumerate() {
+        if let Some(seed) = *seed {
+            let s = &mut smallest[roots[i] as usize];
+            *s = Some(s.map_or(seed, |s| s.min(seed)));
+        }
+    }
+    let base = seeds.iter().flatten().max().map_or(0, |&s| u128::from(s) + 1);
+    // In index order, so the first node seen of a component is its smallest.
+    let mut id: Vec<Option<i64>> = vec![None; comp.len()];
+    roots
+        .iter()
+        .enumerate()
+        .map(|(i, &r)| {
+            if let Some(id) = id[r as usize] {
+                return Ok(id);
+            }
+            let wide = smallest[r as usize].map_or_else(|| base + u128::from(csr.node_id(i as u32).0), u128::from);
+            let new = i64::try_from(wide).map_err(|_| {
+                Error::Semantic(format!(
+                    "{name}: a component without a seed would get id {wide} (the largest seed + 1 + its \
+                     smallest node id), which is too large"
+                ))
+            })?;
+            id[r as usize] = Some(new);
+            Ok(new)
+        })
+        .collect()
 }
 
 fn algo_scc(ctx: &ProcedureContext<'_>, config: &Value) -> Result<NodeOutput> {
@@ -1534,8 +1628,10 @@ fn register_builtins(p: &mut Procedures) {
             summary: &["componentCount", "componentDistribution"],
             writes: "its componentId",
             description: "Weakly connected components: per node, the id of the smallest node in its component, \
-                or with consecutiveIds 0, 1, 2, … in that order. Config: nodeLabels, relationshipTypes, \
-                consecutiveIds (false).",
+                or with consecutiveIds 0, 1, 2, … in that order. With seedProperty, a component takes the \
+                smallest integer seed of its nodes, and one without a seed the largest seed + 1 + its smallest \
+                node id. Config: nodeLabels, relationshipTypes, seedProperty, consecutiveIds (false; not with \
+                seedProperty).",
             run: algo_wcc,
         },
     );
@@ -1697,6 +1793,7 @@ fn register_builtins(p: &mut Procedures) {
             run: kmeans::algo_kmeans,
         },
     );
+    knn::register(p);
 }
 
 #[cfg(test)]

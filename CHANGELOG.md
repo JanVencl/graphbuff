@@ -19,6 +19,13 @@ the same notes.
   [Graph algorithms](docs/Kernels.md#graph-algorithms).
 - `consecutiveIds` for `algo.wcc`: with `true`, `componentId` is 0, 1, 2, … in the order
   of each component's smallest node id, instead of that id.
+- `seedProperty` for `algo.wcc`, `algo.wcc.stats` and `algo.wcc.write`: integer seeds
+  from 0 up name the starting components, so ids written by one run stay stable in the
+  next. A component takes its smallest seed (nodes with the same seed are in one
+  component); one without a seed takes the largest seed + 1 + its smallest node id. A
+  seed that is not an integer fails the call, naming the node and the property, and
+  `consecutiveIds: true` cannot be combined with it. See
+  [Graph algorithms](docs/Kernels.md#graph-algorithms).
 - `algo.k1coloring` (`node, color`): a distance-1 colouring as an undirected simple graph,
   colours 0, 1, 2, … that no two neighbours share and at most one more than the highest
   degree. Nodes take the smallest free colour in priority order: more neighbours first,
@@ -165,6 +172,22 @@ the same notes.
   and community file given by path (`--snap`), loaded through the bulk import. `csrbench`
   has rows for `algo.wcc.stats` and `algo.wcc.write`, `gpubench` one for
   `algo.k1coloring`. See [Community detection quality](docs/Kernels.md#community-detection-quality).
+- `algo.knn` (`node1, node2, similarity`), with `.stats` (`nodesCompared,
+  nodePairsConsidered, similarityPairs, similarityDistribution`) and `.write`: the exact
+  k-nearest-neighbour graph of the vectors in `nodeProperty`. Each node gets the `topK`
+  (10) other nodes of highest similarity at least `similarityCutoff` (0), highest first,
+  the smaller node id first on a tie. `similarity` is `'COSINE'` (the default) or
+  `'EUCLIDEAN'`, scored as the vector indexes score: `(1 + cos) / 2` or `1 / (1 + d²)`.
+  Vectors are read and checked as for `algo.kmeans`, from a vector index where one keeps
+  them. The same result on any number of threads, and on the GPU backend, which scores
+  the pairs with `Kernels::vector_scores` and the CPU scores again those near each node's
+  cut. In Rust: `graphbuff_ann::knn::top_k`; `gpubench` has a row for it. See
+  [Graph algorithms](docs/Kernels.md#graph-algorithms).
+- `algo.knn.write` is the first algorithm to write relationships: one per neighbour, of
+  type `writeRelationshipType`, with the similarity in `writeProperty`. As with the other
+  write forms, they are created when the call returns, later statements of the
+  transaction see them, and a rollback undoes them. Write procedures can create
+  relationships through `ProcedureContext::create_relationship`.
 - `algo.sllpa` (`node, communityIds`), with `.stats` (`communityCount, ranIterations,
   overlappingNodeCount, communityDistribution`) and `.write` (the list `communityIds`):
   overlapping communities by speaker–listener label propagation over the undirected

@@ -12,4 +12,5 @@ bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "dx12", "vulkan", "metal"] }
 
 [dev-dependencies]
+graphbuff-ann.workspace = true
 naga = { version = "30", features = ["wgsl-in"] }
