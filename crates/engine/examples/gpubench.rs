@@ -101,7 +101,7 @@ fn main() -> Result<()> {
     row("k-core", &|k| Ok(format!("{:x}", hash(&k.k_core(&view)))))?;
     row("label propagation, one iteration", &|k| {
         let mut labels: Vec<u32> = (0..n as u32).collect();
-        let changed = k.label_propagation_step(&view, &classes, &mut labels);
+        let changed = k.label_propagation_step(&view, &classes, &mut labels, 0);
         Ok(format!("{changed} {:x}", hash(&labels)))
     })?;
     for metric in [KMeansMetric::Euclidean, KMeansMetric::Cosine] {

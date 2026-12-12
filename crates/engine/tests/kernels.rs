@@ -347,7 +347,7 @@ fn label_propagation_is_the_same_on_any_number_of_threads() {
             let mut labels: Vec<u32> = (0..n as u32).collect();
             let mut steps = Vec::new();
             for _ in 0..50 {
-                let changed = k.label_propagation_step(&view, &classes, &mut labels);
+                let changed = k.label_propagation_step(&view, &classes, &mut labels, 0);
                 steps.push((changed, labels.clone()));
                 if changed == 0 {
                     break;

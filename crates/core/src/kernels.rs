@@ -932,11 +932,12 @@ pub trait Kernels: Send + Sync {
     /// * A node takes the label with the largest summed weight among its neighbours, each
     ///   label's weights added in neighbour order. Self-loops and entries of weight 0 do
     ///   not vote.
-    /// * On a tie it keeps its own label if that is tied, else takes the smallest tied one.
-    ///   A node without votes keeps its label.
+    /// * On a tie it keeps its own label if that is tied, else takes the tied label of
+    ///   highest [`tie_rank`] for `seed`. A node without votes keeps its label.
     ///
     /// Returns how many nodes changed label.
-    fn label_propagation_step(&self, graph: &UndirectedGraph, classes: &[Vec<u32>], labels: &mut [u32]) -> usize;
+    fn label_propagation_step(&self, graph: &UndirectedGraph, classes: &[Vec<u32>], labels: &mut [u32], seed: u64)
+    -> usize;
 
     /// One level of Louvain's local moving over `graph`, updating `community` (per node,
     /// a node index standing for its community) in place.
@@ -1651,7 +1652,9 @@ impl Kernels for CpuKernels {
         comp
     }
 
-    fn label_propagation_step(&self, graph: &UndirectedGraph, classes: &[Vec<u32>], labels: &mut [u32]) -> usize {
+    fn label_propagation_step(&self, graph: &UndirectedGraph, classes: &[Vec<u32>], labels: &mut [u32], seed: u64)
+    -> usize {
+        let key = tie_key(seed);
         let mut changed = 0;
         for class in classes {
             // Every node of the class reads the labels as they were before the class: none
@@ -1661,7 +1664,7 @@ impl Kernels for CpuKernels {
                 let mut votes = Vec::new();
                 let mut moves = Vec::new();
                 for &v in &class[r] {
-                    let label = propagated_label(graph, v, current, &mut votes);
+                    let label = propagated_label(graph, v, current, key, &mut votes);
                     if label != current[v as usize] {
                         moves.push((v, label));
                     }
@@ -1727,9 +1730,33 @@ pub fn color_classes(color: &[u32]) -> Vec<Vec<u32>> {
     classes
 }
 
+/// A bijection of `u32` that mixes every input bit into every output bit (Wellons's
+/// `lowbias32`). The GPU's label propagation computes the same.
+pub fn mix32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^ (x >> 16)
+}
+
+/// `seed` folded to the 32 bits that [`tie_rank`] reads.
+pub fn tie_key(seed: u64) -> u32 {
+    mix32(seed as u32 ^ mix32((seed >> 32) as u32))
+}
+
+/// The rank of `label` among the labels tied at node `v` in
+/// [`Kernels::label_propagation_step`], for `key` ([`tie_key`] of the seed): the highest
+/// wins. Distinct labels rank differently at each node, and each node ranks them in an
+/// order of its own.
+pub fn tie_rank(key: u32, v: u32, label: u32) -> u32 {
+    mix32(label ^ mix32(v ^ key))
+}
+
 /// The label node `v` of `graph` takes in [`Kernels::label_propagation_step`], its
-/// neighbours having `labels`. `votes` is scratch space.
-fn propagated_label(graph: &UndirectedGraph, v: u32, labels: &[u32], votes: &mut Vec<(u32, f64)>) -> u32 {
+/// neighbours having `labels`, ties ranked by [`tie_rank`] with `key`. `votes` is scratch
+/// space.
+fn propagated_label(graph: &UndirectedGraph, v: u32, labels: &[u32], key: u32, votes: &mut Vec<(u32, f64)>) -> u32 {
     votes.clear();
     for (&u, &w) in graph.neighbors(v).iter().zip(graph.weights(v)) {
         if u != v && w > 0.0 {
@@ -1742,8 +1769,8 @@ fn propagated_label(graph: &UndirectedGraph, v: u32, labels: &[u32], votes: &mut
     let (mut best, mut most, mut own_sum) = (own, 0.0, None);
     for run in votes.chunk_by(|a, b| a.0 == b.0) {
         let sum = run.iter().fold(0.0, |s, &(_, w)| s + w);
-        // Labels ascend, so a tie keeps the smaller one.
-        if sum > most {
+        // `best` is `own` only before the first run (every vote weighs more than 0).
+        if sum > most || (sum == most && tie_rank(key, v, run[0].0) > tie_rank(key, v, best)) {
             (best, most) = (run[0].0, sum);
         }
         if run[0].0 == own {
@@ -2117,12 +2144,15 @@ mod tests {
             let classes = color_classes(&cpu.k1_coloring(&view, 0));
             for w in [None, Some(&weights)] {
                 let view = UndirectedGraph::build(csr, &types, w, cpu);
-                let mut labels: Vec<u32> = (0..view.node_count() as u32).collect();
-                for step in 0..3 {
-                    let changed = cpu.label_propagation_step(&view, &classes, &mut labels);
-                    let mut v = wide(labels.clone());
-                    v.push(changed as u64);
-                    out.push((format!("label_propagation_step {step} {names:?}, weighted: {}", w.is_some()), v));
+                for seed in [0, u64::MAX] {
+                    let mut labels: Vec<u32> = (0..view.node_count() as u32).collect();
+                    for step in 0..3 {
+                        let changed = cpu.label_propagation_step(&view, &classes, &mut labels, seed);
+                        let mut v = wide(labels.clone());
+                        v.push(changed as u64);
+                        let what = format!("label_propagation_step {step} {names:?}, weighted: {}, seed {seed}", w.is_some());
+                        out.push((what, v));
+                    }
                 }
             }
             for w in [None, Some(&weights)] {
@@ -2241,6 +2271,24 @@ mod tests {
     }
 
     #[test]
+    fn tie_ranks() {
+        // Values from an implementation of lowbias32 in Python; a bijection, so distinct
+        // labels rank differently.
+        assert_eq!((mix32(0), mix32(1), mix32(0xFFFF_FFFF)), (0, 0x6889_90C0, 0x6768_824A));
+        let ranks: std::collections::HashSet<u32> = (0..100_000).map(|l| tie_rank(tie_key(3), 17, l)).collect();
+        assert_eq!(ranks.len(), 100_000);
+        // Each node orders the labels its own way, and the seed changes the orders.
+        let order = |key: u32, v: u32| {
+            let mut l: Vec<u32> = (0..8).collect();
+            l.sort_by_key(|&l| tie_rank(key, v, l));
+            l
+        };
+        assert_ne!(order(tie_key(0), 1), order(tie_key(0), 2));
+        assert_ne!(order(tie_key(0), 1), order(tie_key(1), 1));
+        assert_ne!(tie_key(1), tie_key(1 << 32));
+    }
+
+    #[test]
     fn label_propagation_step_takes_the_heaviest_label() {
         let mut rng = SplitMix64::new(0x1AB);
         for (nodes, rels) in [(0, 0), (1, 3), (40, 150), (500, 400), (3_000, 30_000)] {
@@ -2257,30 +2305,34 @@ mod tests {
                 assert_eq!(classes.iter().map(Vec::len).sum::<usize>(), n);
                 let in_class = |c: usize, m: &[u32]| m.is_sorted() && m.iter().all(|&v| color[v as usize] == c as u32);
                 assert!(classes.iter().enumerate().all(|(c, m)| in_class(c, m)));
-                let mut labels: Vec<u32> = (0..n as u32).collect();
-                for step in 0..4 {
-                    let what = format!("{nodes} nodes, {rels} relationships of {names:?}, step {step}");
-                    // One class at a time, each node from the labels before its class.
-                    let mut want = labels.clone();
-                    for class in &classes {
-                        let before = want.clone();
-                        for &v in class {
-                            let mut votes: BTreeMap<u32, f64> = BTreeMap::new();
-                            for (&u, &w) in view.neighbors(v).iter().zip(view.weights(v)) {
-                                if u != v && w > 0.0 {
-                                    *votes.entry(before[u as usize]).or_default() += w;
+                for seed in [0, 7, u64::MAX] {
+                    let mut labels: Vec<u32> = (0..n as u32).collect();
+                    let key = tie_key(seed);
+                    for step in 0..4 {
+                        let what = format!("{nodes} nodes, {rels} relationships of {names:?}, seed {seed}, step {step}");
+                        // One class at a time, each node from the labels before its class.
+                        let mut want = labels.clone();
+                        for class in &classes {
+                            let before = want.clone();
+                            for &v in class {
+                                let mut votes: BTreeMap<u32, f64> = BTreeMap::new();
+                                for (&u, &w) in view.neighbors(v).iter().zip(view.weights(v)) {
+                                    if u != v && w > 0.0 {
+                                        *votes.entry(before[u as usize]).or_default() += w;
+                                    }
+                                }
+                                let most = votes.values().copied().fold(0.0, f64::max);
+                                let own = before[v as usize];
+                                if votes.get(&own) != Some(&most) && !votes.is_empty() {
+                                    let tied = votes.iter().filter(|(_, w)| **w == most).map(|(l, _)| *l);
+                                    want[v as usize] = tied.max_by_key(|&l| tie_rank(key, v, l)).unwrap();
                                 }
                             }
-                            let most = votes.values().copied().fold(0.0, f64::max);
-                            let own = before[v as usize];
-                            if votes.get(&own) != Some(&most) && !votes.is_empty() {
-                                want[v as usize] = *votes.iter().find(|(_, w)| **w == most).unwrap().0;
-                            }
                         }
+                        let changed = want.iter().zip(&labels).filter(|(a, b)| a != b).count();
+                        assert_eq!(cpu.label_propagation_step(&view, &classes, &mut labels, seed), changed, "{what}");
+                        assert!(labels == want, "{what}");
                     }
-                    let changed = want.iter().zip(&labels).filter(|(a, b)| a != b).count();
-                    assert_eq!(cpu.label_propagation_step(&view, &classes, &mut labels), changed, "{what}");
-                    assert!(labels == want, "{what}");
                 }
             }
         }

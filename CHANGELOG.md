@@ -68,13 +68,16 @@ the same notes.
   with a label of its own, or with `seedProperty` one per seed value. The graph is
   coloured once as by `algo.k1coloring` (seed 0), and each iteration updates colour 0,
   1, 2, … in turn, the nodes of one colour together: a node takes the label with the
-  largest summed weight among its neighbours, on a tie its own if tied, else the smallest.
-  It stops when an iteration changes nothing or after `maxIterations` (10). The result is
+  largest summed weight among its neighbours, on a tie its own if tied, else the tied
+  label the node ranks highest: each node ranks the labels in an order of its own, drawn
+  from `randomSeed` (default 0, any integer). It stops when an iteration changes nothing
+  or after `maxIterations` (10). The result is
   the same on every run and any number of threads. `communityId` is the smallest node id
   in the community, or with `consecutiveIds: true` 0, 1, 2, … in that order; seed values
   are not kept as ids, unlike Neo4j GDS. Takes `nodeLabels` and `relationshipTypes`. In
-  Rust: `Kernels::label_propagation_step`, one iteration over an `UndirectedGraph` and the
-  colour classes from `color_classes` (on the GPU with the GPU backend, below). See
+  Rust: `Kernels::label_propagation_step`, one iteration over an `UndirectedGraph`, the
+  colour classes from `color_classes` and the seed (`kernels::tie_rank` gives the ranks),
+  on the GPU with the GPU backend (below). See
   [Graph algorithms](docs/Kernels.md#graph-algorithms).
 - `algo.louvain` (`node, communityId, intermediateCommunityIds`): communities by the
   Louvain method over the undirected graph, weighted by `relationshipWeightProperty` or
