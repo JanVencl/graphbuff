@@ -144,11 +144,14 @@ the same notes.
     values; after 1,024 sweeps without convergence (a long path), the CPU's peeling;
   * label propagation when the weights are whole multiples of one power of two with
     each node's total below 2^32 units, so that sums are exact (every unweighted view and
-    whole-number weights; others run on the CPU). Rows of more than 128 entries
-    (`LP_ROW`) vote on the CPU;
+    whole-number weights; others run on the CPU). Rows of up to 64 entries
+    (`LP_NARROW`) vote an invocation each, rows of up to 1,024 (`LP_ROW`) a workgroup
+    each, and longer rows on the CPU;
   * k-means assignment in `f32`, with each vector whose best and second-best centroids
     are within a proven error bound of each other assigned again on the CPU. Distances,
-    centroid updates and silhouettes stay on the CPU.
+    centroid updates and silhouettes stay on the CPU, as does assignment to fewer than 16
+    centroids (Euclidean) or 48 (cosine) (`KMEANS_MIN_CENTROIDS`), where the CPU is
+    faster.
 
   `gpubench` has rows for the four kernels. `UndirectedGraph` has an `id` (the GPU backend
   keeps the last two views on the device) and `offsets`, `targets` and `all_weights`. See

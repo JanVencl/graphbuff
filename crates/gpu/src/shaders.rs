@@ -531,7 +531,13 @@ fn sweep(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec
 ///   neighbours (self-loops and weight 0 left out); on a tie the node's own label if tied,
 ///   else the tied label of highest rank, `mix32(label ^ mix32(node ^ skip_self))` with
 ///   the seed's key in `skip_self` (the CPU's `tie_rank`). Each distinct label is summed at
-///   its first entry in the row. Writes `(own label, new label)` to `out[2q ..]`.
+///   its first entry in the row. Writes `(own label, new label)` to `out[2(q + slot) ..]`.
+///   An invocation per row, for short rows: the time is quadratic in the row.
+/// * `vote_wide`: the same for rows of up to `WIDE` entries, a workgroup each (`n` rows):
+///   the row's labels and weights go to workgroup memory, each invocation sums the labels
+///   first seen at its entries, and a reduction keeps the largest sum, then the highest
+///   rank: the label `vote` keeps (distinct labels have distinct ranks, `mix32` being a
+///   bijection).
 /// * `apply`: writes the new labels and counts those that differ in `changed[0]`.
 /// * `gather`: `out[q] = labels[nodes[arg + q]]`, the labels the CPU reads for long rows.
 const LABEL_PROPAGATION: &str = r"
@@ -553,6 +559,8 @@ fn mix32(x0: u32) -> u32 {
     return x ^ (x >> 16u);
 }
 
+const NARROW: u32 = 64u;
+
 @compute @workgroup_size(256)
 fn vote(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
         @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -564,21 +572,27 @@ fn vote(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3
     let own = labels[v];
     let node_key = mix32(v ^ p.skip_self);
     let start = offsets[v];
-    let end = offsets[v + 1u];
+    let len = min(offsets[v + 1u] - start, NARROW);
+    // The row's labels and weights, self-loops at weight 0 (left out).
+    var lab: array<u32, 64>;
+    var wt: array<u32, 64>;
+    for (var j = 0u; j < len; j = j + 1u) {
+        let u = targets[start + j];
+        lab[j] = labels[u];
+        wt[j] = select(weights[start + j], 0u, u == v);
+    }
     var best = own;
     var best_rank = 0u;
     var most = 0u;
     var own_sum = 0u;
-    for (var j = start; j < end; j = j + 1u) {
-        let u = targets[j];
-        if (u == v || weights[j] == 0u) {
+    for (var j = 0u; j < len; j = j + 1u) {
+        if (wt[j] == 0u) {
             continue;
         }
-        let l = labels[u];
+        let l = lab[j];
         var first = true;
-        for (var k = start; k < j; k = k + 1u) {
-            let x = targets[k];
-            if (x != v && weights[k] != 0u && labels[x] == l) {
+        for (var k = 0u; k < j; k = k + 1u) {
+            if (wt[k] != 0u && lab[k] == l) {
                 first = false;
                 break;
             }
@@ -586,11 +600,10 @@ fn vote(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3
         if (!first) {
             continue;
         }
-        var s = weights[j];
-        for (var k = j + 1u; k < end; k = k + 1u) {
-            let x = targets[k];
-            if (x != v && labels[x] == l) {
-                s = s + weights[k];
+        var s = wt[j];
+        for (var k = j + 1u; k < len; k = k + 1u) {
+            if (lab[k] == l) {
+                s = s + wt[k];
             }
         }
         // Every vote weighs at least 1, so the first label taken has `s > most`.
@@ -605,8 +618,99 @@ fn vote(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3
         }
     }
     // Every vote weighs at least 1: without votes, `own_sum == most == 0`.
-    out[2u * q] = own;
-    out[2u * q + 1u] = select(best, own, own_sum == most);
+    out[2u * (q + p.slot)] = own;
+    out[2u * (q + p.slot) + 1u] = select(best, own, own_sum == most);
+}
+
+const WIDE: u32 = 1024u;
+
+var<workgroup> row_labels: array<u32, 1024>;
+var<workgroup> row_weights: array<u32, 1024>;
+var<workgroup> red_sum: array<u32, 256>;
+var<workgroup> red_rank: array<u32, 256>;
+var<workgroup> red_label: array<u32, 256>;
+var<workgroup> own_total: atomic<u32>;
+
+// Whether candidate b goes before candidate a: a larger sum, then a higher rank.
+fn before(a: u32, b: u32) -> bool {
+    return red_sum[b] > red_sum[a] || (red_sum[b] == red_sum[a] && red_rank[b] > red_rank[a]);
+}
+
+@compute @workgroup_size(256)
+fn vote_wide(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+             @builtin(local_invocation_index) li: u32) {
+    let r = wg.y * nwg.x + wg.x;
+    if (r >= p.n) {
+        return;
+    }
+    let v = nodes[p.arg + r];
+    let own = labels[v];
+    let node_key = mix32(v ^ p.skip_self);
+    let start = offsets[v];
+    let len = min(offsets[v + 1u] - start, WIDE);
+    if (li == 0u) {
+        atomicStore(&own_total, 0u);
+    }
+    // Self-loops weigh 0, as left out.
+    for (var j = li; j < len; j = j + 256u) {
+        let u = targets[start + j];
+        row_labels[j] = labels[u];
+        row_weights[j] = select(weights[start + j], 0u, u == v);
+    }
+    workgroupBarrier();
+    // No vote: a sum of 0 (every vote weighs at least 1).
+    var sum = 0u;
+    var rank = 0u;
+    var label = own;
+    for (var j = li; j < len; j = j + 256u) {
+        let w = row_weights[j];
+        if (w == 0u) {
+            continue;
+        }
+        let l = row_labels[j];
+        var first = true;
+        for (var k = 0u; k < j; k = k + 1u) {
+            if (row_weights[k] != 0u && row_labels[k] == l) {
+                first = false;
+                break;
+            }
+        }
+        if (!first) {
+            continue;
+        }
+        var s = w;
+        for (var k = j + 1u; k < len; k = k + 1u) {
+            if (row_labels[k] == l) {
+                s = s + row_weights[k];
+            }
+        }
+        let k_rank = mix32(l ^ node_key);
+        if (s > sum || (s == sum && k_rank > rank)) {
+            sum = s;
+            rank = k_rank;
+            label = l;
+        }
+        if (l == own) {
+            atomicStore(&own_total, s);
+        }
+    }
+    red_sum[li] = sum;
+    red_rank[li] = rank;
+    red_label[li] = label;
+    workgroupBarrier();
+    for (var half = 128u; half > 0u; half = half >> 1u) {
+        if (li < half && before(li, li + half)) {
+            red_sum[li] = red_sum[li + half];
+            red_rank[li] = red_rank[li + half];
+            red_label[li] = red_label[li + half];
+        }
+        workgroupBarrier();
+    }
+    if (li == 0u) {
+        // Without votes the label stays `own`, and `own_total == 0`.
+        out[2u * (r + p.slot)] = own;
+        out[2u * (r + p.slot) + 1u] = select(red_label[0], own, atomicLoad(&own_total) == red_sum[0]);
+    }
 }
 
 @compute @workgroup_size(256)
