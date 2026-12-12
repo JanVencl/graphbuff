@@ -574,8 +574,14 @@ impl<S: GraphStore> Database<S> {
         if batched::position(ast)?.is_some() {
             return Err(batched::in_explicit_transaction());
         }
-        let store = if self.writes(ast) { StoreRef::Write(store) } else { StoreRef::Read(store) };
+        let writes = self.writes(ast);
+        let store = if writes { StoreRef::Write(store) } else { StoreRef::Read(store) };
         let mut ex = self.executor(store, params);
+        if writes {
+            // The store is locked for this transaction, so the last committed state is the
+            // one it started from.
+            ex.committed = self.snapshot().map(|s| self.accel(&s));
+        }
         ex.interrupt = interrupt;
         ex.prepared = prepared.map(|p| (p.clone(), self.id));
         run_query(&mut ex, ast)
@@ -725,20 +731,25 @@ impl<S: GraphStore> Database<S> {
         match self.snapshot() {
             Some(snapshot) => {
                 let mut ex = self.executor(StoreRef::Read(&*snapshot), params);
-                let (kernels, mode) = self.kernels.read().unwrap_or_else(|e| e.into_inner()).clone();
-                ex.accel = Some(accel::Accel {
-                    cache: self.kernel_cache.clone(),
-                    vectors: self.vector_cache.clone(),
-                    texts: self.text_cache.clone(),
-                    points: self.point_cache.clone(),
-                    trigrams: self.trigram_cache.clone(),
-                    snapshot: snapshot.clone(),
-                    kernels,
-                    mode,
-                });
+                ex.accel = Some(self.accel(&snapshot));
                 f(ex)
             }
             None => self.view(|s| f(self.executor(StoreRef::Read(s), params))),
+        }
+    }
+
+    /// The kernels and caches of `snapshot`, a committed state.
+    fn accel(&self, snapshot: &Snapshot) -> accel::Accel {
+        let (kernels, mode) = self.kernels.read().unwrap_or_else(|e| e.into_inner()).clone();
+        accel::Accel {
+            cache: self.kernel_cache.clone(),
+            vectors: self.vector_cache.clone(),
+            texts: self.text_cache.clone(),
+            points: self.point_cache.clone(),
+            trigrams: self.trigram_cache.clone(),
+            snapshot: snapshot.clone(),
+            kernels,
+            mode,
         }
     }
 

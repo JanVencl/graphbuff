@@ -118,7 +118,9 @@ the same notes.
   `computeMillis`. `algo.<name>.write(config)` also sets node property `writeProperty`
   (required) of every node the algorithm covered to its result, and adds `writeMillis` and
   `nodePropertiesWritten`. It is a write procedure: it needs write access, and the values
-  are written when the call returns, visible later in the same transaction. The stream
+  are written when the call returns, visible later in the same transaction. Until the
+  transaction has changed something, a write procedure reads the committed state's cached
+  export (and the database's kernels) rather than building one per call. The stream
   forms are unchanged. In Rust: `Kernels::page_rank` also returns whether it converged,
   and `Levels` has `converged`. See
   [Stats and write forms](docs/Kernels.md#stats-and-write-forms).
