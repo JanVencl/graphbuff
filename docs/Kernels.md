@@ -470,6 +470,73 @@ CALL algo.pageRank.stats({maxIterations: 50}) YIELD ranIterations, didConverge, 
 RETURN ranIterations, didConverge, centralityDistribution.p99;
 ```
 
+### Community detection quality
+
+`communitybench` (an example of the engine crate) scores `algo.louvain`, `algo.leiden` and
+`algo.labelPropagation`, with `algo.wcc` as a baseline, against ground-truth communities.
+Each runs through Cypher in its write form, with default settings. Per algorithm:
+
+* communities: the distinct ids written;
+* modularity: `algo.modularity` on the written ids;
+* NMI: the normalised mutual information with the ground truth, normalised by the
+  arithmetic mean of the two entropies, `I(X; Y) / ((H(X) + H(Y)) / 2)`, the default of
+  scikit-learn's `normalized_mutual_info_score`. It is 1 for the same partition and about
+  0 for independent ones;
+* time: `computeMillis` and the whole call. These depend on the machine, so none are
+  given here.
+
+The output is a table per graph and a summary by `mu`, or one JSON document with
+`--json`. Graphs:
+
+* **LFR** (Lancichinetti, Fortunato and Radicchi, 2008): a seeded generator of
+  unweighted graphs with planted communities that do not overlap, swept over `mu` at fixed
+  `n` and seed. The defaults are the standard setting: `--n 1000 --k 20 --maxk 50 --t1 2
+  --t2 1 --minc 20 --maxc 100 --seed 1`, `--mu 0.1,0.2,…,0.8`; `--quick` runs `mu` 0.1,
+  0.4 and 0.7. The `ground truth` row scores the planted communities.
+  * Degrees follow a power law of exponent `t1` up to `maxk`, with a mean of `k` in
+    expectation. Community sizes follow one of exponent `t2` in `[minc, maxc]`.
+  * Each node has `(1 - mu)` of its degree inside its community, rounded at random.
+  * Edges come from stub matching inside the communities, then between them. A self-loop
+    or a parallel edge is rewired by swapping with a placed edge.
+* **SNAP**: `--snap EDGES COMMUNITIES`, for example `com-dblp.ungraph.txt` and
+  `com-dblp.top5000.cmty.txt` from [SNAP](https://snap.stanford.edu/data/com-DBLP.html).
+  * The edge list is loaded with the bulk import ([Import](Import.md)) into a persistent
+    store in a scratch directory, removed afterwards (`--dir` chooses it).
+  * SNAP's communities overlap. NMI counts only the nodes of the graph that are in exactly
+    one community; the output gives how many there are. The communities and the
+    modularity count every node.
+
+```bash
+cargo run --release -p graphbuff --example communitybench
+cargo run --release -p graphbuff --example communitybench -- --snap com-dblp.ungraph.txt com-dblp.top5000.cmty.txt
+```
+
+The first command, the standard setting with seed 1, gives the numbers below. The
+algorithms are deterministic, so they are the same on every machine. "Mixing" is the
+generated graph's share of edges between communities. Q is the modularity. Communities are
+listed as planted / Louvain / Leiden / label propagation.
+
+| mu | Mixing | NMI Louvain | NMI Leiden | NMI label prop. | Q planted | Q Louvain | Q Leiden | Q label prop. | Communities |
+|---|---|---|---|---|---|---|---|---|---|
+| 0.1 | 0.100 | 1.000 | 1.000 | 1.000 | 0.830 | 0.830 | 0.830 | 0.830 | 20 / 20 / 20 / 20 |
+| 0.2 | 0.200 | 1.000 | 1.000 | 0.981 | 0.733 | 0.733 | 0.733 | 0.728 | 20 / 20 / 20 / 18 |
+| 0.3 | 0.300 | 1.000 | 1.000 | 0.943 | 0.635 | 0.635 | 0.635 | 0.614 | 20 / 20 / 20 / 16 |
+| 0.4 | 0.400 | 1.000 | 1.000 | 0.829 | 0.536 | 0.536 | 0.536 | 0.482 | 20 / 20 / 20 / 10 |
+| 0.5 | 0.500 | 1.000 | 1.000 | 0.000 | 0.436 | 0.436 | 0.436 | 0.000 | 20 / 20 / 20 / 1 |
+| 0.6 | 0.600 | 0.899 | 0.935 | 0.000 | 0.336 | 0.324 | 0.329 | 0.000 | 20 / 15 / 17 / 1 |
+| 0.7 | 0.700 | 0.271 | 0.297 | 0.000 | 0.237 | 0.217 | 0.218 | 0.000 | 20 / 10 / 12 / 1 |
+| 0.8 | 0.800 | 0.074 | 0.076 | 0.000 | 0.136 | 0.197 | 0.197 | 0.000 | 20 / 11 / 12 / 1 |
+
+* The graphs have 1,000 nodes and about 9,710 edges each: a mean degree of 19.4.
+* Louvain and Leiden find the planted communities exactly up to `mu` 0.5. From 0.6 they
+  merge some; Leiden is at or above Louvain in every row. At 0.8 the planted communities
+  are no longer the partition of highest modularity (0.136 against 0.197), and NMI falls
+  to about 0.
+* Label propagation merges communities from `mu` 0.2. From 0.5 it ends in one community.
+  It converges there (in 8 iterations at 0.5), so the 10-iteration limit is not the
+  cause.
+* WCC finds one component at every `mu`, so its NMI and modularity are 0.
+
 ## Kernels in query plans
 
 Read queries use the kernels by themselves when the cost model expects them to be cheaper

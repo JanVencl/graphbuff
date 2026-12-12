@@ -29,3 +29,8 @@ system-db = []
 [[example]]
 name = "gpubench"
 required-features = ["gpu"]
+
+# `cargo test` runs its unit tests (NMI, the LFR generator, a small run).
+[[example]]
+name = "communitybench"
+test = true

@@ -150,6 +150,13 @@ the same notes.
   `gpubench` has rows for the four kernels. `UndirectedGraph` has an `id` (the GPU backend
   keeps the last two views on the device) and `offsets`, `targets` and `all_weights`. See
   [GPU kernels](docs/Kernels.md#gpu-kernels).
+- `communitybench` (example) scores `algo.louvain`, `algo.leiden` and
+  `algo.labelPropagation`, with `algo.wcc` as a baseline, against ground-truth
+  communities: the number of communities, modularity, NMI and the time of each call, as a
+  table or with `--json`. The graphs are a seeded LFR sweep over `mu`, or a SNAP edge list
+  and community file given by path (`--snap`), loaded through the bulk import. `csrbench`
+  has rows for `algo.wcc.stats` and `algo.wcc.write`, `gpubench` one for
+  `algo.k1coloring`. See [Community detection quality](docs/Kernels.md#community-detection-quality).
 
 ### Changed
 
