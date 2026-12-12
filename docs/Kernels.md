@@ -67,7 +67,7 @@ the call; a null value counts as left out.
 | Procedure | Yields | Settings |
 |---|---|---|
 | `algo.pageRank(config)` | `node, score` | `maxIterations` (20), `dampingFactor` (0.85), `tolerance` (1e-7); Neo4j GDS formula |
-| `algo.wcc(config)` | `node, componentId` | weakly connected components; the id of the smallest node in each, or with `consecutiveIds` (false) 0, 1, 2, … in that order |
+| `algo.wcc(config)` | `node, componentId` | weakly connected components; the id of the smallest node in each, or with `consecutiveIds` (false) 0, 1, 2, … in that order; `seedProperty` (none), below |
 | `algo.scc(config)` | `node, componentId` | strongly connected components; ids as `algo.wcc`, `consecutiveIds` (false); `orientation`, below |
 | `algo.triangleCount(config)` | `node, triangleCount` | as an undirected simple graph |
 | `algo.localClusteringCoefficient(config)` | `node, localClusteringCoefficient` | `2T / (d(d-1))` as an undirected simple graph; 0 where `d < 2`, below |
@@ -96,6 +96,38 @@ then those with a higher draw from a generator seeded with `randomSeed` (any int
 draw per node in id order), then those with a smaller id. The same graph and seed give the
 same colouring; another seed can give another one. A node without neighbours has colour 0.
 It runs on the GPU with the GPU backend ([GPU kernels](#gpu-kernels)).
+
+`algo.wcc` with `seedProperty` keeps component ids from an earlier run, as Neo4j GDS's
+`gds.wcc` does:
+
+* Seeds: the property's value at each node. An integer from 0 up is a seed; a negative
+  integer, `null` or no value is none. Any other value fails the call, naming the node and
+  the property.
+* Seeded components: nodes with the same seed are in one component, even when no
+  relationship joins them. A component holding seeds has the smallest of them as its id.
+  So when a relationship joins two seeded components, both take the smaller seed.
+* Components without a seed: id `s + 1 + v`, where `s` is the largest seed among the nodes
+  the call covers and `v` the component's smallest node id. Ids stay above every seed and
+  do not depend on other unseeded components. An id beyond the integer range fails the
+  call.
+* No seed at all (the property is missing everywhere): the ids are those without
+  `seedProperty`.
+* `consecutiveIds: true` cannot be combined with `seedProperty`; the call fails.
+* The components come from the same kernel as without seeds, on the GPU too; the seeds are
+  applied on the CPU afterwards, in node-id order, so the ids are the same on every
+  backend and any number of threads.
+
+Writing the ids back and seeding the next run with them keeps them stable: after adding
+nodes or relationships, each old component keeps its id, a component that joined others
+takes the smallest of their ids, and a new one gets an id above all of them. A component
+that a delete split keeps its id on both sides; a run without `seedProperty` separates
+them.
+
+```cypher
+CALL algo.wcc.write({writeProperty: 'component'});
+// … later, after changes:
+CALL algo.wcc.write({seedProperty: 'component', writeProperty: 'component'});
+```
 
 `algo.scc` yields each node's strongly connected component:
 
