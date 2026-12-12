@@ -600,7 +600,7 @@ distances bit for bit).
 | Colouring (`algo.k1coloring`, and the colour classes of label propagation) | always |
 | Core values (`algo.kcore`) | until 1,024 sweeps, then the CPU |
 | Label propagation iterations | when the weights give exact sums (below); long rows vote on the CPU |
-| k-means assignment (each Lloyd iteration of `algo.kmeans`) | two centroids or more; near ties on the CPU |
+| k-means assignment (each Lloyd iteration of `algo.kmeans`) | 16 centroids or more (Euclidean), 48 or more (cosine); near ties on the CPU |
 
 Filters, aggregates, Top-N, expansions, strongly connected components, Louvain, Leiden,
 k-means++ seeding, centroid updates, `distanceFromCentroid`, silhouettes, modularity and
@@ -631,8 +631,13 @@ after a device error the backend runs everything on the CPU.
   every partial sum is then a multiple of 2^-s below 2^(32-s), exact on both sides, and
   both pick the same label. This holds for every unweighted view (a pair's weight counts
   its relationships) and for whole-number weights, and for weights such as 0.5 or 0.25.
-  Weights such as 0.1, or sums too large, run the call on the CPU. Rows of more than 128
-  entries vote on the CPU, from the labels their neighbours have on the device.
+  Weights such as 0.1, or sums too large, run the call on the CPU. A vote takes time
+  quadratic in the row (each label is summed at its first entry), so rows of up to 64
+  entries (`LP_NARROW`) vote an invocation each, from a copy of the row's labels and
+  weights; rows of up to 1,024 (`LP_ROW`) a workgroup each, from the row in workgroup
+  memory, with a reduction to the largest sum and then the highest rank (distinct labels
+  have distinct ranks); and longer rows on the CPU, from the labels their neighbours have
+  on the device.
 * **k-means assignment**: the GPU finds each vector's best and second-best centroid in
   `f32`. With `u = 2^-24`, `γ(t) = t·u / (1 - t·u)`, `d` dimensions, `|v|` the vector's
   norm, `C` the largest centroid norm and `A = 2^-120·(d + 1)·(1 + |v| + C)` (for devices
@@ -647,6 +652,13 @@ after a device error the backend runs everything on the CPU.
   finds it nearest, alone. Every other vector is assigned again on the CPU, with the
   CPU's arithmetic, and every distance is computed on the CPU. Vectors with a NaN or an
   infinity, or with `(max |v| + C)²` of 10^30 or more, run the call on the CPU.
+
+  Besides the GPU's pass, a call costs one pass over every vector value on the host (the
+  values column by column for the shader, the norms, the distances), while the CPU's own
+  assignment costs a pass per centroid. So with fewer than 16 centroids (Euclidean) or 48
+  (cosine, whose `f32` dot product the CPU computes about three times as fast) the call
+  runs on the CPU (`KMEANS_MIN_CENTROIDS`), unless `with_min_work(0)` sends every kernel
+  to the GPU.
 
 `gpubench` (`cargo run --release -p graphbuff --features gpu --example gpubench`) times
 each of these kernels and procedures on both backends and checks their results equal. On

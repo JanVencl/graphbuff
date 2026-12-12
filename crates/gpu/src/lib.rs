@@ -10,11 +10,13 @@
 //!   each node's shares in the CPU's order with additions only (divisions and damping stay
 //!   on the CPU).
 //! * Label propagation: on the GPU when the weights are integers in units of a power of
-//!   two (every unweighted view), so that sums are exact; rows longer than [`LP_ROW`]
-//!   entries vote on the CPU.
+//!   two (every unweighted view), so that sums are exact; rows of up to [`LP_NARROW`]
+//!   entries vote an invocation each, up to [`LP_ROW`] a workgroup each, longer ones on the
+//!   CPU.
 //! * k-means: the GPU finds each vector's nearest centroid in `f32`; a vector whose best
 //!   and second-best centroids are within the error bound of each other is assigned again
-//!   on the CPU, and every distance is the CPU's.
+//!   on the CPU, and every distance is the CPU's. Fewer centroids than
+//!   [`KMEANS_MIN_CENTROIDS`] stay on the CPU.
 //! * k-core: by h-index iteration; after [`KCORE_SWEEPS`] sweeps without convergence the
 //!   CPU's peeling runs instead.
 //! * On [`CpuKernels`]: expand, filter, select, aggregates and Top-N (one pass over host
@@ -57,12 +59,25 @@ const TRIANGLE_SLICE: u64 = 1 << 26;
 /// k-means work (vector values times centroids) per submission, for the same reason.
 const KMEANS_SLICE: u64 = 1 << 30;
 
+/// Centroids below which [`Kernels::kmeans_assign`] stays on the CPU (unless
+/// [`WgpuKernels::with_min_work`] is 0), by metric. The GPU's call costs a pass over every
+/// vector value on the host (columns, norms, distances), the CPU's a pass per centroid, and
+/// the CPU's cosine (an `f32` dot product) is about three times as fast as its Euclidean
+/// distance (in `f64`).
+pub const KMEANS_MIN_CENTROIDS: [(KMeansMetric, usize); 2] =
+    [(KMeansMetric::Euclidean, 16), (KMeansMetric::Cosine, 48)];
+
 /// Exports kept on the device.
 const KEPT_EXPORTS: usize = 2;
 
 /// Rows of an undirected view longer than this many entries vote on the CPU in
-/// [`Kernels::label_propagation_step`] (the GPU's vote takes time quadratic in the row).
-pub const LP_ROW: usize = 128;
+/// [`Kernels::label_propagation_step`]: the GPU's vote holds a row in workgroup memory.
+pub const LP_ROW: usize = 1024;
+
+/// Rows of up to this many entries vote an invocation each in
+/// [`Kernels::label_propagation_step`] (time quadratic in the row); longer ones up to
+/// [`LP_ROW`] a workgroup each.
+pub const LP_NARROW: usize = 64;
 
 /// h-index sweeps of [`Kernels::k_core`] on the GPU before the CPU's peeling takes over.
 pub const KCORE_SWEEPS: u32 = 1024;
@@ -117,6 +132,7 @@ struct Gpu {
     kcore_degree: wgpu::ComputePipeline,
     kcore_sweep: wgpu::ComputePipeline,
     lp_vote: wgpu::ComputePipeline,
+    lp_vote_wide: wgpu::ComputePipeline,
     lp_apply: wgpu::ComputePipeline,
     lp_gather: wgpu::ComputePipeline,
     kmeans: wgpu::ComputePipeline,
@@ -452,7 +468,9 @@ impl Kernels for WgpuKernels {
     fn kmeans_assign(&self, vectors: &[f32], d: usize, centroids: &[f32], metric: KMeansMetric) -> (Vec<u32>, Vec<f64>) {
         // With one centroid there is nothing to choose, and the distances are the CPU's.
         let k = centroids.len().checked_div(d).unwrap_or(0);
+        let floor = KMEANS_MIN_CENTROIDS.iter().find(|(m, _)| *m == metric).map_or(2, |&(_, k)| k);
         if k >= 2
+            && (self.min_work == 0 || k >= floor)
             && self.on_gpu(vectors.len())
             && let Some(r) = self.ran(self.kmeans_assign_gpu(vectors, d, centroids, metric))
         {
@@ -474,11 +492,13 @@ impl WgpuKernels {
     ) -> Option<(Vec<u32>, Vec<f64>)> {
         let n = vectors.len() / d;
         let threads = self.cpu.threads();
-        let norm = |v: &[f32]| v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
-        // Not finite: a NaN or an infinity, which the bound does not cover.
-        let norms = par_map(threads, n, |i| norm(&vectors[i * d..(i + 1) * d]));
+        if d + 2 >= 1 << 20 {
+            return None;
+        }
+        let (columns, norms) = columns_and_norms(vectors, d, threads);
         let c_norms: Vec<f64> = centroids.chunks_exact(d).map(norm).collect();
-        if !norms.iter().chain(&c_norms).all(|x| x.is_finite()) || d + 2 >= 1 << 20 {
+        // Not finite: a NaN or an infinity, which the bound does not cover.
+        if !norms.iter().chain(&c_norms).all(|x| x.is_finite()) {
             return None;
         }
         let c_max = c_norms.iter().copied().fold(0.0, f64::max);
@@ -487,13 +507,22 @@ impl WgpuKernels {
         if (v_max + c_max).powi(2) >= 1e30 {
             return None;
         }
-        let (best, scores) = self.gpu.kmeans(vectors, d, centroids, metric)?;
-        let sure = |i: usize| kmeans_sure(metric, d, norms[i], c_max, scores[i]);
-        let mut assigned = par_map(threads, n, |i| {
-            let c = best[i] as usize;
-            sure(i).then(|| (c as u32, metric.distance(&centroids[c * d..(c + 1) * d], &vectors[i * d..(i + 1) * d])))
+        let (best, scores) = self.gpu.kmeans(&columns, n, d, centroids, metric)?;
+        drop(columns);
+        // A sure vector takes the GPU's centroid and the CPU's distance; the others are
+        // marked `UNSURE` and assigned again on the CPU.
+        const UNSURE: u32 = u32::MAX;
+        let (mut cluster, mut distance) = (vec![0u32; n], vec![0f64; n]);
+        par_fill(threads, &mut cluster, &mut distance, |i, c, dist| {
+            if kmeans_sure(metric, d, norms[i], c_max, scores[i]) {
+                let b = best[i] as usize;
+                *c = b as u32;
+                *dist = metric.distance(&centroids[b * d..(b + 1) * d], &vectors[i * d..(i + 1) * d]);
+            } else {
+                *c = UNSURE;
+            }
         });
-        let unsure: Vec<usize> = (0..n).filter(|&i| assigned[i].is_none()).collect();
+        let unsure: Vec<usize> = (0..n).filter(|&i| cluster[i] == UNSURE).collect();
         if !unsure.is_empty() {
             let mut again = Vec::with_capacity(unsure.len() * d);
             for &i in &unsure {
@@ -501,11 +530,70 @@ impl WgpuKernels {
             }
             let (c, dist) = self.cpu.kmeans_assign(&again, d, centroids, metric);
             for ((&i, c), dist) in unsure.iter().zip(c).zip(dist) {
-                assigned[i] = Some((c, dist));
+                (cluster[i], distance[i]) = (c, dist);
             }
         }
-        Some(assigned.into_iter().map(|a| a.expect("assigned")).unzip())
+        Some((cluster, distance))
     }
+}
+
+/// The Euclidean norm of `v`, summed in `f64` in order.
+fn norm(v: &[f32]) -> f64 {
+    v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt()
+}
+
+/// `vectors` (`d` values each) column by column, as the k-means shader reads them, and the
+/// [`norm`] of each, in one pass on up to `threads` threads.
+fn columns_and_norms(vectors: &[f32], d: usize, threads: usize) -> (Vec<f32>, Vec<f64>) {
+    let n = vectors.len() / d;
+    let (mut columns, mut norms) = (vec![0f32; n * d], vec![0f64; n]);
+    if n == 0 {
+        return (columns, norms);
+    }
+    let parts = threads.min(n / 4096).max(1);
+    let step = n.div_ceil(parts);
+    // Each part's share of every column.
+    let mut shares: Vec<Vec<&mut [f32]>> = (0..parts).map(|_| Vec::with_capacity(d)).collect();
+    for column in columns.chunks_mut(n) {
+        let mut rest = column;
+        for share in &mut shares {
+            let (part, after) = rest.split_at_mut(step.min(rest.len()));
+            share.push(part);
+            rest = after;
+        }
+    }
+    std::thread::scope(|scope| {
+        for ((p, mut share), norms) in shares.into_iter().enumerate().zip(norms.chunks_mut(step)) {
+            scope.spawn(move || {
+                for (k, out) in norms.iter_mut().enumerate() {
+                    let row = &vectors[(p * step + k) * d..(p * step + k + 1) * d];
+                    for (column, x) in share.iter_mut().zip(row) {
+                        column[k] = *x;
+                    }
+                    *out = norm(row);
+                }
+            });
+        }
+    });
+    (columns, norms)
+}
+
+/// `f(i, &mut a[i], &mut b[i])` for every index of `a` (as long as `b`), on up to
+/// `threads` threads.
+fn par_fill<A: Send, B: Send>(threads: usize, a: &mut [A], b: &mut [B], f: impl Fn(usize, &mut A, &mut B) + Sync) {
+    let n = a.len();
+    let parts = threads.min(n / 4096).max(1);
+    let step = n.div_ceil(parts).max(1);
+    std::thread::scope(|scope| {
+        let f = &f;
+        for (p, (a, b)) in a.chunks_mut(step).zip(b.chunks_mut(step)).enumerate() {
+            scope.spawn(move || {
+                for (k, (x, y)) in a.iter_mut().zip(b).enumerate() {
+                    f(p * step + k, x, y);
+                }
+            });
+        }
+    });
 }
 
 /// `f32` unit roundoff.
@@ -542,22 +630,6 @@ fn kmeans_sure(metric: KMeansMetric, d: usize, norm: f64, c_max: f64, scores: [f
         }
         KMeansMetric::Cosine => second - first > 2.0 * (2.0 * gamma(d) * norm * c_max + a),
     }
-}
-
-/// `f` of every index below `n`, in order, on up to `threads` threads.
-fn par_map<T: Send>(threads: usize, n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let parts = threads.min(n / 4096).max(1);
-    if parts == 1 {
-        return (0..n).map(f).collect();
-    }
-    let step = n.div_ceil(parts);
-    std::thread::scope(|scope| {
-        let f = &f;
-        let handles: Vec<_> = (0..parts)
-            .map(|p| scope.spawn(move || ((p * step).min(n)..((p + 1) * step).min(n)).map(f).collect::<Vec<_>>()))
-            .collect();
-        handles.into_iter().flat_map(|h| h.join().expect("a k-means thread")).collect()
-    })
 }
 
 /// Node `i`'s neighbours in `graph`, a self-loop not counted (as `CpuKernels` counts them).
@@ -734,6 +806,7 @@ impl Gpu {
             kcore_degree: pipeline(shaders::k_core(), "degree"),
             kcore_sweep: pipeline(shaders::k_core(), "sweep"),
             lp_vote: pipeline(shaders::label_propagation(), "vote"),
+            lp_vote_wide: pipeline(shaders::label_propagation(), "vote_wide"),
             lp_apply: pipeline(shaders::label_propagation(), "apply"),
             lp_gather: pipeline(shaders::label_propagation(), "gather"),
             kmeans: pipeline(shaders::kmeans(), "main"),
@@ -1376,6 +1449,7 @@ impl Gpu {
 
     /// One iteration of label propagation, class by class: rows of at most [`LP_ROW`]
     /// entries vote on the GPU in integer units ([`integer_weights`]; `None` without them),
+    /// an invocation each up to [`LP_NARROW`] entries and a workgroup each above, and
     /// longer ones on `cpu` from the labels their neighbours have on the device. Ties are
     /// ranked as on the CPU, for `seed`. `labels` is written only on success.
     fn label_propagation_step(
@@ -1395,10 +1469,11 @@ impl Gpu {
             .weights
             .get_or_init(|| integer_weights(graph).and_then(|w| self.upload("view weights", bytes(&w))))
             .as_ref()?;
-        /// One class: its short rows (a range of `short`), its long rows, and their
-        /// neighbours (a range of `around`).
+        /// One class: its short rows (a range of `short`, the narrow ones first, then
+        /// `wide` of them), its long rows, and their neighbours (a range of `around`).
         struct Part {
             short: Range<usize>,
+            wide: usize,
             long: Vec<u32>,
             around: Range<usize>,
         }
@@ -1406,18 +1481,27 @@ impl Gpu {
         let (mut short, mut around, mut parts) = (Vec::new(), Vec::new(), Vec::new());
         for class in classes {
             let (s0, a0) = (short.len(), around.len());
-            let mut long = Vec::new();
+            let (mut wide, mut long) = (Vec::new(), Vec::new());
             for &v in class {
-                if offsets[v as usize + 1] - offsets[v as usize] > LP_ROW {
+                let len = offsets[v as usize + 1] - offsets[v as usize];
+                if len > LP_ROW {
                     long.push(v);
                     around.extend_from_slice(graph.neighbors(v));
+                } else if len > LP_NARROW {
+                    wide.push(v);
                 } else {
                     short.push(v);
                 }
             }
-            parts.push(Part { short: s0..short.len(), long, around: a0..around.len() });
+            let w = wide.len();
+            short.extend(wide);
+            parts.push(Part { short: s0..short.len(), wide: w, long, around: a0..around.len() });
         }
-        if short.len() > u32::MAX as usize || around.len() > u32::MAX as usize {
+        // `vote_wide` takes a workgroup of 256 invocations per row, counted in 32 bits.
+        if short.len() > u32::MAX as usize
+            || around.len() > u32::MAX as usize
+            || parts.iter().any(|p| p.wide > (u32::MAX / 256) as usize)
+        {
             return None;
         }
         let widest = parts.iter().map(|p| p.short.len()).max().unwrap_or(0) as u64;
@@ -1434,9 +1518,17 @@ impl Gpu {
         let mut enc = self.encoder();
         for part in &parts {
             let count = part.short.len() as u32;
-            let params = self.params_raw([count, part.short.start as u32, tie_key(seed), 0]);
+            let (narrow, wide) = (count - part.wide as u32, part.wide as u32);
+            let start = part.short.start as u32;
             let vote = [(1, &g.offsets), (2, &g.targets), (3, weights), (4, &labels_buf), (5, &short_buf), (6, &out)];
-            self.dispatch_bound(&mut enc, &self.lp_vote, &params, &vote, count);
+            let params = self.params_raw([narrow, start, tie_key(seed), 0]);
+            self.dispatch_bound(&mut enc, &self.lp_vote, &params, &vote, narrow);
+            if wide > 0 {
+                // A workgroup per row: `dispatch_bound` counts invocations.
+                let params = self.params_raw([wide, start + narrow, tie_key(seed), narrow]);
+                self.dispatch_bound(&mut enc, &self.lp_vote_wide, &params, &vote, wide * 256);
+            }
+            let params = self.params_raw([count, start, tie_key(seed), 0]);
             if !part.long.is_empty() {
                 // The long rows read the labels as they are before the class.
                 let len = part.around.len() as u32;
@@ -1470,33 +1562,27 @@ impl Gpu {
         Some(gpu_changed + cpu_changed)
     }
 
-    /// The nearest centroid of each vector in `f32` (see the shader): per vector, the best
-    /// centroid, and the best and second-best keys. Ranges of vectors of about
-    /// [`KMEANS_SLICE`] work go in a submission each.
+    /// The nearest centroid of each of `n` vectors of `d` values in `f32` (see the shader),
+    /// from `columns` (the vectors column by column): per vector, the best centroid, and
+    /// the best and second-best keys. Ranges of vectors of about [`KMEANS_SLICE`] work go
+    /// in a submission each.
     fn kmeans(
         &self,
-        vectors: &[f32],
+        columns: &[f32],
+        n: usize,
         d: usize,
         centroids: &[f32],
         metric: KMeansMetric,
     ) -> Option<(Vec<u32>, Vec<[f32; 2]>)> {
-        let (n, k) = (vectors.len() / d, centroids.len() / d);
+        let k = centroids.len() / d;
         if n == 0 {
             return Some((Vec::new(), Vec::new()));
         }
         // The shader indexes values in 32 bits.
-        if vectors.len() > u32::MAX as usize || centroids.len() > u32::MAX as usize {
+        if columns.len() > u32::MAX as usize || centroids.len() > u32::MAX as usize {
             return None;
         }
-        // Column by column (see the shader).
-        let mut columns = vec![0f32; n * d];
-        for (i, row) in vectors.chunks_exact(d).enumerate() {
-            for (j, x) in row.iter().enumerate() {
-                columns[j * n + i] = *x;
-            }
-        }
-        let rows = self.input("k-means vectors", bytes(&columns))?;
-        drop(columns);
+        let rows = self.input("k-means vectors", bytes(columns))?;
         let cents = self.input("centroids", bytes(centroids))?;
         let best = self.zeroed("nearest", n as u64 * 4)?;
         let scores = self.zeroed("nearest keys", n as u64 * 8)?;

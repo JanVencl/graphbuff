@@ -7,7 +7,7 @@ use graphbuff_core::{
     Bits, CpuKernels, Csr, Direction, GraphStore, Hop, KMeansMetric, Kernels, LeidenSettings, LouvainSettings, MemoryGraph, NodeId,
     RelWeights, UndirectedGraph, Value, VectorRows, VectorSimilarity, color_classes, dense_communities, leiden, louvain,
 };
-use graphbuff_gpu::{DEFAULT_MIN_WORK, KCORE_SWEEPS, LP_ROW, WgpuKernels};
+use graphbuff_gpu::{DEFAULT_MIN_WORK, KCORE_SWEEPS, LP_NARROW, LP_ROW, WgpuKernels};
 
 fn gpu() -> Option<WgpuKernels> {
     match WgpuKernels::new() {
@@ -544,6 +544,64 @@ fn label_propagation_matches_the_cpu() {
             // From every node on its own, and from a few labels (many ties).
             compare_label_propagation(&cpu, &gpu, &view, &(0..n as u32).collect::<Vec<_>>(), true);
             let few: Vec<u32> = (0..n).map(|_| rng.below(4) as u32 * 1000).collect();
+            compare_label_propagation(&cpu, &gpu, &view, &few, true);
+        }
+    }
+    assert_eq!(gpu.error(), None);
+}
+
+/// Rows at the lengths where the vote changes hands: an invocation each up to `LP_NARROW`
+/// entries, a workgroup each up to `LP_ROW`, the CPU above. Hub `h` has exactly
+/// `lengths[h]` distinct neighbours, among nodes with few labels (many ties).
+#[test]
+fn label_propagation_rows_at_the_limits_match_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let cpu = CpuKernels::new();
+    let lengths = [
+        1,
+        LP_NARROW - 1,
+        LP_NARROW,
+        LP_NARROW + 1,
+        255,
+        256,
+        257,
+        LP_ROW - 1,
+        LP_ROW,
+        LP_ROW + 1,
+    ];
+    let nodes = 3_000;
+    let mut rng = Rng(0x11a1);
+    let mut g = MemoryGraph::new();
+    let ids: Vec<NodeId> = (0..nodes).map(|_| g.create_node(&[], BTreeMap::new()).unwrap()).collect();
+    let hubs = lengths.len();
+    for (h, &len) in lengths.iter().enumerate() {
+        // Distinct neighbours: a run of the others from a random start, with a self-loop.
+        let first = rng.below((nodes - hubs - len) as u64) as usize;
+        for k in 0..len {
+            let w = BTreeMap::from([("w".to_string(), Value::Int(1 + rng.below(3) as i64))]);
+            g.create_relationship(ids[h], ids[hubs + first + k], ["A", "B"][k % 2], w).unwrap();
+        }
+        g.create_relationship(ids[h], ids[h], "A", BTreeMap::new()).unwrap();
+    }
+    for _ in 0..6_000 {
+        let (a, b) = (hubs + rng.below((nodes - hubs) as u64) as usize, hubs + rng.below((nodes - hubs) as u64) as usize);
+        let w = BTreeMap::from([("w".to_string(), Value::Int(1 + rng.below(3) as i64))]);
+        g.create_relationship(ids[a], ids[b], "A", w).unwrap();
+    }
+    let csr = Csr::build(&g).unwrap();
+    let types = csr.type_ids(&[]);
+    let weights = RelWeights::build(&g, &csr, &types, "w").unwrap();
+    for view in [
+        UndirectedGraph::build(&csr, &types, None, &cpu),
+        UndirectedGraph::build(&csr, &types, Some(&weights), &cpu),
+    ] {
+        for (h, &len) in lengths.iter().enumerate() {
+            assert_eq!(view.neighbors(h as u32).len(), len + 1, "hub {h}: its neighbours and itself");
+        }
+        let n = view.node_count() as u32;
+        compare_label_propagation(&cpu, &gpu, &view, &(0..n).collect::<Vec<_>>(), true);
+        for labels in [2, 3, 7] {
+            let few: Vec<u32> = (0..n).map(|_| rng.below(labels) as u32 * 1000).collect();
             compare_label_propagation(&cpu, &gpu, &view, &few, true);
         }
     }
