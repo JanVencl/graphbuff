@@ -10,7 +10,8 @@
 //! * Procedures only read unless their signature says [`ProcedureMode::Write`].
 //! * Writing procedures change the graph through the context:
 //!   [`ProcedureContext::set_property`], [`add_label`](ProcedureContext::add_label),
-//!   [`remove_label`](ProcedureContext::remove_label).
+//!   [`remove_label`](ProcedureContext::remove_label),
+//!   [`create_relationship`](ProcedureContext::create_relationship).
 //! * A query calling one is a writing query: it runs as a write and needs write access.
 //! * Changes are applied in order when the call returns, so the next input row's call sees
 //!   them; the call itself does not.
@@ -27,10 +28,11 @@
 //! * graph algorithms: `algo.pageRank`, `algo.wcc`, `algo.scc`, `algo.triangleCount`,
 //!   `algo.localClusteringCoefficient`, `algo.k1coloring`, `algo.kcore`, `algo.bfs`;
 //! * community detection: `algo.labelPropagation`, `algo.louvain`, `algo.leiden`;
-//! * clustering of node vectors: `algo.kmeans`;
+//! * node vectors: `algo.kmeans` (clusters), `algo.knn` (a k-nearest-neighbour graph);
 //! * community quality: `algo.modularity`, `algo.conductance`;
 //! * the `.stats` and writing `.write` forms of every graph algorithm above but `algo.bfs`
-//!   and the community quality ones, such as `algo.wcc.stats` and `algo.wcc.write`.
+//!   and the community quality ones, such as `algo.wcc.stats` and `algo.wcc.write`;
+//!   `algo.knn.write` creates relationships, the others set node properties.
 //!
 //! ## Graph algorithms
 //!
@@ -77,7 +79,9 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 mod kmeans;
+mod knn;
 mod modes;
+mod node_vectors;
 
 use modes::{NodeAlgorithm, NodeOutput};
 
@@ -335,6 +339,8 @@ pub(crate) enum ProcedureWrite {
     /// Sets (or with `Null` removes) a property of a node or relationship.
     Property { target: Value, key: String, value: Value },
     Label { node: NodeId, label: String, add: bool },
+    /// Creates a relationship.
+    Relationship { start: NodeId, end: NodeId, rel_type: String, props: BTreeMap<String, Value> },
 }
 
 impl<'a> ProcedureContext<'a> {
@@ -363,6 +369,16 @@ impl<'a> ProcedureContext<'a> {
     /// when the call returns.
     pub fn remove_label(&self, node: NodeId, label: &str) -> Result<()> {
         self.write(ProcedureWrite::Label { node, label: label.to_string(), add: false })
+    }
+
+    /// Creates a relationship of type `rel_type` (not empty) from `start` to `end` with
+    /// properties `props`, as `CREATE` does. Only for [`ProcedureMode::Write`] procedures;
+    /// done when the call returns.
+    pub fn create_relationship(&self, start: NodeId, end: NodeId, rel_type: &str, props: BTreeMap<String, Value>) -> Result<()> {
+        if rel_type.is_empty() {
+            return Err(Error::Semantic("a relationship type must not be empty".into()));
+        }
+        self.write(ProcedureWrite::Relationship { start, end, rel_type: rel_type.to_string(), props })
     }
 
     fn write(&self, change: ProcedureWrite) -> Result<()> {
@@ -1676,6 +1692,7 @@ fn register_builtins(p: &mut Procedures) {
             run: kmeans::algo_kmeans,
         },
     );
+    knn::register(p);
 }
 
 #[cfg(test)]

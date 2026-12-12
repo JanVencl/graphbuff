@@ -357,6 +357,13 @@ impl Executor<'_> {
                             self.touch(node);
                         }
                     }
+                    W::Relationship { start, end, rel_type, props } => {
+                        let set = props.values().filter(|v| !v.is_null()).count();
+                        let id = self.store_mut()?.create_relationship(start, end, &rel_type, props)?;
+                        self.touch_rel(id);
+                        self.stats.relationships_created += 1;
+                        self.stats.properties_set += set;
+                    }
                 }
             }
             if procedure.signature.outputs.is_empty() {

@@ -96,7 +96,7 @@ pub(super) fn register(p: &mut Procedures, algo: NodeAlgorithm) {
 fn call(ctx: &ProcedureContext<'_>, config: &Value, algo: NodeAlgorithm, mode: Mode) -> Result<ProcedureRows> {
     let (config, property) = match mode {
         Mode::Write => {
-            let (config, property) = write_config(algo.name, config)?;
+            let (config, [property]) = write_config(algo.name, config, ["writeProperty"])?;
             (config, Some(property))
         }
         _ => (config.clone(), None),
@@ -122,25 +122,30 @@ fn call(ctx: &ProcedureContext<'_>, config: &Value, algo: NodeAlgorithm, mode: M
     Ok(vec![row])
 }
 
-fn millis(since: Instant) -> Value {
+/// The milliseconds since `since`.
+pub(super) fn millis(since: Instant) -> Value {
     Value::Int(since.elapsed().as_millis().min(i64::MAX as u128) as i64)
 }
 
-/// The configuration of a write form without `writeProperty`, and that property's name:
-/// a non-empty string.
-fn write_config(name: &str, config: &Value) -> Result<(Value, String)> {
+/// The configuration of a write form without the settings `keys`, and their values: each
+/// required, a non-empty string.
+pub(super) fn write_config<const N: usize>(name: &str, config: &Value, keys: [&str; N]) -> Result<(Value, [String; N])> {
     let bad = |m: String| Error::Semantic(format!("{name}.write: {m}"));
     let mut map = match config {
         Value::Map(m) => (**m).clone(),
         Value::Null => BTreeMap::new(),
         o => return Err(bad(format!("the configuration must be a map, not {}", o.type_name()))),
     };
-    match map.remove("writeProperty") {
-        None | Some(Value::Null) => Err(bad("`writeProperty` is required".into())),
-        Some(Value::String(s)) if s.is_empty() => Err(bad("`writeProperty` must not be empty".into())),
-        Some(Value::String(s)) => Ok((Value::map(map), s.to_string())),
-        Some(o) => Err(bad(format!("`writeProperty` must be a string, not {}", o.type_name()))),
+    let mut values = Vec::with_capacity(N);
+    for key in keys {
+        match map.remove(key) {
+            None | Some(Value::Null) => return Err(bad(format!("`{key}` is required"))),
+            Some(Value::String(s)) if s.is_empty() => return Err(bad(format!("`{key}` must not be empty"))),
+            Some(Value::String(s)) => values.push(s.to_string()),
+            Some(o) => return Err(bad(format!("`{key}` must be a string, not {}", o.type_name()))),
+        }
     }
+    Ok((Value::map(map), values.try_into().expect("one value per key")))
 }
 
 /// The percentiles of a distribution map, in per mille: `p50` … `p999`.
