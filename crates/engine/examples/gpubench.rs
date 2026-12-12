@@ -5,6 +5,9 @@
 //!   towards low ids and 3 `:LIKES` to uniformly chosen people, as in `csrbench`; `v` is a
 //!   point for `algo.kmeans`.
 //! * The default of one million people makes 13 million relationships.
+//! * The undirected kernels (colouring, core values, label propagation) run on the
+//!   undirected view of every type; k-means assignment on one random 16-dimensional
+//!   vector per person, with 32 centroids.
 //!
 //! ```text
 //! cargo run --release -p graphbuff --features gpu --example gpubench
@@ -16,8 +19,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use graphbuff::{
-    CpuKernels, Database, Direction, GraphStore, Hop, KernelMode, Kernels, MemoryGraph, NodeId, Result, Value,
-    WgpuKernels,
+    CpuKernels, Database, Direction, GraphStore, Hop, KMeansMetric, KernelMode, Kernels, MemoryGraph, NodeId, Result,
+    UndirectedGraph, Value, WgpuKernels, color_classes,
 };
 
 const FOLLOWS: usize = 10;
@@ -91,6 +94,24 @@ fn main() -> Result<()> {
         Ok(format!("{it} {:x}", s.iter().fold(0u64, |h, x| h.rotate_left(5) ^ x.to_bits())))
     })?;
     row("triangles", &|k| Ok(k.triangles(&csr, &all).iter().sum::<u64>().to_string()))?;
+    // The undirected view and the colour classes, built once (untimed).
+    let view = UndirectedGraph::build(&csr, &all, None, &cpu);
+    let classes = color_classes(&cpu.k1_coloring(&view, 0));
+    row("k1 colouring", &|k| Ok(format!("{:x}", hash(&k.k1_coloring(&view, 0)))))?;
+    row("k-core", &|k| Ok(format!("{:x}", hash(&k.k_core(&view)))))?;
+    row("label propagation, one iteration", &|k| {
+        let mut labels: Vec<u32> = (0..n as u32).collect();
+        let changed = k.label_propagation_step(&view, &classes, &mut labels);
+        Ok(format!("{changed} {:x}", hash(&labels)))
+    })?;
+    for metric in [KMeansMetric::Euclidean, KMeansMetric::Cosine] {
+        let (vectors, centroids) = kmeans_input(n, metric);
+        row(&format!("k-means assignment, {metric:?}"), &|k| {
+            let (cluster, distance) = k.kmeans_assign(&vectors, KMEANS_DIMS, &centroids, metric);
+            let bits: Vec<u32> = distance.iter().map(|d| d.to_bits() as u32).collect();
+            Ok(format!("{:x} {:x}", hash(&cluster), hash(&bits)))
+        })?;
+    }
 
     // Cypher, with the planner choosing kernels (its cost model is the same for both
     // backends); columns and export built by an untimed first run.
@@ -136,6 +157,31 @@ fn main() -> Result<()> {
     }
     println!("\nGPU kernel calls: {}", gpu.gpu_runs());
     Ok(())
+}
+
+/// A hash of `values`, for checking results equal.
+fn hash(values: &[u32]) -> u64 {
+    values.iter().fold(0u64, |h, &x| h.rotate_left(5) ^ u64::from(x))
+}
+
+const KMEANS_DIMS: usize = 16;
+const KMEANS_K: usize = 32;
+
+/// `n` random vectors (unit length for cosine) and the first `KMEANS_K` of them as centroids.
+fn kmeans_input(n: usize, metric: KMeansMetric) -> (Vec<f32>, Vec<f32>) {
+    let mut rng = 0x6B6D_u64;
+    let mut vectors = Vec::with_capacity(n * KMEANS_DIMS);
+    for _ in 0..n {
+        let mut v: Vec<f32> =
+            (0..KMEANS_DIMS).map(|_| (next(&mut rng) >> 40) as f32 / (1u64 << 24) as f32 - 0.5).collect();
+        if metric == KMeansMetric::Cosine {
+            let norm = v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+            v.iter_mut().for_each(|x| *x = (f64::from(*x) / norm) as f32);
+        }
+        vectors.extend(v);
+    }
+    let centroids = vectors[..KMEANS_K.min(n) * KMEANS_DIMS].to_vec();
+    (vectors, centroids)
 }
 
 fn median(reps: usize, mut f: impl FnMut() -> Result<Duration>) -> Result<Duration> {

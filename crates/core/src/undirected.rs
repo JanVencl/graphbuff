@@ -95,8 +95,11 @@ fn weight(v: Option<Value>, key: &str, rel: RelId) -> Result<f64> {
 ///   weight for `{u, v}`, bit for bit.
 /// * A self-loop is the entry for `i` in its own row. Skipping it gives the simple
 ///   undirected graph.
+/// * Each view has its own [`id`](Self::id) (a clone keeps it), so that a backend can keep
+///   a copy of it on a device.
 #[derive(Clone, Debug)]
 pub struct UndirectedGraph {
+    id: u64,
     csr: u64,
     /// The entries of node `i` are `offsets[i]..offsets[i + 1]`.
     offsets: Vec<usize>,
@@ -194,6 +197,28 @@ impl UndirectedGraph {
     /// The [`Csr::id`] of the export the view was built from.
     pub fn csr_id(&self) -> u64 {
         self.csr
+    }
+
+    /// An id of this view, distinct from every other view's in the process.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Where each row starts in [`targets`](Self::targets) and
+    /// [`all_weights`](Self::all_weights), with the end of the last one: `node_count() + 1`
+    /// entries.
+    pub fn offsets(&self) -> &[usize] {
+        &self.offsets
+    }
+
+    /// Every row's neighbours, row after row.
+    pub fn targets(&self) -> &[u32] {
+        &self.targets
+    }
+
+    /// Every row's weights, in the order of [`targets`](Self::targets).
+    pub fn all_weights(&self) -> &[f64] {
+        &self.weights
     }
 
     /// The neighbours of node index `i`, ascending; `i` itself if it has a self-loop.
@@ -318,7 +343,9 @@ impl Rows {
 /// The graph of `n` rows built in `parts`, in node order, for export `csr`.
 fn assemble(csr: u64, n: usize, parts: Vec<Rows>) -> UndirectedGraph {
     let entries = parts.iter().map(|p| p.targets.len()).sum();
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let mut g = UndirectedGraph {
+        id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         csr,
         offsets: Vec::with_capacity(n + 1),
         targets: Vec::with_capacity(entries),

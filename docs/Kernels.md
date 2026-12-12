@@ -95,6 +95,7 @@ the highest degree. Nodes with more neighbours (a self-loop does not count) come
 then those with a higher draw from a generator seeded with `randomSeed` (any integer; one
 draw per node in id order), then those with a smaller id. The same graph and seed give the
 same colouring; another seed can give another one. A node without neighbours has colour 0.
+It runs on the GPU with the GPU backend ([GPU kernels](#gpu-kernels)).
 
 `algo.scc` yields each node's strongly connected component:
 
@@ -124,7 +125,8 @@ same colouring; another seed can give another one. A node without neighbours has
   a complete graph on `n` nodes `n - 1`.
 * Nodes are peeled in order of degree (Batagelj–Zaversnik, linear in nodes and
   relationships). The core values are unique, so the result does not depend on the order
-  or on the number of threads; it runs on the CPU with the GPU backend too.
+  or on the number of threads. The GPU backend finds them by h-index iteration
+  ([GPU kernels](#gpu-kernels)), with the same result.
 * Names and columns follow Neo4j GDS's `gds.kcore.stream`, with `node` for `nodeId`;
   GDS yields `coreValue` as a float, this procedure as an integer.
 
@@ -156,7 +158,8 @@ same colouring; another seed can give another one. A node without neighbours has
   label wins: it can cross a single relationship between two dense groups and merge them.
   In a ring of three 4-cliques, for example, two of the cliques end in one community.
   Seeds avoid this where the groups are known.
-* One kernel call per iteration, on the CPU with the GPU backend too; the call can be
+* One kernel call per iteration, on the GPU with the GPU backend when the weights allow
+  exact sums there ([GPU kernels](#gpu-kernels)), else on the CPU; the call can be
   cancelled or time out between iterations.
 * Names and columns follow Neo4j GDS's `gds.labelPropagation.stream`, with `node` for
   `nodeId`. Unlike GDS: the update order is fixed rather than set by GDS's threads, so the
@@ -307,7 +310,8 @@ settings.
 * `communityId` is the smallest node id in the cluster, or with `consecutiveIds` 0, 1,
   2, … in that order.
 * The result is the same on any number of threads, and the same on the GPU backend,
-  where k-means runs on the CPU.
+  which finds the nearest centroids on the GPU and checks near ties on the CPU
+  ([GPU kernels](#gpu-kernels)).
 * Names and columns follow Neo4j GDS's `gds.kmeans.stream`, with `node` for `nodeId`.
   Unlike GDS: `similarity` is taken; `randomSeed` defaults to 0 rather than a random
   seed and is at least 0; ids are the smallest node ids, not the cluster numbers 0 to
@@ -506,17 +510,69 @@ cargo run --release -p graphbuff-server --features gpu   # with gpu = true in [q
 
 `gpu = true` in `[queries]` of the server's config file puts every database on the GPU backend; in code,
 `DatabaseManager::set_kernels(graphbuff::gpu_kernels()?)` or `Database::set_kernels`.
-`EXPLAIN` then shows `(wgpu; …)`. Walk counts (multi-hop aggregates, `walk` / `propagate`),
-BFS, weakly connected components, triangle counts and, on devices with 64-bit floats,
-PageRank run on the GPU, with the CPU's results exactly (PageRank bit for bit). Filters,
-aggregates, Top-N, expansions, strongly connected components, colouring, core values,
-label propagation, Louvain, Leiden, k-means, modularity and conductance stay on the CPU, as do kernels
-reading fewer than 262,144 relationships (`WgpuKernels::with_min_work`) and any the device
-cannot hold; after a device error the backend runs everything on the CPU. On a Radeon RX
-5700 XT against 4 CPU threads, 13 million relationships
-(`cargo run --release -p graphbuff --features gpu --example gpubench`):
-three-hop walk counts 180 → 19 ms, BFS 510 → 21 ms, PageRank (20 iterations)
-1,293 → 557 ms, Cypher's two-hop `count(*)` 154 → 31 ms.
+`EXPLAIN` then shows `(wgpu; …)`. Every result is the CPU's exactly (PageRank and k-means
+distances bit for bit).
+
+| On the GPU | When |
+|---|---|
+| Walk counts (multi-hop aggregates, `walk` / `propagate`), BFS, weakly connected components, triangle counts | always |
+| PageRank | on devices with 64-bit floats |
+| Colouring (`algo.k1coloring`, and the colour classes of label propagation) | always |
+| Core values (`algo.kcore`) | until 1,024 sweeps, then the CPU |
+| Label propagation iterations | when the weights give exact sums (below); long rows vote on the CPU |
+| k-means assignment (each Lloyd iteration of `algo.kmeans`) | two centroids or more; near ties on the CPU |
+
+Filters, aggregates, Top-N, expansions, strongly connected components, Louvain, Leiden,
+k-means++ seeding, centroid updates, `distanceFromCentroid`, silhouettes, modularity and
+conductance stay on the CPU, as do kernels reading fewer than 262,144 relationships
+(`WgpuKernels::with_min_work`; entries of the undirected view for colouring, core values
+and label propagation, and vector values for k-means) and any the device cannot hold;
+after a device error the backend runs everything on the CPU.
+
+* **Colouring**: the CPU's Jones–Plassmann rounds. The priorities (degree, the draw from
+  `randomSeed`, the index) are computed on the CPU and uploaded. In each round, every node
+  whose neighbours of higher priority all have colours takes the smallest colour none of
+  them has. The colour does not depend on which round a node is coloured in, so the
+  result is the CPU's greedy colouring.
+* **Core values by h-index**: every node starts at its degree and takes the h-index of its
+  neighbours' values (the largest `h` such that `h` of them have `h` or more) until no
+  value changes (Lü et al., 2016). Values only decrease and never pass below the core
+  value, and at a fixed point every node with value `k` or more has `k` neighbours that
+  do too, so the fixed point is the core values: the CPU's peeling result. Degrees and
+  neighbours are those of the CPU: self-loops do not count, and parallel relationships
+  and the two directions count once (the undirected view has one entry per neighbour).
+  Sweeps update in place and visit only nodes whose neighbours changed. A path converges
+  about one node per sweep, so after 1,024 sweeps without convergence the CPU's peeling
+  runs instead.
+* **Label propagation**: one dispatch per colour class; each node's vote depends only on
+  the labels before its class. The CPU adds each label's weights in `f64`, the GPU in
+  whole numbers. So a call runs on the GPU only when every weight is a whole multiple of
+  one unit 2^-s (s at most 60) and each node's weights add up to fewer than 2^32 units:
+  every partial sum is then a multiple of 2^-s below 2^(32-s), exact on both sides, and
+  both pick the same label. This holds for every unweighted view (a pair's weight counts
+  its relationships) and for whole-number weights, and for weights such as 0.5 or 0.25.
+  Weights such as 0.1, or sums too large, run the call on the CPU. Rows of more than 128
+  entries vote on the CPU, from the labels their neighbours have on the device.
+* **k-means assignment**: the GPU finds each vector's best and second-best centroid in
+  `f32`. With `u = 2^-24`, `γ(t) = t·u / (1 - t·u)`, `d` dimensions, `|v|` the vector's
+  norm, `C` the largest centroid norm and `A = 2^-120·(d + 1)·(1 + |v| + C)` (for devices
+  that flush subnormal numbers to zero), each of the vector's scores on the GPU is within
+  `E` of the CPU's:
+  * cosine (dot products, both sides in `f32`, in any order): `E = 2γ(d)·|v|·C + A`;
+  * Euclidean (squared distances, the CPU in `f64`), for a GPU score `s`:
+    `E(s) = 2γ(d + 2)·(s + A) + A`.
+
+  The GPU's best centroid is kept when its score, moved by `E` towards the second-best,
+  is still strictly nearer than the second-best moved by `E` the other way: the CPU then
+  finds it nearest, alone. Every other vector is assigned again on the CPU, with the
+  CPU's arithmetic, and every distance is computed on the CPU. Vectors with a NaN or an
+  infinity, or with `(max |v| + C)²` of 10^30 or more, run the call on the CPU.
+
+`gpubench` (`cargo run --release -p graphbuff --features gpu --example gpubench`) times
+each of these kernels and procedures on both backends and checks their results equal. On
+a Radeon RX 5700 XT against 4 CPU threads, 13 million relationships: three-hop walk counts
+180 → 19 ms, BFS 510 → 21 ms, PageRank (20 iterations) 1,293 → 557 ms, Cypher's two-hop
+`count(*)` 154 → 31 ms.
 
 On Windows with the GNU toolchain (`x86_64-pc-windows-gnu`), wgpu's Windows bindings need
 an import-library tool and a linker that reads LLVM import libraries: put a copy of

@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 
 use graphbuff_core::{
     Bits, CpuKernels, Csr, Direction, GraphStore, Hop, KMeansMetric, Kernels, LeidenSettings, LouvainSettings, MemoryGraph, NodeId,
-    UndirectedGraph, VectorRows, VectorSimilarity, color_classes, dense_communities, leiden, louvain,
+    RelWeights, UndirectedGraph, Value, VectorRows, VectorSimilarity, color_classes, dense_communities, leiden, louvain,
 };
-use graphbuff_gpu::WgpuKernels;
+use graphbuff_gpu::{DEFAULT_MIN_WORK, KCORE_SWEEPS, LP_ROW, WgpuKernels};
 
 fn gpu() -> Option<WgpuKernels> {
     match WgpuKernels::new() {
@@ -340,8 +340,7 @@ fn patched_vector_rows_score_as_they_are() {
     check(&rows, "two patches");
 }
 
-/// k-means assignments run on the CPU with the GPU backend: the same clusters and
-/// distances, bit for bit.
+/// k-means assignments with the GPU backend: the same clusters and distances, bit for bit.
 #[test]
 fn kmeans_assignments_match_the_cpu() {
     let Some(gpu) = gpu() else { return };
@@ -358,5 +357,363 @@ fn kmeans_assignments_match_the_cpu() {
             assert_eq!((ca, bits(&da)), (cb, bits(&db)), "{n} vectors, {metric:?}");
         }
     }
+    assert_eq!(gpu.error(), None);
+}
+
+/// A graph for the undirected kernels: `nodes` nodes, `rels` relationships of two types
+/// between random nodes, `hubs` nodes joined to `hub_size` random others each, a
+/// self-loop on every 13th node, every 7th relationship twice (parallel), the last tenth
+/// of the nodes isolated. Each relationship has weight `w` from `weight`.
+fn undirected_store(
+    seed: u64,
+    nodes: usize,
+    rels: usize,
+    hubs: usize,
+    hub_size: usize,
+    weight: &dyn Fn(&mut Rng) -> Value,
+) -> (MemoryGraph, Csr) {
+    let mut rng = Rng(seed);
+    let mut g = MemoryGraph::new();
+    let ids: Vec<NodeId> = (0..nodes).map(|_| g.create_node(&[], BTreeMap::new()).unwrap()).collect();
+    let linked = (nodes - nodes / 10) as u64;
+    let link = |g: &mut MemoryGraph, rng: &mut Rng, a: usize, b: usize, ty: &str| {
+        let props = BTreeMap::from([("w".to_string(), weight(rng))]);
+        g.create_relationship(ids[a], ids[b], ty, props).unwrap();
+    };
+    for k in 0..rels {
+        let (a, b) = (rng.below(linked) as usize, rng.below(linked) as usize);
+        let ty = ["A", "B"][rng.below(2) as usize];
+        link(&mut g, &mut rng, a, b, ty);
+        if k % 7 == 0 {
+            link(&mut g, &mut rng, b, a, ty);
+        }
+    }
+    for h in 0..hubs.min(nodes) {
+        for _ in 0..hub_size {
+            let b = rng.below(linked) as usize;
+            link(&mut g, &mut rng, h, b, "A");
+        }
+    }
+    for a in (0..linked as usize).step_by(13) {
+        link(&mut g, &mut rng, a, a, "B");
+    }
+    let csr = Csr::build(&g).unwrap();
+    (g, csr)
+}
+
+fn unweighted(_: &mut Rng) -> Value {
+    Value::Null
+}
+
+/// The undirected views of `csr` over all types, and over the first, unweighted.
+fn views(csr: &Csr, cpu: &CpuKernels) -> Vec<UndirectedGraph> {
+    let all = csr.type_ids(&[]);
+    let first = all[..all.len().min(1)].to_vec();
+    vec![UndirectedGraph::build(csr, &all, None, cpu), UndirectedGraph::build(csr, &first, None, cpu)]
+}
+
+/// Graphs from empty to above the default threshold, with isolated nodes, self-loops,
+/// parallel relationships and hubs.
+fn undirected_cases() -> Vec<(MemoryGraph, Csr)> {
+    let cases = [(1, 0, 0, 0, 0), (2, 1, 0, 0, 0), (3, 2, 1, 0, 0), (4, 9, 20, 1, 5), (5, 300, 900, 2, 200)];
+    let large = [(6, 5_000, 20_000, 5, 400), (7, 60_000, 200_000, 20, 1_000)];
+    cases
+        .into_iter()
+        .chain(large)
+        .map(|(seed, nodes, rels, hubs, hub_size)| undirected_store(seed, nodes, rels, hubs, hub_size, &unweighted))
+        .collect()
+}
+
+#[test]
+fn k1_coloring_matches_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let cpu = CpuKernels::new();
+    for (_, csr) in undirected_cases() {
+        for view in views(&csr, &cpu) {
+            for seed in [0, 1, 7, u64::MAX] {
+                let before = gpu.gpu_runs();
+                let colors = gpu.k1_coloring(&view, seed);
+                assert_eq!(cpu.k1_coloring(&view, seed), colors, "seed {seed} on {} nodes", view.node_count());
+                assert_eq!(gpu.gpu_runs(), before + 1, "ran on the GPU");
+            }
+        }
+    }
+    assert_eq!(gpu.error(), None);
+}
+
+#[test]
+fn k_core_matches_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let cpu = CpuKernels::new();
+    for (_, csr) in undirected_cases() {
+        for view in views(&csr, &cpu) {
+            let before = gpu.gpu_runs();
+            assert_eq!(cpu.k_core(&view), gpu.k_core(&view), "{} nodes", view.node_count());
+            assert_eq!(gpu.gpu_runs(), before + 1, "ran on the GPU");
+        }
+    }
+    assert_eq!(gpu.error(), None);
+}
+
+/// A clique of 5 with every pair twice and each node on a self-loop, a path hanging off it,
+/// and an isolated node with a self-loop: self-loops and parallel relationships count as
+/// on the CPU (not at all, and once).
+#[test]
+fn k_core_counts_self_loops_and_parallel_relationships_as_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let cpu = CpuKernels::new();
+    let mut g = MemoryGraph::new();
+    let ids: Vec<NodeId> = (0..9).map(|_| g.create_node(&[], BTreeMap::new()).unwrap()).collect();
+    let mut rel = |a: usize, b: usize| {
+        g.create_relationship(ids[a], ids[b], "R", BTreeMap::new()).unwrap();
+    };
+    for a in 0..5 {
+        rel(a, a);
+        rel(a, a);
+        for b in a + 1..5 {
+            rel(a, b);
+            rel(b, a);
+        }
+    }
+    for a in 4..7 {
+        rel(a, a + 1);
+        rel(a + 1, a);
+    }
+    rel(8, 8);
+    let csr = Csr::build(&g).unwrap();
+    let view = UndirectedGraph::build(&csr, &csr.type_ids(&[]), None, &cpu);
+    let want = vec![4, 4, 4, 4, 4, 1, 1, 1, 0];
+    assert_eq!(cpu.k_core(&view), want);
+    let before = gpu.gpu_runs();
+    assert_eq!(gpu.k_core(&view), want);
+    assert_eq!(gpu.gpu_runs(), before + 1, "ran on the GPU");
+    assert_eq!(gpu.k1_coloring(&view, 3), cpu.k1_coloring(&view, 3));
+}
+
+/// A path converges about one node per sweep from each end; past [`KCORE_SWEEPS`] sweeps
+/// the CPU's peeling gives the result. The nodes are in random order along the path.
+#[test]
+fn k_core_of_a_long_path_matches_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let cpu = CpuKernels::new();
+    let mut rng = Rng(0xc0e);
+    for len in [200, 16 * KCORE_SWEEPS as usize] {
+        let mut g = MemoryGraph::new();
+        let mut ids: Vec<NodeId> = (0..len).map(|_| g.create_node(&[], BTreeMap::new()).unwrap()).collect();
+        for i in (1..len).rev() {
+            ids.swap(i, rng.below(i as u64 + 1) as usize);
+        }
+        for w in ids.windows(2) {
+            g.create_relationship(w[0], w[1], "R", BTreeMap::new()).unwrap();
+        }
+        let csr = Csr::build(&g).unwrap();
+        let view = UndirectedGraph::build(&csr, &csr.type_ids(&[]), None, &cpu);
+        let before = gpu.gpu_runs();
+        assert_eq!(gpu.k_core(&view), cpu.k_core(&view), "a path of {len}");
+        if len < KCORE_SWEEPS as usize {
+            assert_eq!(gpu.gpu_runs(), before + 1, "a path of {len} ran on the GPU");
+        }
+    }
+    assert_eq!(gpu.error(), None);
+}
+
+/// Three steps of label propagation from `start`, on both backends.
+fn compare_label_propagation(cpu: &CpuKernels, gpu: &WgpuKernels, view: &UndirectedGraph, start: &[u32], on_gpu: bool) {
+    let classes = color_classes(&cpu.k1_coloring(view, 0));
+    let (mut a, mut b) = (start.to_vec(), start.to_vec());
+    for step in 0..3 {
+        let before = gpu.gpu_runs();
+        let ca = cpu.label_propagation_step(view, &classes, &mut a);
+        let cb = gpu.label_propagation_step(view, &classes, &mut b);
+        assert_eq!((ca, &a), (cb, &b), "step {step} on {} nodes", view.node_count());
+        assert_eq!(gpu.gpu_runs(), before + u64::from(on_gpu), "step {step}: ran on the GPU: {on_gpu}");
+    }
+}
+
+#[test]
+fn label_propagation_matches_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let cpu = CpuKernels::new();
+    let mut rng = Rng(0x1abe1);
+    for (_, csr) in undirected_cases() {
+        let n = csr.node_count();
+        for view in views(&csr, &cpu) {
+            // From every node on its own, and from a few labels (many ties).
+            compare_label_propagation(&cpu, &gpu, &view, &(0..n as u32).collect::<Vec<_>>(), true);
+            let few: Vec<u32> = (0..n).map(|_| rng.below(4) as u32 * 1000).collect();
+            compare_label_propagation(&cpu, &gpu, &view, &few, true);
+        }
+    }
+    assert_eq!(gpu.error(), None);
+}
+
+/// Weighted views run on the GPU when their weights are whole multiples of one power of
+/// two that add up to less than 2^32 units per node, and on the CPU otherwise.
+#[test]
+fn weighted_label_propagation_matches_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let cpu = CpuKernels::new();
+    let integers = |rng: &mut Rng| Value::Int(rng.below(5) as i64);
+    let halves = |rng: &mut Rng| Value::Float(rng.below(9) as f64 * 0.25 + 0.5);
+    let large = |rng: &mut Rng| Value::Int((1 << 30) + rng.below(3) as i64);
+    let tenths = |rng: &mut Rng| Value::Float(rng.below(9) as f64 * 0.1);
+    let tiny = |rng: &mut Rng| Value::Float(2f64.powi(-70) * (1 + rng.below(3)) as f64);
+    type Weight<'a> = &'a dyn Fn(&mut Rng) -> Value;
+    let cases: [(&str, Weight, bool); 5] = [
+        ("integers, with zeros", &integers, true),
+        ("quarters", &halves, true),
+        ("sums past 2^32", &large, false),
+        ("tenths", &tenths, false),
+        ("units below 2^-60", &tiny, false),
+    ];
+    for (what, weight, on_gpu) in cases {
+        for (seed, nodes, rels, hubs) in [(11, 40, 120, 1), (12, 3_000, 12_000, 4)] {
+            let (g, csr) = undirected_store(seed, nodes, rels, hubs, 3 * LP_ROW, weight);
+            let types = csr.type_ids(&[]);
+            let weights = RelWeights::build(&g, &csr, &types, "w").unwrap();
+            let view = UndirectedGraph::build(&csr, &types, Some(&weights), &cpu);
+            let start: Vec<u32> = (0..csr.node_count() as u32).map(|i| i % 50).collect();
+            eprintln!("{what}, {nodes} nodes");
+            compare_label_propagation(&cpu, &gpu, &view, &start, on_gpu);
+        }
+    }
+    assert_eq!(gpu.error(), None);
+}
+
+/// The CPU's thread count does not change the GPU backend's results (long rows and k-means
+/// re-checks run on it).
+#[test]
+fn undirected_kernels_are_the_same_on_any_number_of_threads() {
+    if gpu().is_none() {
+        return;
+    }
+    let cpu = CpuKernels::with_threads(1);
+    let (_, csr) = undirected_store(21, 4_000, 16_000, 6, 2 * LP_ROW, &unweighted);
+    let view = UndirectedGraph::build(&csr, &csr.type_ids(&[]), None, &cpu);
+    let mut rng = Rng(21);
+    let (rows, _) = vector_rows(&mut rng, 30_000, 5, false, 3.0);
+    let v = rows.data();
+    let centroids: Vec<f32> = v[..5 * 12].to_vec();
+    for threads in [1, 2, 8] {
+        let Some(gpu) = gpu_with(threads) else { return };
+        compare_label_propagation(&cpu, &gpu, &view, &(0..csr.node_count() as u32).collect::<Vec<_>>(), true);
+        assert_eq!(cpu.k1_coloring(&view, 4), gpu.k1_coloring(&view, 4));
+        assert_eq!(cpu.k_core(&view), gpu.k_core(&view));
+        for metric in [KMeansMetric::Euclidean, KMeansMetric::Cosine] {
+            assert_kmeans_equal(&cpu, &gpu, v, 5, &centroids, metric, &format!("{threads} threads"));
+        }
+    }
+}
+
+/// `gpu()` with a CPU backend of `threads` threads.
+fn gpu_with(threads: usize) -> Option<WgpuKernels> {
+    WgpuKernels::new().ok().map(|k| k.with_min_work(0).with_cpu(CpuKernels::with_threads(threads)))
+}
+
+/// Above the default threshold the undirected kernels run on the GPU, below it on the CPU.
+#[test]
+fn undirected_kernels_use_the_default_threshold() {
+    let Some(gpu) = WgpuKernels::new().ok() else { return };
+    let cpu = CpuKernels::new();
+    for (nodes, rels, on_gpu) in [(2_000, 8_000, false), (100_000, 300_000, true)] {
+        let (_, csr) = undirected_store(31, nodes, rels, 3, 300, &unweighted);
+        let view = UndirectedGraph::build(&csr, &csr.type_ids(&[]), None, &cpu);
+        assert_eq!(view.targets().len() >= DEFAULT_MIN_WORK, on_gpu);
+        let before = gpu.gpu_runs();
+        assert_eq!(cpu.k1_coloring(&view, 0), gpu.k1_coloring(&view, 0));
+        assert_eq!(cpu.k_core(&view), gpu.k_core(&view));
+        let start: Vec<u32> = (0..csr.node_count() as u32).collect();
+        let classes = color_classes(&cpu.k1_coloring(&view, 0));
+        let (mut a, mut b) = (start.clone(), start);
+        let changed = cpu.label_propagation_step(&view, &classes, &mut a);
+        assert_eq!(changed, gpu.label_propagation_step(&view, &classes, &mut b));
+        assert_eq!(a, b);
+        assert_eq!(gpu.gpu_runs(), before + if on_gpu { 3 } else { 0 }, "{nodes} nodes");
+    }
+}
+
+fn assert_kmeans_equal(
+    cpu: &CpuKernels,
+    gpu: &WgpuKernels,
+    v: &[f32],
+    d: usize,
+    centroids: &[f32],
+    metric: KMeansMetric,
+    what: &str,
+) {
+    let (ca, da) = cpu.kmeans_assign(v, d, centroids, metric);
+    let (cb, db) = gpu.kmeans_assign(v, d, centroids, metric);
+    assert_eq!(ca.len(), cb.len(), "{what}");
+    for i in 0..ca.len() {
+        assert_eq!((ca[i], da[i].to_bits()), (cb[i], db[i].to_bits()), "{what}, {metric:?}, vector {i}");
+    }
+}
+
+/// `n` vectors of `d` values near `centroids`, many of them on purpose about as near to two
+/// centroids: midpoints of pairs (exact ties in exact arithmetic), and midpoints moved by
+/// one or a few units in the last place, by 1e-7 or by 1e-5 of the scale.
+fn near_ties(rng: &mut Rng, n: usize, d: usize, centroids: &[f32], unit: bool) -> Vec<f32> {
+    let k = centroids.len() / d;
+    let c = |j: usize| &centroids[j * d..(j + 1) * d];
+    let mut out = Vec::with_capacity(n * d);
+    for i in 0..n {
+        let (a, b) = (rng.below(k as u64) as usize, rng.below(k as u64) as usize);
+        let mut v: Vec<f32> = match i % 5 {
+            0 => c(a).iter().map(|x| x + (rng.below(2001) as f32 / 1000.0 - 1.0) * 0.3).collect(),
+            _ => c(a).iter().zip(c(b)).map(|(x, y)| (x + y) / 2.0).collect(),
+        };
+        let shift = [0.0, 0.0, 1e-7, 1e-5, 0.0][i % 5];
+        for x in &mut v {
+            match i % 5 {
+                1 => *x = f32::from_bits(x.to_bits().wrapping_add(rng.below(3) as u32)),
+                2 | 3 => *x += shift * (rng.below(3) as f32 - 1.0),
+                _ => {}
+            }
+        }
+        if unit {
+            let norm = v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+            if norm > 0.0 {
+                v.iter_mut().for_each(|x| *x = (f64::from(*x) / norm) as f32);
+            }
+        }
+        out.extend(v);
+    }
+    out
+}
+
+#[test]
+fn kmeans_near_ties_match_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let cpu = CpuKernels::new();
+    let mut rng = Rng(0x7135);
+    let sizes = [(0, 3, 2), (1, 1, 2), (17, 2, 3), (2_000, 3, 7), (5_000, 5, 16), (3_000, 13, 9), (60_000, 33, 12)];
+    for (n, d, k) in sizes.into_iter().chain([(4_000, 64, 5)]) {
+        for (metric, unit) in [(KMeansMetric::Euclidean, false), (KMeansMetric::Cosine, true)] {
+            for scale in [1.0, 1000.0] {
+                let scale = if unit { 1.0 } else { scale };
+                let (rows, _) = vector_rows(&mut rng, k, d, unit, scale);
+                let mut centroids = rows.data().to_vec();
+                // Two equal centroids: every vector nearest to them ties.
+                if k > 2 {
+                    let first = centroids[..d].to_vec();
+                    centroids[d..2 * d].copy_from_slice(&first);
+                }
+                let v = near_ties(&mut rng, n, d, &centroids, unit);
+                let before = gpu.gpu_runs();
+                assert_kmeans_equal(&cpu, &gpu, &v, d, &centroids, metric, &format!("{n} × {d}, k {k}, scale {scale}"));
+                assert_eq!(gpu.gpu_runs(), before + 1, "ran on the GPU");
+            }
+        }
+    }
+    // One centroid, and values whose squares f32 cannot hold, stay on the CPU.
+    let (rows, _) = vector_rows(&mut rng, 100, 3, false, 1.0);
+    let before = gpu.gpu_runs();
+    assert_kmeans_equal(&cpu, &gpu, rows.data(), 3, &rows.data()[..3], KMeansMetric::Euclidean, "one centroid");
+    let (big, _) = vector_rows(&mut rng, 100, 3, false, 1e16);
+    assert_kmeans_equal(&cpu, &gpu, big.data(), 3, &big.data()[..6], KMeansMetric::Euclidean, "large values");
+    let mut nan = rows.data().to_vec();
+    nan[4] = f32::NAN;
+    assert_kmeans_equal(&cpu, &gpu, &nan, 3, &rows.data()[..6], KMeansMetric::Euclidean, "a NaN");
+    assert_eq!(gpu.gpu_runs(), before);
     assert_eq!(gpu.error(), None);
 }
