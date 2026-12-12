@@ -19,6 +19,13 @@ the same notes.
   [Graph algorithms](docs/Kernels.md#graph-algorithms).
 - `consecutiveIds` for `algo.wcc`: with `true`, `componentId` is 0, 1, 2, … in the order
   of each component's smallest node id, instead of that id.
+- `seedProperty` for `algo.wcc`, `algo.wcc.stats` and `algo.wcc.write`: integer seeds
+  from 0 up name the starting components, so ids written by one run stay stable in the
+  next. A component takes its smallest seed (nodes with the same seed are in one
+  component); one without a seed takes the largest seed + 1 + its smallest node id. A
+  seed that is not an integer fails the call, naming the node and the property, and
+  `consecutiveIds: true` cannot be combined with it. See
+  [Graph algorithms](docs/Kernels.md#graph-algorithms).
 - `algo.k1coloring` (`node, color`): a distance-1 colouring as an undirected simple graph,
   colours 0, 1, 2, … that no two neighbours share and at most one more than the highest
   degree. Nodes take the smallest free colour in priority order: more neighbours first,
