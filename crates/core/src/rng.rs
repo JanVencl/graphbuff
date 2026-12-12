@@ -36,6 +36,13 @@ impl SplitMix64 {
     pub fn below(&mut self, n: usize) -> usize {
         (self.next_u64() % n as u64) as usize
     }
+
+    /// Stream `key` of this generator: a generator seeded with the number this one would
+    /// give after `key` others, worked out without stepping. This one does not move.
+    pub fn stream(&self, key: u64) -> SplitMix64 {
+        let mut at = SplitMix64::new(self.state.wrapping_add(key.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+        SplitMix64::new(at.next_u64())
+    }
 }
 
 #[cfg(test)]
@@ -77,6 +84,18 @@ mod tests {
         let mut b = SplitMix64::new(a.state());
         assert_eq!(a, b);
         assert!((0..100).all(|_| a.next_u64() == b.next_u64()));
+    }
+
+    #[test]
+    fn a_stream_is_seeded_with_a_later_number() {
+        let parent = SplitMix64::new(99);
+        let mut walk = parent.clone();
+        for key in 0..5 {
+            let n = walk.next_u64();
+            assert_eq!(parent.stream(key), SplitMix64::new(n));
+        }
+        assert_eq!(parent, SplitMix64::new(99));
+        assert_ne!(parent.stream(1).stream(2), parent.stream(2).stream(1));
     }
 
     #[test]

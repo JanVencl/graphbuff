@@ -28,6 +28,7 @@
 //! * graph algorithms: `algo.pageRank`, `algo.wcc`, `algo.scc`, `algo.triangleCount`,
 //!   `algo.localClusteringCoefficient`, `algo.k1coloring`, `algo.kcore`, `algo.bfs`;
 //! * community detection: `algo.labelPropagation`, `algo.louvain`, `algo.leiden`;
+//!   overlapping: `algo.sllpa`;
 //! * node vectors: `algo.kmeans` (clusters), `algo.knn` (a k-nearest-neighbour graph);
 //! * community quality: `algo.modularity`, `algo.conductance`;
 //! * the `.stats` and writing `.write` forms of every graph algorithm above but `algo.bfs`
@@ -87,8 +88,8 @@ use modes::{NodeAlgorithm, NodeOutput};
 
 use graphbuff_core::{
     Bits, Column, CommunityWeights, CpuKernels, Csr, Direction, Error, GraphStore, Kernels, LeidenSettings, Levels,
-    LouvainSettings, NodeId, Num, RelWeights, Result, UndirectedGraph, Value, color_classes, label_mask, leiden,
-    louvain,
+    LouvainSettings, NodeId, Num, RelWeights, Result, SllpaSettings, UndirectedGraph, Value, color_classes, label_mask,
+    leiden, louvain, sllpa,
 };
 
 /// The rows a procedure returns: one value per output field, in signature order.
@@ -1112,6 +1113,87 @@ fn algo_label_propagation(ctx: &ProcedureContext<'_>, config: &Value) -> Result<
     Ok(components(&csr, ids, vec![Value::Int(ran), Value::Bool(converged)]))
 }
 
+fn algo_sllpa(ctx: &ProcedureContext<'_>, config: &Value) -> Result<NodeOutput> {
+    const NAME: &str = "algo.sllpa";
+    let cfg = AlgoConfig::parse(
+        NAME,
+        config,
+        &[
+            ("relationshipWeightProperty", ProcedureType::String, Value::Null),
+            ("maxIterations", ProcedureType::Integer, Value::Int(20)),
+            ("minAssociationStrength", ProcedureType::Float, Value::Float(0.2)),
+            ("randomSeed", ProcedureType::Integer, Value::Int(0)),
+            ("consecutiveIds", ProcedureType::Boolean, Value::Bool(false)),
+        ],
+    )?;
+    let iterations = cfg.int("maxIterations");
+    if !(1..=1_000_000).contains(&iterations) {
+        return Err(Error::Semantic(format!("{NAME}: `maxIterations` must be from 1 to 1000000, not {iterations}")));
+    }
+    let strength = cfg.float("minAssociationStrength");
+    if !(0.0..=1.0).contains(&strength) {
+        return Err(Error::Semantic(format!("{NAME}: `minAssociationStrength` must be from 0 to 1, not {strength}")));
+    }
+    // Any integer is a seed: a negative one stands for its two's-complement bits.
+    let settings = SllpaSettings {
+        max_iterations: iterations as u32,
+        min_association_strength: strength,
+        random_seed: cfg.int("randomSeed") as u64,
+    };
+    let csr = ctx.subgraph(&cfg.labels)?;
+    ctx.check_interrupt()?;
+    let view = weighted_view(ctx, NAME, &cfg, &csr)?;
+    ctx.check_interrupt()?;
+    let kept = sllpa(&*ctx.kernels(), &view, &settings, &|| ctx.check_interrupt())?;
+    let ids = overlapping_ids(&csr, &kept, cfg.flag("consecutiveIds"));
+    let rows = per_node(&csr, |i| Value::list(ids[i].iter().map(|&c| Value::Int(c)).collect()));
+    Ok(NodeOutput::new(rows, move || {
+        let overlapping = ids.iter().filter(|c| c.len() > 1).count() as i64;
+        let memberships: Vec<i64> = ids.into_iter().flatten().collect();
+        community_summary(&memberships, vec![Value::Int(iterations)], vec![Value::Int(overlapping)])
+    }))
+}
+
+/// Per node index of `csr`, ascending, the ids of the overlapping communities it is in.
+///
+/// * `labels`: per node index, the labels it keeps. A label is the index of the node it
+///   started at.
+/// * A community is the nodes keeping a label; labels kept by the same nodes are one.
+/// * Its id is the node id its label started at (the smallest such label's), or with
+///   `consecutive` 0, 1, 2, … in that order.
+fn overlapping_ids(csr: &Csr, labels: &[Vec<u32>], consecutive: bool) -> Vec<Vec<i64>> {
+    let mut members: Vec<Vec<u32>> = vec![Vec::new(); labels.len()];
+    for (i, kept) in labels.iter().enumerate() {
+        for &l in kept {
+            members[l as usize].push(i as u32);
+        }
+    }
+    // In label order, so the first label seen with a set of members is the smallest.
+    let mut first: HashMap<&[u32], i64> = HashMap::new();
+    let mut seen = 0;
+    let id: Vec<Option<i64>> = members
+        .iter()
+        .enumerate()
+        .map(|(l, m)| {
+            (!m.is_empty()).then(|| {
+                *first.entry(&m[..]).or_insert_with(|| {
+                    seen += 1;
+                    if consecutive { seen - 1 } else { csr.node_id(l as u32).0 as i64 }
+                })
+            })
+        })
+        .collect();
+    labels
+        .iter()
+        .map(|kept| {
+            let mut ids: Vec<i64> = kept.iter().filter_map(|&l| id[l as usize]).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        })
+        .collect()
+}
+
 /// Per node index of `csr`, the node index standing for its starting community: its own,
 /// or with `seedProperty` that of the first node with the same seed ([`node_groups`]).
 fn seeded_start(ctx: &ProcedureContext<'_>, name: &str, cfg: &AlgoConfig, csr: &Csr) -> Result<Vec<u32>> {
@@ -1633,6 +1715,25 @@ fn register_builtins(p: &mut Procedures) {
                 relationshipWeightProperty, seedProperty, maxIterations (10), randomSeed (0), \
                 consecutiveIds (false).",
             run: algo_label_propagation,
+        },
+    );
+    modes::register(
+        p,
+        NodeAlgorithm {
+            name: "algo.sllpa",
+            columns: &["communityIds"],
+            summary: &["communityCount", "ranIterations", "overlappingNodeCount", "communityDistribution"],
+            writes: "the list of its communityIds",
+            description: "Overlapping communities by speaker-listener label propagation, as an undirected weighted \
+                graph: every node remembers its own label; in each iteration every neighbour speaks a label \
+                drawn from its memory, and the node remembers the label heard with the most relationship \
+                weight (a tie drawn); draws come from randomSeed, per node and iteration. A node keeps the \
+                labels of at least minAssociationStrength of its memory (at least its most frequent one). \
+                communityIds: per community, the id of the node its label started at, or with \
+                consecutiveIds 0, 1, 2, … in that order; ascending. Config: nodeLabels, relationshipTypes, \
+                relationshipWeightProperty, maxIterations (20), minAssociationStrength (0.2), randomSeed \
+                (0), consecutiveIds (false).",
+            run: algo_sllpa,
         },
     );
     modes::register(

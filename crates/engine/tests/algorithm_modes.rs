@@ -81,7 +81,7 @@ fn graph(n: u64, rels: u64) -> Database<MemoryGraph> {
 
 /// The per-node algorithms: name, the stream column `.write` stores, and configurations
 /// to test (each a map literal's entries, without braces).
-const ALGORITHMS: [(&str, &str, &[&str]); 11] = [
+const ALGORITHMS: [(&str, &str, &[&str]); 12] = [
     ("algo.wcc", "componentId", &["", "consecutiveIds: true", "nodeLabels: 'X'", "relationshipTypes: 'A'"]),
     ("algo.scc", "componentId", &["", "orientation: 'REVERSE', consecutiveIds: true", "nodeLabels: 'X'"]),
     (
@@ -92,6 +92,15 @@ const ALGORITHMS: [(&str, &str, &[&str]); 11] = [
             "relationshipWeightProperty: 'w', seedProperty: 'seed'",
             "nodeLabels: 'X', maxIterations: 2",
             "maxIterations: 1",
+        ],
+    ),
+    (
+        "algo.sllpa",
+        "communityIds",
+        &[
+            "",
+            "relationshipWeightProperty: 'w', minAssociationStrength: 0.1, randomSeed: 4",
+            "nodeLabels: 'X', maxIterations: 3, consecutiveIds: true",
         ],
     ),
     (
@@ -275,6 +284,28 @@ fn expected_stats<S: GraphStore>(db: &Database<S>, name: &str, config: &str) -> 
                 ("communityCount", count),
                 ("ranIterations", ResultValue::Int(ran)),
                 ("didConverge", ResultValue::Bool(converged)),
+                ("communityDistribution", dist),
+            ])
+        }
+        "algo.sllpa" => {
+            let lists = stream(db, name, &cfg, "communityIds");
+            // Each membership counts once in the distribution of community sizes.
+            let mut memberships: BTreeMap<i64, i64> = BTreeMap::new();
+            let mut overlapping = 0;
+            for list in lists.values() {
+                let ResultValue::List(ids) = list else { panic!("{list:?}") };
+                assert!(!ids.is_empty() && ids.windows(2).all(|w| int(&w[0]) < int(&w[1])), "{ids:?}");
+                overlapping += i64::from(ids.len() > 1);
+                for id in ids {
+                    memberships.insert(memberships.len() as i64, int(id));
+                }
+            }
+            let (count, dist) = sizes(&memberships);
+            let max: i64 = setting(config, "maxIterations").map_or(20, |m| m.parse().unwrap());
+            named(vec![
+                ("communityCount", count),
+                ("ranIterations", ResultValue::Int(max)),
+                ("overlappingNodeCount", ResultValue::Int(overlapping)),
                 ("communityDistribution", dist),
             ])
         }
@@ -673,6 +704,15 @@ fn empty_graph() {
         named(vec![("averageClusteringCoefficient", ResultValue::Null), ("nodeCount", ResultValue::Int(0))])
     );
     assert_eq!(stats("algo.kcore"), named(vec![("degeneracy", ResultValue::Int(0))]));
+    assert_eq!(
+        stats("algo.sllpa"),
+        named(vec![
+            ("communityCount", ResultValue::Int(0)),
+            ("ranIterations", ResultValue::Int(20)),
+            ("overlappingNodeCount", ResultValue::Int(0)),
+            ("communityDistribution", nulls(false)),
+        ])
+    );
     let louvain = stats("algo.louvain");
     assert_eq!(louvain[..4], named(vec![
         ("communityCount", ResultValue::Int(0)),
@@ -712,6 +752,7 @@ fn signatures() {
         ("algo.wcc", "node, componentId", "componentCount, componentDistribution"),
         ("algo.scc", "node, componentId", "componentCount, componentDistribution"),
         ("algo.labelPropagation", "node, communityId", "communityCount, ranIterations, didConverge, communityDistribution"),
+        ("algo.sllpa", "node, communityIds", "communityCount, ranIterations, overlappingNodeCount, communityDistribution"),
         (
             "algo.louvain",
             "node, communityId, intermediateCommunityIds",
