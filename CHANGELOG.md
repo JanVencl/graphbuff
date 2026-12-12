@@ -165,6 +165,22 @@ the same notes.
   and community file given by path (`--snap`), loaded through the bulk import. `csrbench`
   has rows for `algo.wcc.stats` and `algo.wcc.write`, `gpubench` one for
   `algo.k1coloring`. See [Community detection quality](docs/Kernels.md#community-detection-quality).
+- `algo.knn` (`node1, node2, similarity`), with `.stats` (`nodesCompared,
+  nodePairsConsidered, similarityPairs, similarityDistribution`) and `.write`: the exact
+  k-nearest-neighbour graph of the vectors in `nodeProperty`. Each node gets the `topK`
+  (10) other nodes of highest similarity at least `similarityCutoff` (0), highest first,
+  the smaller node id first on a tie. `similarity` is `'COSINE'` (the default) or
+  `'EUCLIDEAN'`, scored as the vector indexes score: `(1 + cos) / 2` or `1 / (1 + d²)`.
+  Vectors are read and checked as for `algo.kmeans`, from a vector index where one keeps
+  them. The same result on any number of threads, and on the GPU backend, which scores
+  the pairs with `Kernels::vector_scores` and the CPU scores again those near each node's
+  cut. In Rust: `graphbuff_ann::knn::top_k`; `gpubench` has a row for it. See
+  [Graph algorithms](docs/Kernels.md#graph-algorithms).
+- `algo.knn.write` is the first algorithm to write relationships: one per neighbour, of
+  type `writeRelationshipType`, with the similarity in `writeProperty`. As with the other
+  write forms, they are created when the call returns, later statements of the
+  transaction see them, and a rollback undoes them. Write procedures can create
+  relationships through `ProcedureContext::create_relationship`.
 
 ### Changed
 

@@ -1107,6 +1107,9 @@ fn composes_errors_and_transactions() {
                 "algo.kmeans",
                 "algo.kmeans.stats",
                 "algo.kmeans.write",
+                "algo.knn",
+                "algo.knn.stats",
+                "algo.knn.write",
                 "algo.labelPropagation",
                 "algo.labelPropagation.stats",
                 "algo.labelPropagation.write",
@@ -5035,7 +5038,7 @@ fn kmeans_is_the_same_on_any_number_of_threads() {
 }
 
 /// With the `gpu` feature and a GPU: `algo.k1coloring`, `algo.kcore`,
-/// `algo.labelPropagation` and `algo.kmeans` give the same rows on the GPU backend as on
+/// `algo.labelPropagation`, `algo.kmeans` and `algo.knn` give the same rows on the GPU backend as on
 /// the CPU, bit for bit, over a graph with hubs, self-loops and parallel relationships.
 #[cfg(feature = "gpu")]
 #[test]
@@ -5084,6 +5087,10 @@ fn community_procedures_are_the_same_on_the_gpu() {
          YIELD node, communityId, distanceFromCentroid RETURN id(node), communityId, distanceFromCentroid",
         "CALL algo.kmeans({nodeProperty: 'v', k: 6, similarity: 'COSINE', initialSampler: 'kmeans++', computeSilhouette: true}) \
          YIELD node, communityId, distanceFromCentroid, silhouette RETURN id(node), communityId, distanceFromCentroid, silhouette",
+        "CALL algo.knn({nodeProperty: 'v', topK: 1, similarity: 'EUCLIDEAN'}) \
+         YIELD node1, node2, similarity WITH node1 AS node, node2, similarity RETURN id(node), id(node2), similarity",
+        "CALL algo.knn({nodeProperty: 'v', topK: 1}) \
+         YIELD node1, node2, similarity WITH node1 AS node, node2, similarity RETURN id(node), id(node2), similarity",
     ] {
         let q = format!("{q} ORDER BY id(node)");
         db.set_kernels(cpu.clone());

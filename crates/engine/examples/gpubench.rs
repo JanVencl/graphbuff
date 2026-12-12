@@ -7,7 +7,7 @@
 //! * The default of one million people makes 13 million relationships.
 //! * The undirected kernels (colouring, core values, label propagation) run on the
 //!   undirected view of every type; k-means assignment on one random 16-dimensional
-//!   vector per person, with 32 centroids.
+//!   vector per person, with 32 centroids; k-NN on the first 20,000 of those vectors.
 //!
 //! ```text
 //! cargo run --release -p graphbuff --features gpu --example gpubench
@@ -22,6 +22,7 @@ use graphbuff::{
     CpuKernels, Database, Direction, GraphStore, Hop, KMeansMetric, KernelMode, Kernels, MemoryGraph, NodeId, Result,
     UndirectedGraph, Value, WgpuKernels, color_classes,
 };
+use graphbuff_core::{VectorRows, VectorSimilarity};
 
 const FOLLOWS: usize = 10;
 const LIKES: usize = 3;
@@ -112,6 +113,19 @@ fn main() -> Result<()> {
             Ok(format!("{:x} {:x}", hash(&cluster), hash(&bits)))
         })?;
     }
+    // k-NN scores every pair, so on fewer vectors.
+    let knn_n = n.min(KNN_VECTORS);
+    for (metric, similarity) in [(KMeansMetric::Euclidean, VectorSimilarity::Euclidean), (KMeansMetric::Cosine, VectorSimilarity::Cosine)] {
+        let (mut vectors, _) = kmeans_input(knn_n, metric);
+        vectors.truncate(knn_n * KMEANS_DIMS);
+        let rows = VectorRows::new(KMEANS_DIMS, vectors);
+        row(&format!("k-NN, {knn_n} vectors, top 10, {metric:?}"), &|k| {
+            let threads = std::thread::available_parallelism().map_or(1, |t| t.get());
+            let found = graphbuff_ann::knn::top_k(k, &rows, similarity, 10, 0.0, threads, &|| Ok(()))?;
+            let bits: Vec<u32> = found.iter().flat_map(|(_, nb)| nb.iter().flat_map(|x| [x.index, x.similarity.to_bits() as u32])).collect();
+            Ok(format!("{:x}", hash(&bits)))
+        })?;
+    }
 
     // Cypher, with the planner choosing kernels (its cost model is the same for both
     // backends); columns and export built by an untimed first run.
@@ -166,6 +180,8 @@ fn hash(values: &[u32]) -> u64 {
 }
 
 const KMEANS_DIMS: usize = 16;
+/// The vectors of the k-NN rows, at most.
+const KNN_VECTORS: usize = 20_000;
 const KMEANS_K: usize = 32;
 
 /// `n` random vectors (unit length for cosine) and the first `KMEANS_K` of them as centroids.

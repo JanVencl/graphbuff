@@ -1,9 +1,7 @@
 //! `algo.kmeans`: k-means clustering of nodes by a vector property, with Lloyd's method
 //! from [`graphbuff_ann::kmeans`].
 //!
-//! * Vectors are read in node-id order, from a dense vector index that keeps them where one
-//!   covers the label and property with the same similarity, else from the property; both
-//!   give the same `f32` rows.
+//! * Vectors are read in node-id order by [`node_vectors::read`].
 //! * One [`Kernels::kmeans_assign`](graphbuff_core::Kernels::kmeans_assign) call per Lloyd
 //!   iteration, with an interrupt check between calls.
 //! * Of several restarts, the run with the smallest total distance to centroids wins; the
@@ -12,11 +10,12 @@
 
 use graphbuff_ann::kmeans::{self, Empty, KMeans, Metric, Sampler};
 use graphbuff_core::rng::SplitMix64;
-use graphbuff_core::{Csr, Error, Result, Value, VectorSimilarity};
+use graphbuff_core::{Error, Result, Value, VectorSimilarity};
 
 use super::modes::{self, NodeOutput};
+use super::node_vectors::{self, numbers, row_problem};
 use super::{AlgoConfig, ProcedureContext, ProcedureType, community_ids};
-use crate::vector::{NodeRows, row_of};
+use crate::vector::row_of;
 
 const NAME: &str = "algo.kmeans";
 
@@ -67,14 +66,7 @@ fn settings(cfg: &AlgoConfig) -> Result<Settings> {
             return bad(format!("`initialSampler` must be 'uniform' or 'kmeans++', not '{given}'"));
         }
     };
-    let similarity = match cfg.get("similarity").as_str().map(str::to_ascii_uppercase).as_deref() {
-        Some("EUCLIDEAN") => VectorSimilarity::Euclidean,
-        Some("COSINE") => VectorSimilarity::Cosine,
-        _ => {
-            let given = cfg.get("similarity").as_str().unwrap_or_default();
-            return bad(format!("`similarity` must be 'EUCLIDEAN' or 'COSINE', not '{given}'"));
-        }
-    };
+    let similarity = node_vectors::similarity(cfg.get("similarity")).or_else(bad)?;
     let seeds = match cfg.get("seedCentroids") {
         Value::List(items) => {
             if restarts > 1 {
@@ -111,82 +103,6 @@ fn settings(cfg: &AlgoConfig) -> Result<Settings> {
         random_seed: random_seed as u64,
         consecutive: cfg.flag("consecutiveIds"),
     })
-}
-
-/// `value` as a vector: a non-empty list of finite numbers; else what is wrong with it.
-fn numbers(value: &Value) -> std::result::Result<Vec<f64>, String> {
-    let Value::List(items) = value else {
-        return Err(format!("is {}, not a list of numbers", value.type_name()));
-    };
-    if items.is_empty() {
-        return Err("is an empty list".into());
-    }
-    items
-        .iter()
-        .enumerate()
-        .map(|(i, x)| match x {
-            Value::Int(n) => Ok(*n as f64),
-            Value::Float(f) if f.is_finite() => Ok(*f),
-            Value::Float(_) => Err(format!("holds {x} at index {i}, not a finite number")),
-            x => Err(format!("holds {} at index {i}, not a number", x.type_name())),
-        })
-        .collect()
-}
-
-/// What is wrong with `row` (from [`row_of`]) as a vector of `similarity`, if anything.
-fn row_problem(row: &[f32], similarity: VectorSimilarity) -> Option<&'static str> {
-    if row.iter().any(|x| !x.is_finite()) {
-        return Some("holds a number outside the range of 32-bit floats");
-    }
-    if similarity == VectorSimilarity::Cosine && row.iter().all(|x| *x == 0.0) {
-        return Some("cannot be scaled to unit length for COSINE");
-    }
-    None
-}
-
-/// The vectors of the nodes of `csr` in node order, `d` each, and `d`.
-fn read_vectors(ctx: &ProcedureContext<'_>, cfg: &AlgoConfig, s: &Settings, csr: &Csr) -> Result<(Vec<f32>, usize)> {
-    let key = &s.key;
-    let indexed = NodeRows::find(ctx, &cfg.labels, key, s.similarity)?;
-    let fail = |node: u64, problem: &str| Err(Error::Type(format!("{NAME}: `{key}` of node {node} {problem}")));
-    let mut out: Vec<f32> = Vec::new();
-    let mut first: Option<(u64, usize)> = None;
-    for (i, &node) in csr.nodes().iter().enumerate() {
-        if i % 4096 == 4095 {
-            ctx.check_interrupt()?;
-        }
-        let owned;
-        let row: &[f32] = match indexed.get(node.0) {
-            Some(row) => row,
-            None => {
-                let value = ctx.store().node_property(node, key)?.unwrap_or(Value::Null);
-                if value.is_null() {
-                    return fail(node.0, "is missing");
-                }
-                let v = match numbers(&value) {
-                    Ok(v) => v,
-                    Err(problem) => return fail(node.0, &problem),
-                };
-                if s.similarity == VectorSimilarity::Cosine && v.iter().all(|x| *x == 0.0) {
-                    return fail(node.0, "is all zeros, which has no direction for COSINE");
-                }
-                owned = row_of(&v, s.similarity);
-                &owned
-            }
-        };
-        match first {
-            None => first = Some((node.0, row.len())),
-            Some((other, d)) if d != row.len() => {
-                return fail(node.0, &format!("has {} dimensions, but that of node {other} has {d}", row.len()));
-            }
-            Some(_) => {}
-        }
-        if let Some(problem) = row_problem(row, s.similarity) {
-            return fail(node.0, problem);
-        }
-        out.extend_from_slice(row);
-    }
-    Ok((out, first.map_or(0, |(_, d)| d)))
 }
 
 /// The distance `distanceFromCentroid` and `silhouette` report: Euclidean, or `1 - cos`
@@ -353,7 +269,7 @@ pub(super) fn algo_kmeans(ctx: &ProcedureContext<'_>, config: &Value) -> Result<
     let s = settings(&cfg)?;
     let csr = ctx.subgraph(&cfg.labels)?;
     ctx.check_interrupt()?;
-    let (vectors, d) = read_vectors(ctx, &cfg, &s, &csr)?;
+    let (vectors, d) = node_vectors::read(ctx, NAME, &cfg.labels, &s.key, s.similarity, &csr)?;
     ctx.check_interrupt()?;
     let n = csr.node_count();
     let (run, silhouette) = if n == 0 {
