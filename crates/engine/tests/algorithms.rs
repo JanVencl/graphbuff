@@ -4975,3 +4975,65 @@ fn kmeans_is_the_same_on_any_number_of_threads() {
         assert!(kmeans_rows(&db, call) == want, "silhouettes: {threads} threads");
     }
 }
+
+/// With the `gpu` feature and a GPU: `algo.k1coloring`, `algo.kcore`,
+/// `algo.labelPropagation` and `algo.kmeans` give the same rows on the GPU backend as on
+/// the CPU, bit for bit, over a graph with hubs, self-loops and parallel relationships.
+#[cfg(feature = "gpu")]
+#[test]
+fn community_procedures_are_the_same_on_the_gpu() {
+    use graphbuff::Value;
+    let gpu = match graphbuff::WgpuKernels::new() {
+        Ok(k) => Arc::new(k.with_min_work(0)),
+        Err(e) => {
+            eprintln!("GPU kernels skipped: {e}");
+            return;
+        }
+    };
+    let mut g = MemoryGraph::new();
+    let mut state = 0x5eed_u64;
+    let mut next = |m: u64| splitmix64(&mut state) % m;
+    let ids: Vec<NodeId> = (0..3_000)
+        .map(|i| {
+            let v = (0..5).map(|k| Value::Float(((i * 7 + k * 13) % 17) as f64 + next(1000) as f64 / 1000.0)).collect();
+            g.create_node(&["N".into()], BTreeMap::from([("v".to_string(), Value::list(v))])).unwrap()
+        })
+        .collect();
+    for k in 0..12_000u64 {
+        // Hubs among the first ids, a self-loop now and then, every 9th twice.
+        let a = if k % 4 == 0 { next(6) } else { next(2_900) } as usize;
+        let b = if k % 31 == 0 { a } else { next(2_900) as usize };
+        let props = BTreeMap::from([
+            ("w".to_string(), Value::Int(next(4) as i64)),
+            ("f".to_string(), Value::Float(next(10) as f64 / 10.0)),
+        ]);
+        for _ in 0..1 + usize::from(k % 9 == 0) {
+            g.create_relationship(ids[a], ids[b], ["A", "B"][(k % 2) as usize], props.clone()).unwrap();
+        }
+    }
+    let db = Database::with_store(g);
+    let cpu = Arc::new(CpuKernels::new());
+    for q in [
+        "CALL algo.k1coloring({randomSeed: 5}) YIELD node, color RETURN id(node), color",
+        "CALL algo.kcore({relationshipTypes: 'A'}) YIELD node, coreValue RETURN id(node), coreValue",
+        "CALL algo.labelPropagation() YIELD node, communityId RETURN id(node), communityId",
+        "CALL algo.labelPropagation({relationshipWeightProperty: 'w'}) YIELD node, communityId RETURN id(node), communityId",
+        // Tenths are not multiples of a power of two: the votes are counted on the CPU (the
+        // colouring still runs on the GPU).
+        "CALL algo.labelPropagation({relationshipWeightProperty: 'f'}) YIELD node, communityId RETURN id(node), communityId",
+        "CALL algo.kmeans({nodeProperty: 'v', k: 9, randomSeed: 3}) \
+         YIELD node, communityId, distanceFromCentroid RETURN id(node), communityId, distanceFromCentroid",
+        "CALL algo.kmeans({nodeProperty: 'v', k: 6, similarity: 'COSINE', initialSampler: 'kmeans++', computeSilhouette: true}) \
+         YIELD node, communityId, distanceFromCentroid, silhouette RETURN id(node), communityId, distanceFromCentroid, silhouette",
+    ] {
+        let q = format!("{q} ORDER BY id(node)");
+        db.set_kernels(cpu.clone());
+        let want = rows(&db, &q);
+        assert_eq!(want.len(), 3_000, "{q}");
+        db.set_kernels(gpu.clone());
+        let before = gpu.gpu_runs();
+        assert_eq!(rows(&db, &q), want, "{q}");
+        assert!(gpu.gpu_runs() > before, "{q}: ran on the GPU");
+    }
+    assert_eq!(gpu.error(), None);
+}

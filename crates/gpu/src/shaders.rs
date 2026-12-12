@@ -11,7 +11,8 @@ struct Params {
     n: u32,
     // Kernel-specific: the BFS level, the first node of a triangle range.
     arg: u32,
-    // 1: skip entries pointing back at the node itself (self-loops under `Both`).
+    // 1: skip entries pointing back at the node itself (self-loops under `Both`); the
+    // number of centroids for k-means.
     skip_self: u32,
     // The counter slot a BFS level adds to.
     slot: u32,
@@ -338,6 +339,364 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3
 }
 ";
 
+/// Distance-1 colouring (Jones–Plassmann) over an undirected view, in rounds of `color`
+/// then `release`. `keys` holds each node's priority, compared as a 128-bit number (higher
+/// first); `waiting[v]`, how many neighbours above `v` have not released it yet (`NONE`
+/// once `v` has released its own).
+///
+/// * `init`: counts the neighbours above each node. A self-loop is never above its node.
+/// * `color`: a node with nothing to wait for takes the smallest colour no neighbour above
+///   it has, looked for 128 colours at a time; `counts[slot]` counts them.
+/// * `release`: a node coloured in this round lowers the count of each neighbour below it.
+const K1_COLORING: &str = r"
+@group(0) @binding(1) var<storage, read> offsets: array<u32>;
+@group(0) @binding(2) var<storage, read> targets: array<u32>;
+@group(0) @binding(3) var<storage, read> keys: array<vec4<u32>>;
+@group(0) @binding(4) var<storage, read_write> color: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read_write> waiting: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> counts: array<atomic<u32>>;
+
+const NONE: u32 = 0xffffffffu;
+
+fn above(a: vec4<u32>, b: vec4<u32>) -> bool {
+    if (a.x != b.x) {
+        return a.x > b.x;
+    }
+    if (a.y != b.y) {
+        return a.y > b.y;
+    }
+    if (a.z != b.z) {
+        return a.z > b.z;
+    }
+    return a.w > b.w;
+}
+
+@compute @workgroup_size(256)
+fn init(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let v = idx(wg, nwg, lid);
+    if (v >= p.n) {
+        return;
+    }
+    let kv = keys[v];
+    var before = 0u;
+    let end = offsets[v + 1u];
+    for (var k = offsets[v]; k < end; k = k + 1u) {
+        if (above(keys[targets[k]], kv)) {
+            before = before + 1u;
+        }
+    }
+    atomicStore(&waiting[v], before);
+}
+
+@compute @workgroup_size(256)
+fn color_round(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+               @builtin(local_invocation_id) lid: vec3<u32>) {
+    let v = idx(wg, nwg, lid);
+    if (v >= p.n || atomicLoad(&waiting[v]) != 0u) {
+        return;
+    }
+    let kv = keys[v];
+    let start = offsets[v];
+    let end = offsets[v + 1u];
+    // The smallest free colour is at most the number of neighbours.
+    for (var base = 0u; base <= end - start; base = base + 128u) {
+        var used = array<u32, 4>(0u, 0u, 0u, 0u);
+        for (var k = start; k < end; k = k + 1u) {
+            let u = targets[k];
+            if (above(keys[u], kv)) {
+                // Colours below `base` wrap to large numbers.
+                let c = atomicLoad(&color[u]) - base;
+                if (c < 128u) {
+                    used[c / 32u] = used[c / 32u] | (1u << (c % 32u));
+                }
+            }
+        }
+        for (var w = 0u; w < 4u; w = w + 1u) {
+            if (used[w] != NONE) {
+                atomicStore(&color[v], base + w * 32u + countTrailingZeros(~used[w]));
+                atomicAdd(&counts[p.slot], 1u);
+                return;
+            }
+        }
+    }
+}
+
+@compute @workgroup_size(256)
+fn release(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+           @builtin(local_invocation_id) lid: vec3<u32>) {
+    let v = idx(wg, nwg, lid);
+    // A node released in this pass may reach 0 before it has a colour.
+    if (v >= p.n || atomicLoad(&waiting[v]) != 0u || atomicLoad(&color[v]) == NONE) {
+        return;
+    }
+    let kv = keys[v];
+    let end = offsets[v + 1u];
+    for (var k = offsets[v]; k < end; k = k + 1u) {
+        let u = targets[k];
+        if (above(kv, keys[u])) {
+            atomicSub(&waiting[u], 1u);
+        }
+    }
+    atomicStore(&waiting[v], NONE);
+}
+";
+
+/// Core values by h-index iteration over an undirected view, self-loops skipped: each
+/// value starts at the node's degree (`degree`) and is replaced by the h-index of its
+/// neighbours' values (`sweep`) until no value changes. Values only decrease and never
+/// pass below the core value, so the fixed point is the core values.
+///
+/// * `sweep` updates in place and visits only nodes in `awake` (a neighbour changed in
+///   the last sweep); a node whose value drops marks its neighbours in `next`, and sets
+///   `changed[slot]`.
+/// * The h-index of `v` is the largest `k` such that at least `k` neighbours have a value
+///   of `k` or more: the current value if it still holds, else a binary search below it.
+const K_CORE: &str = r"
+@group(0) @binding(1) var<storage, read> offsets: array<u32>;
+@group(0) @binding(2) var<storage, read> targets: array<u32>;
+@group(0) @binding(3) var<storage, read_write> values: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read> awake: array<u32>;
+@group(0) @binding(5) var<storage, read_write> next: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> changed: array<atomic<u32>>;
+
+@compute @workgroup_size(256)
+fn degree(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+          @builtin(local_invocation_id) lid: vec3<u32>) {
+    let v = idx(wg, nwg, lid);
+    if (v >= p.n) {
+        return;
+    }
+    var d = 0u;
+    let end = offsets[v + 1u];
+    for (var k = offsets[v]; k < end; k = k + 1u) {
+        if (targets[k] != v) {
+            d = d + 1u;
+        }
+    }
+    atomicStore(&values[v], d);
+}
+
+// Whether at least `want` neighbours of `v` (not `v` itself) have a value of `want` or more.
+fn holds(v: u32, want: u32) -> bool {
+    var c = 0u;
+    let end = offsets[v + 1u];
+    for (var k = offsets[v]; k < end && c < want; k = k + 1u) {
+        let u = targets[k];
+        if (u != v && atomicLoad(&values[u]) >= want) {
+            c = c + 1u;
+        }
+    }
+    return c >= want;
+}
+
+@compute @workgroup_size(256)
+fn sweep(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+         @builtin(local_invocation_id) lid: vec3<u32>) {
+    let v = idx(wg, nwg, lid);
+    if (v >= p.n || awake[v] == 0u) {
+        return;
+    }
+    let h = atomicLoad(&values[v]);
+    if (holds(v, h)) {
+        return;
+    }
+    // `holds(v, 0)` always does.
+    var lo = 0u;
+    var hi = h - 1u;
+    while (lo < hi) {
+        let mid = hi - (hi - lo) / 2u;
+        if (holds(v, mid)) {
+            lo = mid;
+        } else {
+            hi = mid - 1u;
+        }
+    }
+    atomicStore(&values[v], lo);
+    let end = offsets[v + 1u];
+    for (var k = offsets[v]; k < end; k = k + 1u) {
+        let u = targets[k];
+        if (u != v) {
+            atomicStore(&next[u], 1u);
+        }
+    }
+    atomicStore(&changed[p.slot], 1u);
+}
+";
+
+/// One colour class of label propagation over an undirected view with integer weights
+/// (`weights`, in units of a power of two; see `Gpu::label_propagation_step`).
+///
+/// * `vote`: for nodes `nodes[arg ..][.. n]`, the label of largest summed weight among the
+///   neighbours (self-loops and weight 0 left out); on a tie the node's own label if tied,
+///   else the smallest. Each distinct label is summed at its first entry in the row.
+///   Writes `(own label, new label)` to `out[2q ..]`.
+/// * `apply`: writes the new labels and counts those that differ in `changed[0]`.
+/// * `gather`: `out[q] = labels[nodes[arg + q]]`, the labels the CPU reads for long rows.
+const LABEL_PROPAGATION: &str = r"
+@group(0) @binding(1) var<storage, read> offsets: array<u32>;
+@group(0) @binding(2) var<storage, read> targets: array<u32>;
+@group(0) @binding(3) var<storage, read> weights: array<u32>;
+@group(0) @binding(4) var<storage, read_write> labels: array<u32>;
+@group(0) @binding(5) var<storage, read> nodes: array<u32>;
+@group(0) @binding(6) var<storage, read_write> out: array<u32>;
+@group(0) @binding(7) var<storage, read_write> changed: array<atomic<u32>>;
+
+@compute @workgroup_size(256)
+fn vote(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let q = idx(wg, nwg, lid);
+    if (q >= p.n) {
+        return;
+    }
+    let v = nodes[p.arg + q];
+    let own = labels[v];
+    let start = offsets[v];
+    let end = offsets[v + 1u];
+    var best = own;
+    var most = 0u;
+    var own_sum = 0u;
+    for (var j = start; j < end; j = j + 1u) {
+        let u = targets[j];
+        if (u == v || weights[j] == 0u) {
+            continue;
+        }
+        let l = labels[u];
+        var first = true;
+        for (var k = start; k < j; k = k + 1u) {
+            let x = targets[k];
+            if (x != v && weights[k] != 0u && labels[x] == l) {
+                first = false;
+                break;
+            }
+        }
+        if (!first) {
+            continue;
+        }
+        var s = weights[j];
+        for (var k = j + 1u; k < end; k = k + 1u) {
+            let x = targets[k];
+            if (x != v && labels[x] == l) {
+                s = s + weights[k];
+            }
+        }
+        if (s > most || (s == most && l < best)) {
+            best = l;
+            most = s;
+        }
+        if (l == own) {
+            own_sum = s;
+        }
+    }
+    // Every vote weighs at least 1: without votes, `own_sum == most == 0`.
+    out[2u * q] = own;
+    out[2u * q + 1u] = select(best, own, own_sum == most);
+}
+
+@compute @workgroup_size(256)
+fn apply(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+         @builtin(local_invocation_id) lid: vec3<u32>) {
+    let q = idx(wg, nwg, lid);
+    if (q >= p.n) {
+        return;
+    }
+    let label = out[2u * q + 1u];
+    if (label != out[2u * q]) {
+        labels[nodes[p.arg + q]] = label;
+        atomicAdd(&changed[0], 1u);
+    }
+}
+
+@compute @workgroup_size(256)
+fn gather(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+          @builtin(local_invocation_id) lid: vec3<u32>) {
+    let q = idx(wg, nwg, lid);
+    if (q >= p.n) {
+        return;
+    }
+    out[q] = labels[nodes[p.arg + q]];
+}
+";
+
+/// The nearest k-means centroids of vectors `first .. first + p.n` of `stride` vectors of
+/// `p.arg` values (stored column by column, as in VECTORS), among `p.skip_self` centroids
+/// (row by row), in `f32`: by the
+/// largest dot product (`p.slot` 0, cosine) or the smallest squared distance (`p.slot` 1,
+/// euclidean). Per vector, the best centroid (the lowest on a tie) in `best`, and in
+/// `scores` the best and second-best key, a key being the squared distance or the negated
+/// dot product (lower is nearer).
+const KMEANS: &str = r"
+@group(0) @binding(1) var<storage, read> rows: array<f32>;
+@group(0) @binding(2) var<storage, read> centroids: array<f32>;
+@group(0) @binding(3) var<storage, read_write> best: array<u32>;
+@group(0) @binding(4) var<storage, read_write> scores: array<vec2<f32>>;
+
+struct Slice {
+    first: u32,
+    stride: u32,
+    unused0: u32,
+    unused1: u32,
+}
+
+@group(0) @binding(5) var<uniform> slice: Slice;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let local = idx(wg, nwg, lid);
+    if (local >= p.n) {
+        return;
+    }
+    let i = slice.first + local;
+    let d = p.arg;
+    var b = 0u;
+    var first = 0.0;
+    var second = 0.0;
+    for (var c = 0u; c < p.skip_self; c = c + 1u) {
+        var s = 0.0;
+        let base = c * d;
+        if (p.slot == 0u) {
+            for (var k = 0u; k < d; k = k + 1u) {
+                s = s + rows[k * slice.stride + i] * centroids[base + k];
+            }
+            s = -s;
+        } else {
+            for (var k = 0u; k < d; k = k + 1u) {
+                let x = rows[k * slice.stride + i] - centroids[base + k];
+                s = s + x * x;
+            }
+        }
+        if (c == 0u) {
+            first = s;
+        } else if (s < first) {
+            second = first;
+            first = s;
+            b = c;
+        } else if (c == 1u || s < second) {
+            second = s;
+        }
+    }
+    best[i] = b;
+    scores[i] = vec2<f32>(first, second);
+}
+";
+
+pub(crate) fn k1_coloring() -> String {
+    format!("{COMMON}{K1_COLORING}")
+}
+
+pub(crate) fn k_core() -> String {
+    format!("{COMMON}{K_CORE}")
+}
+
+pub(crate) fn label_propagation() -> String {
+    format!("{COMMON}{LABEL_PROPAGATION}")
+}
+
+pub(crate) fn kmeans() -> String {
+    format!("{COMMON}{KMEANS}")
+}
+
 pub(crate) fn vectors() -> String {
     format!("{COMMON}{VECTORS}")
 }
@@ -368,4 +727,35 @@ pub(crate) fn triangles() -> String {
 
 pub(crate) fn page_rank() -> String {
     format!("{COMMON}{PAGE_RANK}")
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every shader parses and validates (as wgpu does before building a pipeline), with
+    /// 64-bit floats for PageRank.
+    #[test]
+    fn shaders_validate() {
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+        let shaders = [
+            ("propagate", super::propagate()),
+            ("mask", super::mask()),
+            ("bfs", super::bfs()),
+            ("wcc", super::wcc()),
+            ("triangles", super::triangles()),
+            ("page_rank", super::page_rank()),
+            ("vectors", super::vectors()),
+            ("vector_patch", super::vector_patch()),
+            ("k1_coloring", super::k1_coloring()),
+            ("k_core", super::k_core()),
+            ("label_propagation", super::label_propagation()),
+            ("kmeans", super::kmeans()),
+        ];
+        for (name, src) in shaders {
+            let module =
+                naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&src)));
+            Validator::new(ValidationFlags::all(), Capabilities::FLOAT64)
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&src)));
+        }
+    }
 }

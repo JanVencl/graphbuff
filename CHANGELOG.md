@@ -25,7 +25,7 @@ the same notes.
   then a higher draw from a generator seeded with `randomSeed` (default 0, any integer),
   then a smaller id; the result is the same on any number of threads. In Rust:
   `Kernels::k1_coloring` over an `UndirectedGraph` (now exported, as is `RelWeights`), on
-  the CPU with the GPU backend too; the undirected view is kept with the export for the
+  the GPU with the GPU backend (below); the undirected view is kept with the export for the
   last few relationship type sets. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
 - `algo.modularity` (`communityId, modularity`) and `algo.conductance`
   (`community, conductance`) score the communities a node property assigns, as an
@@ -52,8 +52,8 @@ the same notes.
   `algo.triangleCount`: direction is ignored, parallel and two-way relationships count
   once, self-loops not at all. `coreValue` is an integer (Neo4j GDS yields a float). Takes
   `nodeLabels` and `relationshipTypes`. In Rust: `Kernels::k_core` over an
-  `UndirectedGraph`, by bucket peeling in linear time, on the CPU with the GPU backend
-  too. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
+  `UndirectedGraph`, by bucket peeling in linear time (by h-index iteration with the GPU
+  backend, below). See [Graph algorithms](docs/Kernels.md#graph-algorithms).
 - `algo.scc` (`node, componentId`): strongly connected components of the directed graph
   over the chosen relationship types, two nodes together when each reaches the other. A
   node on no cycle is a component of its own. `componentId` is the smallest node id in the
@@ -74,7 +74,7 @@ the same notes.
   in the community, or with `consecutiveIds: true` 0, 1, 2, … in that order; seed values
   are not kept as ids, unlike Neo4j GDS. Takes `nodeLabels` and `relationshipTypes`. In
   Rust: `Kernels::label_propagation_step`, one iteration over an `UndirectedGraph` and the
-  colour classes from `color_classes`, on the CPU with the GPU backend too. See
+  colour classes from `color_classes` (on the GPU with the GPU backend, below). See
   [Graph algorithms](docs/Kernels.md#graph-algorithms).
 - `algo.louvain` (`node, communityId, intermediateCommunityIds`): communities by the
   Louvain method over the undirected graph, weighted by `relationshipWeightProperty` or
@@ -130,9 +130,26 @@ the same notes.
   node id per cluster, or 0, 1, 2, … with `consecutiveIds`; `randomSeed` defaults to 0.
   Vectors come from a vector index on the property with the same similarity where one
   keeps them, with the same result as from the property. The same result on any number of
-  threads. In Rust: `Kernels::kmeans_assign` (one call per iteration, on the CPU with the
-  GPU backend too) and `graphbuff_ann::kmeans`, which PLAID now trains its codebooks with,
+  threads. In Rust: `Kernels::kmeans_assign` (one call per iteration, on the GPU with the
+  GPU backend, below) and `graphbuff_ann::kmeans`, which PLAID now trains its codebooks with,
   unchanged. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
+- The GPU backend (`WgpuKernels`) runs `Kernels::k1_coloring`, `Kernels::k_core`,
+  `Kernels::label_propagation_step` and `Kernels::kmeans_assign` on the GPU, with the
+  CPU's results exactly, above the same size threshold as the other kernels:
+  * colouring by the CPU's Jones–Plassmann rounds, with priorities computed on the CPU;
+  * core values by h-index iteration from the degrees, which converges to the core
+    values; after 1,024 sweeps without convergence (a long path), the CPU's peeling;
+  * label propagation when the weights are whole multiples of one power of two with
+    each node's total below 2^32 units, so that sums are exact (every unweighted view and
+    whole-number weights; others run on the CPU). Rows of more than 128 entries
+    (`LP_ROW`) vote on the CPU;
+  * k-means assignment in `f32`, with each vector whose best and second-best centroids
+    are within a proven error bound of each other assigned again on the CPU. Distances,
+    centroid updates and silhouettes stay on the CPU.
+
+  `gpubench` has rows for the four kernels. `UndirectedGraph` has an `id` (the GPU backend
+  keeps the last two views on the device) and `offsets`, `targets` and `all_weights`. See
+  [GPU kernels](docs/Kernels.md#gpu-kernels).
 
 ### Changed
 
