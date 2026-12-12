@@ -68,13 +68,16 @@ the same notes.
   with a label of its own, or with `seedProperty` one per seed value. The graph is
   coloured once as by `algo.k1coloring` (seed 0), and each iteration updates colour 0,
   1, 2, … in turn, the nodes of one colour together: a node takes the label with the
-  largest summed weight among its neighbours, on a tie its own if tied, else the smallest.
-  It stops when an iteration changes nothing or after `maxIterations` (10). The result is
+  largest summed weight among its neighbours, on a tie its own if tied, else the tied
+  label the node ranks highest: each node ranks the labels in an order of its own, drawn
+  from `randomSeed` (default 0, any integer). It stops when an iteration changes nothing
+  or after `maxIterations` (10). The result is
   the same on every run and any number of threads. `communityId` is the smallest node id
   in the community, or with `consecutiveIds: true` 0, 1, 2, … in that order; seed values
   are not kept as ids, unlike Neo4j GDS. Takes `nodeLabels` and `relationshipTypes`. In
-  Rust: `Kernels::label_propagation_step`, one iteration over an `UndirectedGraph` and the
-  colour classes from `color_classes` (on the GPU with the GPU backend, below). See
+  Rust: `Kernels::label_propagation_step`, one iteration over an `UndirectedGraph`, the
+  colour classes from `color_classes` and the seed (`kernels::tie_rank` gives the ranks),
+  on the GPU with the GPU backend (below). See
   [Graph algorithms](docs/Kernels.md#graph-algorithms).
 - `algo.louvain` (`node, communityId, intermediateCommunityIds`): communities by the
   Louvain method over the undirected graph, weighted by `relationshipWeightProperty` or
@@ -150,6 +153,13 @@ the same notes.
   `gpubench` has rows for the four kernels. `UndirectedGraph` has an `id` (the GPU backend
   keeps the last two views on the device) and `offsets`, `targets` and `all_weights`. See
   [GPU kernels](docs/Kernels.md#gpu-kernels).
+- `communitybench` (example) scores `algo.louvain`, `algo.leiden` and
+  `algo.labelPropagation`, with `algo.wcc` as a baseline, against ground-truth
+  communities: the number of communities, modularity, NMI and the time of each call, as a
+  table or with `--json`. The graphs are a seeded LFR sweep over `mu`, or a SNAP edge list
+  and community file given by path (`--snap`), loaded through the bulk import. `csrbench`
+  has rows for `algo.wcc.stats` and `algo.wcc.write`, `gpubench` one for
+  `algo.k1coloring`. See [Community detection quality](docs/Kernels.md#community-detection-quality).
 
 ### Changed
 

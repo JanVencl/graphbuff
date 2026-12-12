@@ -45,8 +45,8 @@
 //!   * `maxIterations`, `dampingFactor`, `tolerance` (PageRank), `consecutiveIds` (WCC, SCC),
 //!     `randomSeed` (colouring), `maxDepth` (BFS), `communityProperty` and
 //!     `relationshipWeightProperty` (modularity, conductance), or
-//!     `relationshipWeightProperty`, `seedProperty`, `maxIterations` and `consecutiveIds`
-//!     (label propagation), with `maxLevels`, `tolerance`, `gamma` and
+//!     `relationshipWeightProperty`, `seedProperty`, `maxIterations`, `consecutiveIds` and
+//!     `randomSeed` (label propagation), with `maxLevels`, `tolerance`, `gamma` and
 //!     `includeIntermediateCommunities` (Louvain), and `theta` and `randomSeed` (Leiden).
 //! * Each setting has a type and a default. A value of another type, or an unknown key,
 //!   fails the call; a null value counts as left out.
@@ -986,10 +986,13 @@ fn algo_label_propagation(ctx: &ProcedureContext<'_>, config: &Value) -> Result<
             ("relationshipWeightProperty", ProcedureType::String, Value::Null),
             ("seedProperty", ProcedureType::String, Value::Null),
             ("maxIterations", ProcedureType::Integer, Value::Int(10)),
+            ("randomSeed", ProcedureType::Integer, Value::Int(0)),
             ("consecutiveIds", ProcedureType::Boolean, Value::Bool(false)),
         ],
     )?;
     let iterations = cfg.int("maxIterations");
+    // Any integer is a seed: a negative one stands for its two's-complement bits.
+    let seed = cfg.int("randomSeed") as u64;
     if iterations < 1 {
         return Err(Error::Semantic(format!("{NAME}: `maxIterations` must be at least 1, not {iterations}")));
     }
@@ -1003,7 +1006,7 @@ fn algo_label_propagation(ctx: &ProcedureContext<'_>, config: &Value) -> Result<
     ctx.check_interrupt()?;
     let (mut ran, mut converged) = (0, false);
     while ran < iterations {
-        let changed = kernels.label_propagation_step(&view, &classes, &mut labels);
+        let changed = kernels.label_propagation_step(&view, &classes, &mut labels, seed);
         ran += 1;
         ctx.check_interrupt()?;
         if changed == 0 {
@@ -1528,9 +1531,10 @@ fn register_builtins(p: &mut Procedures) {
             description: "Label propagation communities, as an undirected weighted graph: every node starts with a \
                 label of its own (or one per seed), then the colour classes of a distance-1 colouring take \
                 in turn the label with the most relationship weight among their neighbours (on a tie their \
-                own if tied, else the smallest), until nothing changes. communityId: the smallest node id in \
-                the community, or with consecutiveIds 0, 1, 2, … in that order. Config: nodeLabels, \
-                relationshipTypes, relationshipWeightProperty, seedProperty, maxIterations (10), \
+                own if tied, else the tied label ranked highest for the node by a draw from randomSeed), \
+                until nothing changes. communityId: the smallest node id in the community, or with \
+                consecutiveIds 0, 1, 2, … in that order. Config: nodeLabels, relationshipTypes, \
+                relationshipWeightProperty, seedProperty, maxIterations (10), randomSeed (0), \
                 consecutiveIds (false).",
             run: algo_label_propagation,
         },

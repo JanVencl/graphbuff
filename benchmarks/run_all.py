@@ -31,6 +31,8 @@ BENCHMARKS = {
                  [], ["--likes", "100000", "--people", "10000", "--reps", "3"]),
     "csrbench": ("CSR export and CPU kernels", [],
                  [], ["--people", "50000", "--reps", "3"]),
+    "communitybench": ("community detection quality (NMI, modularity) on LFR graphs", [],
+                       [], ["--quick"]),
     "txbench": ("write transactions, read latency during writes", [],
                 [], ["20000"]),
     "valuebench": ("queries moving strings, lists and maps through operators", [],
@@ -84,7 +86,7 @@ def main():
 
     if args.list:
         for name, (desc, features, _, _) in BENCHMARKS.items():
-            print(f"{name:<10} {desc}" + (f"  [features: {', '.join(features)}]" if features else ""))
+            print(f"{name:<14} {desc}" + (f"  [features: {', '.join(features)}]" if features else ""))
         return
 
     names = args.only or list(BENCHMARKS)
@@ -105,7 +107,7 @@ def main():
 
     print(f"\n===== summary (output in {os.path.relpath(out_dir, ROOT)})")
     for name, code, secs in summary:
-        print(f"{'PASS' if code == 0 else 'FAIL':<5} {name:<10} {secs:7.1f} s" + (f"  exit {code}" if code else ""))
+        print(f"{'PASS' if code == 0 else 'FAIL':<5} {name:<14} {secs:7.1f} s" + (f"  exit {code}" if code else ""))
     if any(code for _, code, _ in summary):
         sys.exit(1)
 

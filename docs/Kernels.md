@@ -73,7 +73,7 @@ the call; a null value counts as left out.
 | `algo.localClusteringCoefficient(config)` | `node, localClusteringCoefficient` | `2T / (d(d-1))` as an undirected simple graph; 0 where `d < 2`, below |
 | `algo.k1coloring(config)` | `node, color` | distance-1 colouring as an undirected simple graph: colours 0, 1, 2, … that no two neighbours share; `randomSeed` (0), below |
 | `algo.kcore(config)` | `node, coreValue` | core value as an undirected simple graph: the largest `k` with the node in the k-core, below |
-| `algo.labelPropagation(config)` | `node, communityId` | label propagation communities as an undirected weighted graph; `relationshipWeightProperty` (none: weight 1), `seedProperty` (none), `maxIterations` (10), `consecutiveIds` (false), below |
+| `algo.labelPropagation(config)` | `node, communityId` | label propagation communities as an undirected weighted graph; `relationshipWeightProperty` (none: weight 1), `seedProperty` (none), `maxIterations` (10), `randomSeed` (0), `consecutiveIds` (false), below |
 | `algo.louvain(config)` | `node, communityId, intermediateCommunityIds` | Louvain communities as an undirected weighted graph; `relationshipWeightProperty` (none: weight 1), `seedProperty` (none), `maxLevels` (10), `maxIterations` (10), `tolerance` (0.0001), `gamma` (1.0), `includeIntermediateCommunities` (false), `consecutiveIds` (false), below |
 | `algo.leiden(config)` | `node, communityId, intermediateCommunityIds` | Leiden communities, each connected, as an undirected weighted graph; the settings of `algo.louvain` with `theta` (0.01) and `randomSeed` (0), below |
 | `algo.kmeans(config)` | `node, communityId, distanceFromCentroid, silhouette` | k-means clusters of a vector property; `nodeProperty` (required), `k` (10), `maxIterations` (10), `deltaThreshold` (0.05), `numberOfRestarts` (1), `initialSampler` (`'uniform'`), `seedCentroids` (none), `similarity` (`'EUCLIDEAN'`), `computeSilhouette` (false), `randomSeed` (0), `consecutiveIds` (false); no relationships, below |
@@ -146,18 +146,28 @@ It runs on the GPU with the GPU backend ([GPU kernels](#gpu-kernels)).
   depend on the order within a colour or on the number of threads.
 * Update rule: a node takes the label with the largest summed weight among its
   neighbours. On a tie it keeps its own label if that is among the tied ones, else takes
-  the smallest tied label (a label is that of the node it started at, or of the smallest
-  node with its seed). A node without votes keeps its label. Weights are added in a fixed
-  order, so the sums are the same on every run.
+  the tied label it ranks highest. A node without votes keeps its label. Weights are added
+  in a fixed order, so the sums are the same on every run.
+* Tie ranks: each node ranks the labels in an order of its own, drawn from `randomSeed`
+  (default 0; any integer, a negative one standing for its two's-complement bits).
+  * Node `v` ranks label `l` by `mix32(l ^ mix32(v ^ key))`, where `mix32` is the
+    32-bit integer hash `lowbias32` and `key = mix32(lo ^ mix32(hi))` for the seed's low
+    and high 32 bits.
+  * `v` and `l` are positions in node-id order among the nodes the call covers. A label is
+    the position of the node it started at, or of the smallest node with its seed.
+  * Distinct labels always rank differently at a node, so no further tie-break is needed.
 * It stops after an iteration that changes no label, or after `maxIterations` (a positive
   integer).
 * `communityId` is the smallest node id in the community, as for `algo.wcc`, or with
   `consecutiveIds: true` 0, 1, 2, … in the order of those smallest ids. Seed values only
   group the start; they are not ids.
-* In the first iteration most labels are distinct, so most votes tie and the smallest
-  label wins: it can cross a single relationship between two dense groups and merge them.
-  In a ring of three 4-cliques, for example, two of the cliques end in one community.
-  Seeds avoid this where the groups are known.
+* In the first iteration most labels are distinct, so most votes tie. Since each node
+  ranks the labels its own way, no label wins ties everywhere. (With one order for every
+  node, such as the smallest label first, the labels it favours spread across groups in
+  the first iteration; see [Community detection quality](#community-detection-quality).)
+  A label can still cross a single relationship between two dense groups and merge them:
+  in a ring of four 4-cliques with `randomSeed: 7`, two of the cliques end in one
+  community. Seeds avoid this where the groups are known.
 * One kernel call per iteration, on the GPU with the GPU backend when the weights allow
   exact sums there ([GPU kernels](#gpu-kernels)), else on the CPU; the call can be
   cancelled or time out between iterations.
@@ -470,6 +480,76 @@ CALL algo.pageRank.stats({maxIterations: 50}) YIELD ranIterations, didConverge, 
 RETURN ranIterations, didConverge, centralityDistribution.p99;
 ```
 
+### Community detection quality
+
+`communitybench` (an example of the engine crate) scores `algo.louvain`, `algo.leiden` and
+`algo.labelPropagation`, with `algo.wcc` as a baseline, against ground-truth communities.
+Each runs through Cypher in its write form, with default settings. Per algorithm:
+
+* communities: the distinct ids written;
+* modularity: `algo.modularity` on the written ids;
+* NMI: the normalised mutual information with the ground truth, normalised by the
+  arithmetic mean of the two entropies, `I(X; Y) / ((H(X) + H(Y)) / 2)`, the default of
+  scikit-learn's `normalized_mutual_info_score`. It is 1 for the same partition and about
+  0 for independent ones;
+* time: `computeMillis` and the whole call. These depend on the machine, so none are
+  given here.
+
+The output is a table per graph and a summary by `mu`, or one JSON document with
+`--json`. Graphs:
+
+* **LFR** (Lancichinetti, Fortunato and Radicchi, 2008): a seeded generator of
+  unweighted graphs with planted communities that do not overlap, swept over `mu` at fixed
+  `n` and seed. The defaults are the standard setting: `--n 1000 --k 20 --maxk 50 --t1 2
+  --t2 1 --minc 20 --maxc 100 --seed 1`, `--mu 0.1,0.2,…,0.8`; `--quick` runs `mu` 0.1,
+  0.4 and 0.7. The `ground truth` row scores the planted communities.
+  * Degrees follow a power law of exponent `t1` up to `maxk`, with a mean of `k` in
+    expectation. Community sizes follow one of exponent `t2` in `[minc, maxc]`.
+  * Each node has `(1 - mu)` of its degree inside its community, rounded at random.
+  * Edges come from stub matching inside the communities, then between them. A self-loop
+    or a parallel edge is rewired by swapping with a placed edge.
+* **SNAP**: `--snap EDGES COMMUNITIES`, for example `com-dblp.ungraph.txt` and
+  `com-dblp.top5000.cmty.txt` from [SNAP](https://snap.stanford.edu/data/com-DBLP.html).
+  * The edge list is loaded with the bulk import ([Import](Import.md)) into a persistent
+    store in a scratch directory, removed afterwards (`--dir` chooses it).
+  * SNAP's communities overlap. NMI counts only the nodes of the graph that are in exactly
+    one community; the output gives how many there are. The communities and the
+    modularity count every node.
+
+```bash
+cargo run --release -p graphbuff --example communitybench
+cargo run --release -p graphbuff --example communitybench -- --snap com-dblp.ungraph.txt com-dblp.top5000.cmty.txt
+```
+
+The first command, the standard setting with seed 1, gives the numbers below. The
+algorithms are deterministic, so they are the same on every machine. "Mixing" is the
+generated graph's share of edges between communities. Q is the modularity. Communities are
+listed as planted / Louvain / Leiden / label propagation.
+
+| mu | Mixing | NMI Louvain | NMI Leiden | NMI label prop. | Q planted | Q Louvain | Q Leiden | Q label prop. | Communities |
+|---|---|---|---|---|---|---|---|---|---|
+| 0.1 | 0.100 | 1.000 | 1.000 | 1.000 | 0.830 | 0.830 | 0.830 | 0.830 | 20 / 20 / 20 / 20 |
+| 0.2 | 0.200 | 1.000 | 1.000 | 1.000 | 0.733 | 0.733 | 0.733 | 0.733 | 20 / 20 / 20 / 20 |
+| 0.3 | 0.300 | 1.000 | 1.000 | 1.000 | 0.635 | 0.635 | 0.635 | 0.635 | 20 / 20 / 20 / 20 |
+| 0.4 | 0.400 | 1.000 | 1.000 | 1.000 | 0.536 | 0.536 | 0.536 | 0.536 | 20 / 20 / 20 / 20 |
+| 0.5 | 0.500 | 1.000 | 1.000 | 0.990 | 0.436 | 0.436 | 0.436 | 0.428 | 20 / 20 / 20 / 21 |
+| 0.6 | 0.600 | 0.899 | 0.935 | 0.000 | 0.336 | 0.324 | 0.329 | 0.000 | 20 / 15 / 17 / 1 |
+| 0.7 | 0.700 | 0.271 | 0.297 | 0.000 | 0.237 | 0.217 | 0.218 | 0.000 | 20 / 10 / 12 / 1 |
+| 0.8 | 0.800 | 0.074 | 0.076 | 0.000 | 0.136 | 0.197 | 0.197 | 0.000 | 20 / 11 / 12 / 1 |
+
+* The graphs have 1,000 nodes and about 9,710 edges each: a mean degree of 19.4.
+* Louvain and Leiden find the planted communities exactly up to `mu` 0.5. From 0.6 they
+  merge some; Leiden is at or above Louvain in every row. At 0.8 the planted communities
+  are no longer the partition of highest modularity (0.136 against 0.197), and NMI falls
+  to about 0.
+* Label propagation finds the planted communities up to `mu` 0.4, and nearly at 0.5
+  (21 communities, NMI 0.990). From 0.6 it ends in one community.
+* With one tie order for every node (the smallest label first), label propagation lost
+  communities from `mu` 0.2 and ended in one community from 0.5. The labels that order
+  favours win ties everywhere and spread across communities in the first iteration; the
+  per-node order of `randomSeed` avoids that.
+* WCC finds one component at every `mu`, so its NMI and modularity are 0.
+
 ## Kernels in query plans
 
 Read queries use the kernels by themselves when the cost model expects them to be cheaper
@@ -545,7 +625,7 @@ after a device error the backend runs everything on the CPU.
   about one node per sweep, so after 1,024 sweeps without convergence the CPU's peeling
   runs instead.
 * **Label propagation**: one dispatch per colour class; each node's vote depends only on
-  the labels before its class. The CPU adds each label's weights in `f64`, the GPU in
+  the labels before its class. Ties are ranked with the CPU's 32-bit hash. The CPU adds each label's weights in `f64`, the GPU in
   whole numbers. So a call runs on the GPU only when every weight is a whole multiple of
   one unit 2^-s (s at most 60) and each node's weights add up to fewer than 2^32 units:
   every partial sum is then a multiple of 2^-s below 2^(32-s), exact on both sides, and

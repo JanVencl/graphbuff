@@ -137,8 +137,8 @@ fn compare_graph_kernels(cpu: &CpuKernels, gpu: &WgpuKernels, csr: &Csr, rng: &m
         let classes = color_classes(&cpu.k1_coloring(&view, 0));
         let (mut a, mut b): (Vec<u32>, Vec<u32>) = ((0..n as u32).collect(), (0..n as u32).collect());
         for step in 0..3 {
-            let ca = cpu.label_propagation_step(&view, &classes, &mut a);
-            let cb = gpu.label_propagation_step(&view, &classes, &mut b);
+            let ca = cpu.label_propagation_step(&view, &classes, &mut a, 5);
+            let cb = gpu.label_propagation_step(&view, &classes, &mut b, 5);
             assert_eq!((ca, &a), (cb, &b), "label_propagation_step {step} {types:?}");
         }
         let settings = LouvainSettings::default();
@@ -517,16 +517,19 @@ fn k_core_of_a_long_path_matches_the_cpu() {
     assert_eq!(gpu.error(), None);
 }
 
-/// Three steps of label propagation from `start`, on both backends.
+/// Three steps of label propagation from `start`, on both backends, with seeds whose
+/// two halves differ.
 fn compare_label_propagation(cpu: &CpuKernels, gpu: &WgpuKernels, view: &UndirectedGraph, start: &[u32], on_gpu: bool) {
     let classes = color_classes(&cpu.k1_coloring(view, 0));
-    let (mut a, mut b) = (start.to_vec(), start.to_vec());
-    for step in 0..3 {
-        let before = gpu.gpu_runs();
-        let ca = cpu.label_propagation_step(view, &classes, &mut a);
-        let cb = gpu.label_propagation_step(view, &classes, &mut b);
-        assert_eq!((ca, &a), (cb, &b), "step {step} on {} nodes", view.node_count());
-        assert_eq!(gpu.gpu_runs(), before + u64::from(on_gpu), "step {step}: ran on the GPU: {on_gpu}");
+    for seed in [0, 0x1234_5678_9ABC_DEF0, u64::MAX] {
+        let (mut a, mut b) = (start.to_vec(), start.to_vec());
+        for step in 0..3 {
+            let before = gpu.gpu_runs();
+            let ca = cpu.label_propagation_step(view, &classes, &mut a, seed);
+            let cb = gpu.label_propagation_step(view, &classes, &mut b, seed);
+            assert_eq!((ca, &a), (cb, &b), "seed {seed}, step {step} on {} nodes", view.node_count());
+            assert_eq!(gpu.gpu_runs(), before + u64::from(on_gpu), "step {step}: ran on the GPU: {on_gpu}");
+        }
     }
 }
 
@@ -625,8 +628,8 @@ fn undirected_kernels_use_the_default_threshold() {
         let start: Vec<u32> = (0..csr.node_count() as u32).collect();
         let classes = color_classes(&cpu.k1_coloring(&view, 0));
         let (mut a, mut b) = (start.clone(), start);
-        let changed = cpu.label_propagation_step(&view, &classes, &mut a);
-        assert_eq!(changed, gpu.label_propagation_step(&view, &classes, &mut b));
+        let changed = cpu.label_propagation_step(&view, &classes, &mut a, 0);
+        assert_eq!(changed, gpu.label_propagation_step(&view, &classes, &mut b, 0));
         assert_eq!(a, b);
         assert_eq!(gpu.gpu_runs(), before + if on_gpu { 3 } else { 0 }, "{nodes} nodes");
     }

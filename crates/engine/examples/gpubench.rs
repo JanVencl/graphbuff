@@ -101,7 +101,7 @@ fn main() -> Result<()> {
     row("k-core", &|k| Ok(format!("{:x}", hash(&k.k_core(&view)))))?;
     row("label propagation, one iteration", &|k| {
         let mut labels: Vec<u32> = (0..n as u32).collect();
-        let changed = k.label_propagation_step(&view, &classes, &mut labels);
+        let changed = k.label_propagation_step(&view, &classes, &mut labels, 0);
         Ok(format!("{changed} {:x}", hash(&labels)))
     })?;
     for metric in [KMeansMetric::Euclidean, KMeansMetric::Cosine] {
@@ -132,6 +132,7 @@ fn main() -> Result<()> {
             "algo.localClusteringCoefficient",
             "CALL algo.localClusteringCoefficient() YIELD localClusteringCoefficient RETURN avg(localClusteringCoefficient)",
         ),
+        ("algo.k1coloring", "CALL algo.k1coloring() YIELD color RETURN max(color) + 1"),
         ("algo.kcore", "CALL algo.kcore() YIELD coreValue RETURN max(coreValue)"),
     ] {
         let mut outs = Vec::new();

@@ -529,8 +529,9 @@ fn sweep(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec
 ///
 /// * `vote`: for nodes `nodes[arg ..][.. n]`, the label of largest summed weight among the
 ///   neighbours (self-loops and weight 0 left out); on a tie the node's own label if tied,
-///   else the smallest. Each distinct label is summed at its first entry in the row.
-///   Writes `(own label, new label)` to `out[2q ..]`.
+///   else the tied label of highest rank, `mix32(label ^ mix32(node ^ skip_self))` with
+///   the seed's key in `skip_self` (the CPU's `tie_rank`). Each distinct label is summed at
+///   its first entry in the row. Writes `(own label, new label)` to `out[2q ..]`.
 /// * `apply`: writes the new labels and counts those that differ in `changed[0]`.
 /// * `gather`: `out[q] = labels[nodes[arg + q]]`, the labels the CPU reads for long rows.
 const LABEL_PROPAGATION: &str = r"
@@ -542,6 +543,16 @@ const LABEL_PROPAGATION: &str = r"
 @group(0) @binding(6) var<storage, read_write> out: array<u32>;
 @group(0) @binding(7) var<storage, read_write> changed: array<atomic<u32>>;
 
+// lowbias32, as the CPU's `mix32`.
+fn mix32(x0: u32) -> u32 {
+    var x = x0;
+    x = x ^ (x >> 16u);
+    x = x * 0x7feb352du;
+    x = x ^ (x >> 15u);
+    x = x * 0x846ca68bu;
+    return x ^ (x >> 16u);
+}
+
 @compute @workgroup_size(256)
 fn vote(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
         @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -551,9 +562,11 @@ fn vote(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3
     }
     let v = nodes[p.arg + q];
     let own = labels[v];
+    let node_key = mix32(v ^ p.skip_self);
     let start = offsets[v];
     let end = offsets[v + 1u];
     var best = own;
+    var best_rank = 0u;
     var most = 0u;
     var own_sum = 0u;
     for (var j = start; j < end; j = j + 1u) {
@@ -580,8 +593,11 @@ fn vote(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3
                 s = s + weights[k];
             }
         }
-        if (s > most || (s == most && l < best)) {
+        // Every vote weighs at least 1, so the first label taken has `s > most`.
+        let rank = mix32(l ^ node_key);
+        if (s > most || (s == most && rank > best_rank)) {
             best = l;
+            best_rank = rank;
             most = s;
         }
         if (l == own) {

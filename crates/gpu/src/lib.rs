@@ -39,8 +39,8 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use graphbuff_core::{
     Aggregates, CmpOp, Column, CpuKernels, Csr, Direction, Error, ExpandBatch, Hop, KMeansMetric, Kernels, LeidenSettings, LocalMoving,
     LouvainSettings, Refinement,
-    Mask, Result, UndirectedGraph, Value, VectorRows, VectorScores, VectorSimilarity, hop_degree, layouts,
-    rng::SplitMix64,
+    Mask, Result, UndirectedGraph, Value, VectorRows, VectorScores, VectorSimilarity, hop_degree, kernels::tie_key,
+    layouts, rng::SplitMix64,
 };
 use wgpu::util::DeviceExt;
 
@@ -415,13 +415,14 @@ impl Kernels for WgpuKernels {
         self.cpu.scc(csr, types, dir)
     }
 
-    fn label_propagation_step(&self, graph: &UndirectedGraph, classes: &[Vec<u32>], labels: &mut [u32]) -> usize {
+    fn label_propagation_step(&self, graph: &UndirectedGraph, classes: &[Vec<u32>], labels: &mut [u32], seed: u64)
+    -> usize {
         if self.on_gpu(graph.targets().len())
-            && let Some(r) = self.ran(self.gpu.label_propagation_step(graph, classes, labels, &self.cpu))
+            && let Some(r) = self.ran(self.gpu.label_propagation_step(graph, classes, labels, seed, &self.cpu))
         {
             return r;
         }
-        self.cpu.label_propagation_step(graph, classes, labels)
+        self.cpu.label_propagation_step(graph, classes, labels, seed)
     }
 
     fn louvain_local_moving(
@@ -1375,13 +1376,14 @@ impl Gpu {
 
     /// One iteration of label propagation, class by class: rows of at most [`LP_ROW`]
     /// entries vote on the GPU in integer units ([`integer_weights`]; `None` without them),
-    /// longer ones on `cpu` from the labels their neighbours have on the device. `labels`
-    /// is written only on success.
+    /// longer ones on `cpu` from the labels their neighbours have on the device. Ties are
+    /// ranked as on the CPU, for `seed`. `labels` is written only on success.
     fn label_propagation_step(
         &self,
         graph: &UndirectedGraph,
         classes: &[Vec<u32>],
         labels: &mut [u32],
+        seed: u64,
         cpu: &CpuKernels,
     ) -> Option<usize> {
         let n = graph.node_count();
@@ -1432,7 +1434,7 @@ impl Gpu {
         let mut enc = self.encoder();
         for part in &parts {
             let count = part.short.len() as u32;
-            let params = self.params_raw([count, part.short.start as u32, 0, 0]);
+            let params = self.params_raw([count, part.short.start as u32, tie_key(seed), 0]);
             let vote = [(1, &g.offsets), (2, &g.targets), (3, weights), (4, &labels_buf), (5, &short_buf), (6, &out)];
             self.dispatch_bound(&mut enc, &self.lp_vote, &params, &vote, count);
             if !part.long.is_empty() {
@@ -1448,7 +1450,7 @@ impl Gpu {
                 }
                 drop(read);
                 let before: Vec<u32> = part.long.iter().map(|&v| mirror[v as usize]).collect();
-                cpu_changed += cpu.label_propagation_step(graph, std::slice::from_ref(&part.long), &mut mirror);
+                cpu_changed += cpu.label_propagation_step(graph, std::slice::from_ref(&part.long), &mut mirror, seed);
                 for (&v, b) in part.long.iter().zip(before) {
                     let l = mirror[v as usize];
                     if l != b {

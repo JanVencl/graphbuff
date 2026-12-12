@@ -3,6 +3,7 @@
 //!
 //! * Queries: a whole-graph two-hop count (also as a plain loop over the CSR arrays), a
 //!   two-hop aggregate, a filtered aggregate, and an `ORDER BY … LIMIT`.
+//! * Procedures: every `algo.*` procedure, and `algo.wcc` also in its stats and write forms.
 //! * Graph: `--people` `(:P {id, v})` nodes, each with 10 `:FOLLOWS` skewed towards low ids
 //!   (as in `adjbench`) and 3 `:LIKES` to uniformly chosen people; `v` is a point for `algo.kmeans`.
 //!
@@ -187,10 +188,12 @@ fn run<S: GraphStore>(name: &str, mut store: S, cfg: &Config) -> Result<()> {
         println!("  {:<34} {:>10.3} ms   ({chosen})", format!("{name}, Cypher auto"), ms(t));
     }
 
-    // Graph algorithm procedures, on the cached export, all rows consumed.
+    // Graph algorithm procedures, on the cached export, all rows consumed; `algo.wcc.stats`
+    // and `algo.wcc.write` show the cost of those forms against `algo.wcc`.
     for (name, q) in [
         ("algo.pageRank (20 iterations)", "CALL algo.pageRank() YIELD score RETURN max(score)"),
         ("algo.wcc", "CALL algo.wcc() YIELD componentId RETURN count(DISTINCT componentId)"),
+        ("algo.wcc.stats", "CALL algo.wcc.stats() YIELD componentCount RETURN componentCount"),
         ("algo.scc", "CALL algo.scc() YIELD componentId RETURN count(DISTINCT componentId)"),
         ("algo.labelPropagation", "CALL algo.labelPropagation() YIELD communityId RETURN count(DISTINCT communityId)"),
         ("algo.louvain", "CALL algo.louvain() YIELD communityId RETURN count(DISTINCT communityId)"),
@@ -212,6 +215,11 @@ fn run<S: GraphStore>(name: &str, mut store: S, cfg: &Config) -> Result<()> {
             "CALL algo.conductance({communityProperty: 'id'}) YIELD conductance RETURN avg(conductance)",
         ),
         ("algo.bfs from node 0", "MATCH (p:P {id: 0}) CALL algo.bfs(p) YIELD depth RETURN max(depth), count(*)"),
+        // Last: each run commits, so the export is no longer cached after it.
+        (
+            "algo.wcc.write",
+            "CALL algo.wcc.write({writeProperty: 'wcc'}) YIELD nodePropertiesWritten RETURN nodePropertiesWritten",
+        ),
     ] {
         let mut out = Vec::new();
         let t = median(cfg.reps, || {
