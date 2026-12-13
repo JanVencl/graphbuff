@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use graphbuff::{
     Aggregates, CmpOp, Column, CpuKernels, Csr, Database, Direction, GraphStore, KMeansMetric, Kernels, LeidenSettings,
     LouvainSettings, Mask, MemoryGraph, NodeId, ResultValue, UndirectedGraph, Value, color_classes, dense_communities,
-    label_mask, leiden, louvain,
+    label_mask, leiden, louvain, move_classes,
 };
 
 const NODES: usize = 20_000;
@@ -394,7 +394,7 @@ fn louvain_is_the_same_on_any_number_of_threads() {
             let view = UndirectedGraph::build(&f.csr, &ids, None, k);
             let r = louvain::louvain(k, &view, &start, &LouvainSettings::default(), &|| Ok(())).unwrap();
             let mut community = start.clone();
-            let moved = k.louvain_local_moving(&view, &mut community, &LouvainSettings::default(), &|| Ok(())).unwrap();
+            let moved = k.louvain_local_moving(&view, &move_classes(&CpuKernels::new(), &view), &mut community, &LouvainSettings::default(), &|| Ok(())).unwrap();
             dense_communities(&mut community);
             let g = k.aggregate_communities(&view, &community);
             let rows: Vec<(Vec<u32>, Vec<u64>, u64)> = (0..g.node_count() as u32)
@@ -437,7 +437,7 @@ fn leiden_is_the_same_on_any_number_of_threads() {
             let settings = LeidenSettings { theta: 0.2, random_seed: 11, ..LeidenSettings::default() };
             let r = leiden::leiden(k, &view, &start, &settings, &|| Ok(())).unwrap();
             let mut community = start.clone();
-            k.louvain_local_moving(&view, &mut community, &settings.louvain, &|| Ok(())).unwrap();
+            k.louvain_local_moving(&view, &move_classes(&CpuKernels::new(), &view), &mut community, &settings.louvain, &|| Ok(())).unwrap();
             let refined = k.leiden_refinement(&view, &community, &settings, 4);
             let q: Vec<u64> = r.modularities.iter().map(|q| q.to_bits()).collect();
             (r.levels, q, refined.refined, refined.merges, refined.modularity.to_bits())

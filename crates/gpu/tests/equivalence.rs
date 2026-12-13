@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use graphbuff_core::{
     Bits, CpuKernels, Csr, Direction, GraphStore, Hop, KMeansMetric, Kernels, LeidenSettings, LouvainSettings, MemoryGraph, NodeId,
-    RelWeights, UndirectedGraph, Value, VectorRows, VectorSimilarity, color_classes, dense_communities, leiden, louvain,
+    RelWeights, UndirectedGraph, Value, VectorRows, VectorSimilarity, color_classes, dense_communities, leiden, louvain, move_classes,
 };
 use graphbuff_gpu::{DEFAULT_MIN_WORK, KCORE_SWEEPS, LP_NARROW, LP_ROW, WgpuKernels};
 
@@ -143,8 +143,8 @@ fn compare_graph_kernels(cpu: &CpuKernels, gpu: &WgpuKernels, csr: &Csr, rng: &m
         }
         let settings = LouvainSettings::default();
         let (mut a, mut b): (Vec<u32>, Vec<u32>) = ((0..n as u32).collect(), (0..n as u32).collect());
-        let ma = cpu.louvain_local_moving(&view, &mut a, &settings, &|| Ok(())).unwrap();
-        let mb = gpu.louvain_local_moving(&view, &mut b, &settings, &|| Ok(())).unwrap();
+        let ma = cpu.louvain_local_moving(&view, &move_classes(&CpuKernels::new(), &view), &mut a, &settings, &|| Ok(())).unwrap();
+        let mb = gpu.louvain_local_moving(&view, &move_classes(&CpuKernels::new(), &view), &mut b, &settings, &|| Ok(())).unwrap();
         assert_eq!((&a, ma.passes, ma.moves), (&b, mb.passes, mb.moves), "louvain_local_moving {types:?}");
         assert_eq!((ma.gain.to_bits(), ma.modularity.to_bits()), (mb.gain.to_bits(), mb.modularity.to_bits()));
         dense_communities(&mut a);
@@ -162,7 +162,7 @@ fn compare_graph_kernels(cpu: &CpuKernels, gpu: &WgpuKernels, csr: &Csr, rng: &m
         assert_eq!(ra.modularity().to_bits(), rb.modularity().to_bits(), "louvain {types:?}");
         let settings = LeidenSettings { theta: 0.3, random_seed: 5, ..LeidenSettings::default() };
         let mut community = start.clone();
-        cpu.louvain_local_moving(&view, &mut community, &settings.louvain, &|| Ok(())).unwrap();
+        cpu.louvain_local_moving(&view, &move_classes(&CpuKernels::new(), &view), &mut community, &settings.louvain, &|| Ok(())).unwrap();
         let (fa, fb) = (
             cpu.leiden_refinement(&view, &community, &settings, 8),
             gpu.leiden_refinement(&view, &community, &settings, 8),

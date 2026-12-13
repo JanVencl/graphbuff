@@ -271,7 +271,7 @@ mod tests {
         for (nodes, rels) in [(1, 1), (12, 30), (90, 260), (600, 1400)] {
             let g = random(&mut rng, nodes, rels);
             let mut community: Vec<u32> = (0..nodes as u32).collect();
-            cpu.louvain_local_moving(&g, &mut community, &LouvainSettings::default(), &no_interrupt).unwrap();
+            cpu.louvain_local_moving(&g, &crate::louvain::move_classes(&CpuKernels::new(), &g), &mut community, &LouvainSettings::default(), &no_interrupt).unwrap();
             // Also a start that joins unconnected nodes: refinement splits them.
             let blocks: Vec<u32> = (0..nodes as u32).map(|i| i / 50 * 50).collect();
             for part in [community, blocks] {

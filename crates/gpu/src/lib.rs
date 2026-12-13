@@ -444,11 +444,12 @@ impl Kernels for WgpuKernels {
     fn louvain_local_moving(
         &self,
         graph: &UndirectedGraph,
+        classes: &[Vec<u32>],
         community: &mut [u32],
         settings: &LouvainSettings,
         interrupt: &dyn Fn() -> Result<()>,
     ) -> Result<LocalMoving> {
-        self.cpu.louvain_local_moving(graph, community, settings, interrupt)
+        self.cpu.louvain_local_moving(graph, classes, community, settings, interrupt)
     }
 
     fn aggregate_communities(&self, graph: &UndirectedGraph, community: &[u32]) -> UndirectedGraph {

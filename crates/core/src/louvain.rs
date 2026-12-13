@@ -9,7 +9,7 @@
 //! * Every step runs in a fixed order, so results are the same on every run and on any
 //!   number of threads.
 
-use crate::{CommunityWeights, CpuKernels, Kernels, Result, UndirectedGraph};
+use crate::{CommunityWeights, CpuKernels, Kernels, Result, UndirectedGraph, color_classes};
 
 /// The settings of [`louvain`].
 #[derive(Clone, Debug, PartialEq)]
@@ -127,7 +127,9 @@ pub(crate) fn levels(
     for level in 0..settings.max_levels.max(1) {
         let g = aggregated.as_ref().unwrap_or(graph);
         let mut community = std::mem::take(&mut next_start);
-        let moved = kernels.louvain_local_moving(g, &mut community, settings, interrupt)?;
+        let classes = move_classes(kernels, g);
+        interrupt()?;
+        let moved = kernels.louvain_local_moving(g, &classes, &mut community, settings, interrupt)?;
         interrupt()?;
         let (mut part, modularity) = match refine {
             None => (community.clone(), moved.modularity),
@@ -167,6 +169,12 @@ pub(crate) fn levels(
     Ok(out)
 }
 
+/// The classes a level of [`louvain`] and [`leiden`](crate::leiden()) moves its nodes by:
+/// the [`color_classes`] of `graph`'s [`Kernels::k1_coloring`] with seed 0.
+pub fn move_classes(kernels: &dyn Kernels, graph: &UndirectedGraph) -> Vec<Vec<u32>> {
+    color_classes(&kernels.k1_coloring(graph, 0))
+}
+
 /// Renumbers `community` (per node, a node index standing for its community) 0, 1, 2, …
 /// in the order of each community's first node. Returns the number of communities.
 pub fn dense_communities(community: &mut [u32]) -> usize {
@@ -196,18 +204,98 @@ pub(crate) fn gain_factor(gamma: f64, k: f64, m: f64) -> f64 {
     gamma * k / (2.0 * m)
 }
 
-/// The CPU implementation of [`Kernels::louvain_local_moving`], on the calling thread
-/// (rows of the final [`CommunityWeights`] on `cpu`'s threads).
-pub(crate) fn local_moving(
+/// A node's choice in a colour class of [`Kernels::louvain_local_moving`]: the community
+/// it would join, from the state before the class.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Proposal {
+    /// The node.
+    pub node: u32,
+    /// The community it would join.
+    pub to: u32,
+    /// Its weight to `to`, added in neighbour order.
+    pub weight_to: f64,
+    /// Its weight to its own community without itself, added in neighbour order.
+    pub weight_own: f64,
+}
+
+/// The [`Proposal`]s of `nodes` (none of them neighbours of another), from `community`
+/// and the community `totals`, in the order of `nodes`, on `cpu`'s threads. `m` is the
+/// graph's total weight, above 0.
+///
+/// A node proposes the other community it has weight to (self-loop and entries of weight 0
+/// aside) of the largest [`join_gain`], on a tie the smallest, if that gain is above the
+/// gain of staying.
+pub fn propose(
     cpu: &CpuKernels,
     graph: &UndirectedGraph,
+    nodes: &[u32],
+    community: &[u32],
+    totals: &[f64],
+    gamma: f64,
+) -> Vec<Proposal> {
+    let m = graph.total_weight();
+    let parts = cpu.split_by_work(nodes.len(), |p| graph.neighbors(nodes[p]).len(), |r| {
+        // Per neighbour with weight: (its community, the weight). Sorted stably, each
+        // community's weights stay in neighbour order.
+        let mut row: Vec<(u32, f64)> = Vec::new();
+        let mut out = Vec::new();
+        for &i in &nodes[r] {
+            row.clear();
+            for (&v, &w) in graph.neighbors(i).iter().zip(graph.weights(i)) {
+                if v != i && w > 0.0 {
+                    row.push((community[v as usize], w));
+                }
+            }
+            row.sort_by_key(|&(c, _)| c);
+            let own = community[i as usize];
+            let k = graph.strength(i);
+            let factor = gain_factor(gamma, k, m);
+            let mut weight_own = 0.0;
+            // The best other community: (gain, community, weight); on a tie the smallest.
+            let mut best: Option<(f64, u32, f64)> = None;
+            for run in row.chunk_by(|a, b| a.0 == b.0) {
+                let (c, w) = (run[0].0, run.iter().fold(0.0, |s, &(_, w)| s + w));
+                if c == own {
+                    weight_own = w;
+                } else {
+                    let gain = join_gain(w, totals[c as usize], factor);
+                    if best.is_none_or(|(g, ..)| gain > g) {
+                        best = Some((gain, c, w));
+                    }
+                }
+            }
+            if let Some((gain, to, weight_to)) = best
+                && gain > join_gain(weight_own, totals[own as usize] - k, factor)
+            {
+                out.push(Proposal { node: i, to, weight_to, weight_own });
+            }
+        }
+        out
+    });
+    parts.into_iter().flatten().collect()
+}
+
+/// A class's [`Proposal`]s for [`local_moving_with`]: called with the class, the
+/// communities and community totals before it, and the nodes that moved in the class
+/// before; `None` leaves them to [`propose`].
+pub type Decide<'a> = &'a mut dyn FnMut(&[u32], &[u32], &[f64], &[u32]) -> Option<Vec<Proposal>>;
+
+/// The CPU implementation of [`Kernels::louvain_local_moving`] (proposals on `cpu`'s
+/// threads, moves on the calling thread), with each class's proposals from `decide` where
+/// it gives them. Backends share it, so that moves, totals and gains are the same.
+pub fn local_moving_with(
+    cpu: &CpuKernels,
+    graph: &UndirectedGraph,
+    classes: &[Vec<u32>],
     community: &mut [u32],
     settings: &LouvainSettings,
     interrupt: &dyn Fn() -> Result<()>,
+    decide: Decide<'_>,
 ) -> Result<LocalMoving> {
     let n = graph.node_count();
     assert_eq!(community.len(), n, "one community entry per node");
     assert!(community.iter().all(|&c| (c as usize) < n), "communities are node indexes");
+    assert!(classes.iter().flatten().all(|&v| (v as usize) < n), "classes hold node indexes");
     let m = graph.total_weight();
     let mut out = LocalMoving { passes: 0, moves: 0, gain: 0.0, modularity: 0.0 };
     if m > 0.0 {
@@ -217,52 +305,32 @@ pub(crate) fn local_moving(
         for (i, &c) in community.iter().enumerate() {
             totals[c as usize] += graph.strength(i as u32);
         }
-        // Per community, the node's weight to it; and the communities with weight, in the
-        // order first reached.
-        let mut weight_to = vec![0.0; n];
-        let mut reached: Vec<u32> = Vec::new();
+        let mut moved: Vec<u32> = Vec::new();
         for pass in 0..settings.max_iterations.max(1) {
             if pass > 0 {
                 interrupt()?;
             }
             let (mut moves, mut gained) = (0, 0.0);
-            for i in 0..n as u32 {
-                for (&v, &w) in graph.neighbors(i).iter().zip(graph.weights(i)) {
-                    if v != i && w > 0.0 {
-                        let c = community[v as usize];
-                        // Weights are positive: a sum of 0 is a community not yet reached.
-                        if weight_to[c as usize] == 0.0 {
-                            reached.push(c);
-                        }
-                        weight_to[c as usize] += w;
+            for class in classes {
+                let proposals = decide(class, community, &totals, &moved)
+                    .unwrap_or_else(|| propose(cpu, graph, class, community, &totals, settings.gamma));
+                moved.clear();
+                // In node order, each against the totals the class's earlier moves left.
+                for p in proposals {
+                    let (i, to) = (p.node, p.to);
+                    let own = community[i as usize];
+                    let k = graph.strength(i);
+                    let factor = gain_factor(settings.gamma, k, m);
+                    let gain = join_gain(p.weight_to, totals[to as usize], factor);
+                    let stay = join_gain(p.weight_own, totals[own as usize] - k, factor);
+                    if gain > stay {
+                        totals[own as usize] -= k;
+                        totals[to as usize] += k;
+                        community[i as usize] = to;
+                        moved.push(i);
+                        moves += 1;
+                        gained += gain - stay;
                     }
-                }
-                let own = community[i as usize];
-                let k = graph.strength(i);
-                let factor = gain_factor(settings.gamma, k, m);
-                let stay = join_gain(weight_to[own as usize], totals[own as usize] - k, factor);
-                // The best other community; on a tie the smallest.
-                let mut best: Option<(f64, u32)> = None;
-                for &c in &reached {
-                    if c != own {
-                        let gain = join_gain(weight_to[c as usize], totals[c as usize], factor);
-                        if best.is_none_or(|(g, b)| gain > g || (gain == g && c < b)) {
-                            best = Some((gain, c));
-                        }
-                    }
-                }
-                for &c in &reached {
-                    weight_to[c as usize] = 0.0;
-                }
-                reached.clear();
-                if let Some((gain, c)) = best
-                    && gain > stay
-                {
-                    totals[own as usize] -= k;
-                    totals[c as usize] += k;
-                    community[i as usize] = c;
-                    moves += 1;
-                    gained += gain - stay;
                 }
             }
             let gain = gained / m;
@@ -356,7 +424,7 @@ mod tests {
                 let settings = LouvainSettings { gamma, tolerance: 0.0, max_iterations: 1000, max_levels: 1 };
                 let mut community: Vec<u32> = (0..nodes as u32).collect();
                 let before = modularity(&g, &community, gamma);
-                let moved = cpu.louvain_local_moving(&g, &mut community, &settings, &no_interrupt).unwrap();
+                let moved = cpu.louvain_local_moving(&g, &crate::louvain::move_classes(&CpuKernels::new(), &g), &mut community, &settings, &no_interrupt).unwrap();
                 let after = modularity(&g, &community, gamma);
                 assert_eq!(moved.modularity, after, "{what}");
                 assert!(
@@ -385,19 +453,19 @@ mod tests {
         let g = view(4, &[(0, 3, 1.0), (0, 2, 1.0), (0, 1, 1.0)]);
         let one = LouvainSettings { max_iterations: 1, ..LouvainSettings::default() };
         let mut c = vec![0, 1, 2, 3];
-        let moved = CpuKernels::new().louvain_local_moving(&g, &mut c, &one, &no_interrupt).unwrap();
+        let moved = CpuKernels::new().louvain_local_moving(&g, &crate::louvain::move_classes(&CpuKernels::new(), &g), &mut c, &one, &no_interrupt).unwrap();
         assert_eq!((c[0], moved.passes), (1, 1));
         // 0 and 3 start together and stay so.
         let mut c = vec![0, 1, 2, 0];
         let moved =
-            CpuKernels::new().louvain_local_moving(&g, &mut c, &LouvainSettings::default(), &no_interrupt).unwrap();
+            CpuKernels::new().louvain_local_moving(&g, &crate::louvain::move_classes(&CpuKernels::new(), &g), &mut c, &LouvainSettings::default(), &no_interrupt).unwrap();
         assert_eq!(c[0], c[3]);
         assert!(moved.passes >= 1);
         // No weight: nothing moves, modularity 0.
         let g = view(3, &[(0, 1, 0.0), (2, 2, 0.0)]);
         let mut c = vec![0, 1, 2];
         let moved =
-            CpuKernels::new().louvain_local_moving(&g, &mut c, &LouvainSettings::default(), &no_interrupt).unwrap();
+            CpuKernels::new().louvain_local_moving(&g, &crate::louvain::move_classes(&CpuKernels::new(), &g), &mut c, &LouvainSettings::default(), &no_interrupt).unwrap();
         assert_eq!((c, moved.passes, moved.modularity), (vec![0, 1, 2], 0, 0.0));
     }
 
