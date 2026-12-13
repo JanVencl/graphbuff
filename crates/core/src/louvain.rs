@@ -195,12 +195,12 @@ pub fn dense_communities(community: &mut [u32]) -> usize {
 /// (resolution × its strength / 2m, from [`gain_factor`]): its weight to the community's
 /// nodes, less the community's total strength without it times `factor`. Two such gains
 /// differ by m times the change in modularity between the two choices.
-pub(crate) fn join_gain(weight_to: f64, total: f64, factor: f64) -> f64 {
+pub fn join_gain(weight_to: f64, total: f64, factor: f64) -> f64 {
     weight_to - total * factor
 }
 
 /// A node's factor for [`join_gain`]: `gamma` × its strength `k` / 2m.
-pub(crate) fn gain_factor(gamma: f64, k: f64, m: f64) -> f64 {
+pub fn gain_factor(gamma: f64, k: f64, m: f64) -> f64 {
     gamma * k / (2.0 * m)
 }
 
@@ -275,10 +275,10 @@ pub fn propose(
     parts.into_iter().flatten().collect()
 }
 
-/// A class's [`Proposal`]s for [`local_moving_with`]: called with the class, the
-/// communities and community totals before it, and the nodes that moved in the class
-/// before; `None` leaves them to [`propose`].
-pub type Decide<'a> = &'a mut dyn FnMut(&[u32], &[u32], &[f64], &[u32]) -> Option<Vec<Proposal>>;
+/// A class's [`Proposal`]s for [`local_moving_with`], in node order: called with the
+/// class's index and nodes, the communities and community totals before it, and the nodes
+/// that moved in the class before; `None` leaves them to [`propose`].
+pub type Decide<'a> = &'a mut dyn FnMut(usize, &[u32], &[u32], &[f64], &[u32]) -> Option<Vec<Proposal>>;
 
 /// The CPU implementation of [`Kernels::louvain_local_moving`] (proposals on `cpu`'s
 /// threads, moves on the calling thread), with each class's proposals from `decide` where
@@ -311,8 +311,8 @@ pub fn local_moving_with(
                 interrupt()?;
             }
             let (mut moves, mut gained) = (0, 0.0);
-            for class in classes {
-                let proposals = decide(class, community, &totals, &moved)
+            for (c, class) in classes.iter().enumerate() {
+                let proposals = decide(c, class, community, &totals, &moved)
                     .unwrap_or_else(|| propose(cpu, graph, class, community, &totals, settings.gamma));
                 moved.clear();
                 // In node order, each against the totals the class's earlier moves left.

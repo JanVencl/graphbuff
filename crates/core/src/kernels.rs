@@ -1694,7 +1694,7 @@ impl Kernels for CpuKernels {
         settings: &LouvainSettings,
         interrupt: &dyn Fn() -> Result<()>,
     ) -> Result<LocalMoving> {
-        crate::louvain::local_moving_with(self, graph, classes, community, settings, interrupt, &mut |_, _, _, _| None)
+        crate::louvain::local_moving_with(self, graph, classes, community, settings, interrupt, &mut |_, _, _, _, _| None)
     }
 
     fn aggregate_communities(&self, graph: &UndirectedGraph, community: &[u32]) -> UndirectedGraph {
