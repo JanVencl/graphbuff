@@ -7,12 +7,13 @@
 //! * [`top_k`] gives each vector the `k` others of highest similarity, at least a cutoff:
 //!   highest first, the lower index first on a tie.
 //! * Every pair is scored, on worker threads, one vector's scores at a time. Where
-//!   [`Kernels::vector_scores`] scores on a device, it scores them, and the rows that could
-//!   be among the vector's neighbours within the scores' error bound are scored again on
-//!   the CPU.
+//!   [`Kernels::vector_scores_of_rows`] scores on a device, it scores batches of vectors
+//!   against every row (the next batch while the neighbours of one are picked), and the
+//!   rows that could be among a vector's neighbours within the scores' error bound are
+//!   scored again on the CPU.
 //! * The result does not depend on the kernels or the number of threads.
 
-use graphbuff_core::{Kernels, Result, VectorRows, VectorSimilarity, vector_row_score};
+use graphbuff_core::{Kernels, Result, VectorPairScores, VectorRows, VectorSimilarity, vector_row_score};
 
 /// One of a vector's neighbours.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -86,47 +87,71 @@ pub fn top_k(
     if n == 0 {
         return Ok(out);
     }
-    let search = Search { kernels, rows, measure, k: k.max(1), cutoff, device: false };
-    // The kernels score on a device if they did so for the first vector.
-    let device = kernels.vector_scores(rows, &search.query(0), measure).f32_terms > 0;
-    let search = Search { device, ..search };
+    let search = Search { rows, measure, k: k.max(1), cutoff };
     let threads = threads.max(1);
-    // Batches of about 2^24 values scored per thread between interrupt checks.
-    let batch = ((1usize << 24) / rows.data().len()).max(1) * threads;
-    for start in (0..n).step_by(batch) {
-        interrupt()?;
-        let end = (start + batch).min(n);
-        let per = (end - start).div_ceil(threads);
-        let search = &search;
-        let parts: Vec<Vec<Vec<Neighbour>>> = if threads == 1 || end - start < 2 {
-            vec![(start..end).map(|i| search.one(i)).collect()]
-        } else {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = (start..end)
-                    .step_by(per)
-                    .map(|from| scope.spawn(move || (from..(from + per).min(end)).map(|i| search.one(i)).collect()))
-                    .collect();
-                handles.into_iter().map(|h| h.join().expect("k-NN thread panicked")).collect()
-            })
-        };
-        for found in parts.into_iter().flatten() {
-            out.list.extend(found);
+    let mut push = |found: Vec<Vec<Neighbour>>| {
+        for f in found {
+            out.list.extend(f);
             out.offsets.push(out.list.len());
+        }
+    };
+    // Where the kernels score a batch of vectors at once on a device: batches of about
+    // 2^23 scores, the next scored while the neighbours of this one are picked.
+    let per_call = ((1usize << 23) / n).clamp(1, n);
+    if let Some(first) = kernels.vector_scores_of_rows(rows, 0..per_call, measure) {
+        let mut scores = Some(first);
+        for begin in (0..n).step_by(per_call) {
+            interrupt()?;
+            let end = (begin + per_call).min(n);
+            let after = (end + per_call).min(n);
+            let (found, next) = std::thread::scope(|scope| {
+                let next = (end < n).then(|| scope.spawn(move || kernels.vector_scores_of_rows(rows, end..after, measure)));
+                let found = match &scores {
+                    Some(s) => parallel(begin..end, threads, |i| search.scored(i, s, (i - begin) * n)),
+                    // The device stopped: the CPU.
+                    None => parallel(begin..end, threads, |i| search.exact(i)),
+                };
+                (found, next.and_then(|h| h.join().expect("k-NN scoring thread panicked")))
+            });
+            push(found);
+            scores = next;
+        }
+    } else {
+        // Batches of about 2^24 values scored per thread between interrupt checks.
+        let batch = ((1usize << 24) / rows.data().len()).max(1) * threads;
+        for begin in (0..n).step_by(batch) {
+            interrupt()?;
+            let end = (begin + batch).min(n);
+            push(parallel(begin..end, threads, |i| search.exact(i)));
         }
     }
     interrupt()?;
     Ok(out)
 }
 
+/// `f` of each of `range`, in order, split over `threads` threads.
+fn parallel(range: std::ops::Range<usize>, threads: usize, f: impl Fn(usize) -> Vec<Neighbour> + Sync) -> Vec<Vec<Neighbour>> {
+    let (start, end) = (range.start, range.end);
+    if threads == 1 || end - start < 2 {
+        return range.map(f).collect();
+    }
+    let per = (end - start).div_ceil(threads);
+    let f = &f;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (start..end)
+            .step_by(per)
+            .map(|from| scope.spawn(move || (from..(from + per).min(end)).map(f).collect::<Vec<_>>()))
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().expect("k-NN thread panicked")).collect()
+    })
+}
+
 /// One [`top_k`] call's settings.
 struct Search<'a> {
-    kernels: &'a dyn Kernels,
     rows: &'a VectorRows,
     measure: VectorSimilarity,
     k: usize,
     cutoff: f64,
-    /// Whether scores come from [`Kernels::vector_scores`], rather than from the CPU here.
-    device: bool,
 }
 
 impl Search<'_> {
@@ -140,34 +165,68 @@ impl Search<'_> {
         self.row(i).iter().map(|x| f64::from(*x)).collect()
     }
 
-    /// The neighbours of vector `i`.
-    fn one(&self, i: usize) -> Vec<Neighbour> {
+    /// The similarity of rows `i` and `j`, exact.
+    fn similarity(&self, q: &[f64], j: u32) -> f64 {
+        similarity(vector_row_score(self.row(j as usize), q, self.measure), self.measure)
+    }
+
+    /// The neighbours of vector `i`, scoring every row here.
+    fn exact(&self, i: usize) -> Vec<Neighbour> {
         let q = self.query(i);
-        let exact = |j: u32| similarity(vector_row_score(self.row(j as usize), &q, self.measure), self.measure);
-        let mut found: Vec<(f64, u32)>;
-        if self.device {
-            let scores = self.kernels.vector_scores(self.rows, &q, self.measure);
-            let others = scores.values.iter().enumerate().filter(|&(j, _)| j != i);
-            found = others.map(|(j, &s)| (similarity(s, self.measure), j as u32)).collect();
-            if scores.f32_terms > 0 {
-                // How far a similarity here may be from the exact one: [`similarity`] moves
-                // by at most as much as the score.
-                let norm = q.iter().map(|x| x * x).sum::<f64>().sqrt();
-                let e = scores.error_bound(self.measure, self.rows.max_norm(), norm);
-                // A row among the exact k nearest is within 2e of the k-th approximate.
-                if found.len() > self.k {
-                    found.select_nth_unstable_by(self.k - 1, nearer);
-                    let kth = found[self.k - 1].0;
-                    found.retain(|c| c.0 >= kth - 2.0 * e);
-                }
-                found.retain(|c| c.0 >= self.cutoff - e);
-                for c in &mut found {
-                    c.0 = exact(c.1);
-                }
-            }
-        } else {
-            found = (0..self.rows.len() as u32).filter(|&j| j as usize != i).map(|j| (exact(j), j)).collect();
+        let found = (0..self.rows.len() as u32).filter(|&j| j as usize != i).map(|j| (self.similarity(&q, j), j)).collect();
+        self.pick(found)
+    }
+
+    /// The neighbours of vector `i` from its scores against every row, at `at` in `all`.
+    fn scored(&self, i: usize, all: &VectorPairScores, at: usize) -> Vec<Neighbour> {
+        let scores = &all.values[at..at + self.rows.len()];
+        // How far a similarity here may be from the exact one: [`similarity`] moves by at
+        // most as much as the score.
+        let q = self.query(i);
+        let norm = q.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let e = all.error_bound(self.measure, self.rows.max_norm(), norm);
+        // Nearer is a higher dot product or a lower squared distance.
+        let key = |s: f64| match self.measure {
+            VectorSimilarity::Cosine => s,
+            VectorSimilarity::Euclidean => -s,
+        };
+        // A row among the exact k nearest is within 2e of the k-th approximate.
+        let mut floor = self.cutoff - e;
+        if scores.len() - 1 > self.k {
+            let mut keys: Vec<f64> = scores.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, &s)| key(f64::from(s))).collect();
+            let (_, kth, _) = keys.select_nth_unstable_by(self.k - 1, |a, b| b.total_cmp(a));
+            let kth = match self.measure {
+                VectorSimilarity::Cosine => *kth,
+                VectorSimilarity::Euclidean => -*kth,
+            };
+            floor = floor.max(similarity(kth, self.measure) - 2.0 * e);
         }
+        // The same floor on the scores, a little lower: every row it lets through is
+        // scored again here, so it only has to keep those the similarity floor keeps.
+        let pass: Box<dyn Fn(f64) -> bool> = match self.measure {
+            // Scores below -1 count as -1.
+            VectorSimilarity::Cosine if floor <= 0.0 => Box::new(|_| true),
+            VectorSimilarity::Cosine => {
+                let t = 2.0 * floor - 1.0 - 1e-9;
+                Box::new(move |s| s >= t)
+            }
+            VectorSimilarity::Euclidean if floor <= 0.0 => Box::new(|_| true),
+            VectorSimilarity::Euclidean => {
+                let t = (1.0 / floor - 1.0) * (1.0 + 1e-9) + 1e-9;
+                Box::new(move |s| s <= t)
+            }
+        };
+        let found = scores
+            .iter()
+            .enumerate()
+            .filter(|&(j, &s)| j != i && pass(f64::from(s)))
+            .map(|(j, _)| (self.similarity(&q, j as u32), j as u32))
+            .collect();
+        self.pick(found)
+    }
+
+    /// The `k` nearest of `found` at least the cutoff, nearest first.
+    fn pick(&self, mut found: Vec<(f64, u32)>) -> Vec<Neighbour> {
         found.retain(|c| c.0 >= self.cutoff);
         if found.len() > self.k {
             found.select_nth_unstable_by(self.k - 1, nearer);

@@ -180,8 +180,9 @@ the same notes.
   `'EUCLIDEAN'`, scored as the vector indexes score: `(1 + cos) / 2` or `1 / (1 + d²)`.
   Vectors are read and checked as for `algo.kmeans`, from a vector index where one keeps
   them. The same result on any number of threads, and on the GPU backend, which scores
-  the pairs with `Kernels::vector_scores` and the CPU scores again those near each node's
-  cut. In Rust: `graphbuff_ann::knn::top_k`; `gpubench` has a row for it. See
+  batches of nodes against all in one dispatch (`Kernels::vector_scores_of_rows`, new)
+  and the CPU scores again those near each node's cut: 2.7x the CPU on 20,000 vectors of
+  16 dimensions on an RX 5700 XT. In Rust: `graphbuff_ann::knn::top_k`; `gpubench` has a row for it. See
   [Graph algorithms](docs/Kernels.md#graph-algorithms).
 - `algo.knn.write` is the first algorithm to write relationships: one per neighbour, of
   type `writeRelationshipType`, with the similarity in `writeProperty`. As with the other

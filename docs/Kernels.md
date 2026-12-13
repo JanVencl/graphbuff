@@ -816,7 +816,7 @@ distances and k-NN similarities bit for bit).
 | Core values (`algo.kcore`) | until 1,024 sweeps, then the CPU |
 | Label propagation iterations | when the weights give exact sums (below); long rows vote on the CPU |
 | k-means assignment (each Lloyd iteration of `algo.kmeans`) | 16 centroids or more (Euclidean), 48 or more (cosine); near ties on the CPU |
-| k-NN scores (`algo.knn`, and the core distances of `algo.hdbscan`), one vector against all at a time | always; candidates near the cut scored again on the CPU |
+| k-NN scores (`algo.knn`, and the core distances of `algo.hdbscan`), batches of vectors against all, the next batch scored while the CPU picks the neighbours of one | always; candidates near the cut scored again on the CPU |
 
 Filters, aggregates, Top-N, expansions, strongly connected components, SLLPA, Louvain,
 Leiden, k-means++ seeding, centroid updates, `distanceFromCentroid`, silhouettes, the

@@ -717,6 +717,22 @@ impl VectorScores {
     }
 }
 
+/// What [`Kernels::vector_scores_of_rows`] computes: [`VectorScores`] of several queries,
+/// as `f32`, the type the device sums in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VectorPairScores {
+    pub values: Vec<f32>,
+    /// As [`VectorScores::f32_terms`], above 0.
+    pub f32_terms: u32,
+}
+
+impl VectorPairScores {
+    /// [`VectorScores::error_bound`] for these scores.
+    pub fn error_bound(&self, similarity: VectorSimilarity, max_norm: f64, query_norm: f64) -> f64 {
+        VectorScores { values: Vec::new(), f32_terms: self.f32_terms }.error_bound(similarity, max_norm, query_norm)
+    }
+}
+
 /// What [`Kernels::vector_scores`] computes for one row, with `f64` sums.
 pub fn vector_row_score(row: &[f32], query: &[f64], similarity: VectorSimilarity) -> f64 {
     match similarity {
@@ -1010,6 +1026,20 @@ pub trait Kernels: Send + Sync {
     /// their cut. The default runs on the calling thread with `f64` sums.
     fn vector_scores(&self, rows: &VectorRows, query: &[f64], similarity: VectorSimilarity) -> VectorScores {
         VectorScores { values: vector_scores_cpu(rows, query, similarity, 0..rows.len()), f32_terms: 0 }
+    }
+
+    /// [`Kernels::vector_scores`] of every row against each of rows `queries` as the query
+    /// (for cosine, rows of unit length), query by query: `queries.len()` times
+    /// `rows.len()` values, within the same bound. `None` where the kernels have no faster
+    /// way than one [`Kernels::vector_scores`] per query; the default.
+    fn vector_scores_of_rows(
+        &self,
+        rows: &VectorRows,
+        queries: Range<usize>,
+        similarity: VectorSimilarity,
+    ) -> Option<VectorPairScores> {
+        let _ = (rows, queries, similarity);
+        None
     }
 
     /// One k-means assignment: for each of `vectors` (`d` each), the nearest of
