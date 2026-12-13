@@ -204,6 +204,20 @@ the same notes.
   it runs on the CPU. In Rust: `sllpa::sllpa` with `SllpaSettings`, a
   `LabelMemory`, `Kernels::sllpa_listen` (one iteration), and `SplitMix64::stream` for
   derived streams. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
+- `algo.hdbscan` (`node, label`), with `.stats` (`nodeCount, numberOfClusters,
+  numberOfNoisePoints, clusterDistribution`) and `.write` (the label): density-based
+  clusters of the vectors in `nodeProperty`, as Neo4j GDS's `gds.hdbscan`. Core
+  distances are to the `samples`-th (10) nearest other node, from the k-NN of
+  `algo.knn`; then a minimum spanning tree of the mutual-reachability distances, the
+  single-linkage hierarchy condensed to clusters of at least `minClusterSize` (5) nodes,
+  and the clusters of most stability (excess of mass). `label` is the smallest node id in
+  the cluster, or with `consecutiveIds: true` 0, 1, 2, … in that order; -1 for noise.
+  `similarity` is `'EUCLIDEAN'` (the default) or `'COSINE'` (distance `1 - cos`).
+  Vectors are read and checked as for `algo.kmeans`, from a vector index where one keeps
+  them. The spanning tree is an exact O(n²) Prim on every core, for up to tens of
+  thousands of nodes. The same result on any number of threads, and on the GPU backend,
+  where only the k-NN scores run on the GPU. In Rust: `graphbuff_ann::hdbscan::clusters`;
+  `gpubench` has a row for it. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
 
 ### Changed
 

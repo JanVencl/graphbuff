@@ -142,7 +142,7 @@ const ALGORITHMS: [(&str, &str, &[&str]); 12] = [
 
 /// The settings `name` requires, as map entries.
 fn required(name: &str) -> &'static str {
-    if name == "algo.kmeans" { "nodeProperty: 'v'" } else { "" }
+    if matches!(name, "algo.kmeans" | "algo.hdbscan") { "nodeProperty: 'v'" } else { "" }
 }
 
 /// `{entries}` with `more` entries added.
@@ -768,6 +768,7 @@ fn signatures() {
             "node, communityId, distanceFromCentroid, silhouette",
             "communityDistribution, centroids, averageDistanceToCentroid, averageSilhouette",
         ),
+        ("algo.hdbscan", "node, label", "nodeCount, numberOfClusters, numberOfNoisePoints, clusterDistribution"),
         ("algo.k1coloring", "node, color", "nodeCount, colorCount, ranIterations, didConverge"),
         ("algo.kcore", "node, coreValue", "degeneracy"),
         ("algo.triangleCount", "node, triangleCount", "globalTriangleCount, nodeCount"),
