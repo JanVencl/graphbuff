@@ -15,7 +15,7 @@ use crate::plan::QueryPlan;
 use crate::ops::{add, arith, cypher_cmp, cypher_eq};
 
 /// Three-valued boolean: `None` is null.
-fn to_tri(v: Value, ctx: &str) -> Result<Option<bool>> {
+pub(crate) fn to_tri(v: Value, ctx: &str) -> Result<Option<bool>> {
     match v {
         Value::Null => Ok(None),
         Value::Bool(b) => Ok(Some(b)),
@@ -42,7 +42,7 @@ fn slice_bound(len: usize, i: i64) -> usize {
 }
 
 /// `NOT v`, `-v` and `+v`.
-fn eval_unary(op: UnaryOp, v: Value) -> Result<Value> {
+pub(crate) fn eval_unary(op: UnaryOp, v: Value) -> Result<Value> {
     match op {
         UnaryOp::Not => Ok(from_tri(to_tri(v, "NOT")?.map(|b| !b))),
         UnaryOp::Neg => match v {
@@ -457,44 +457,60 @@ impl Executor<'_> {
     }
 
     fn eval_binary(&self, op: BinaryOp, l: &Expr, r: &Expr, env: &Env) -> Result<Value> {
+        self.binary(op, || self.eval(l, env), || self.eval(r, env))
+    }
+
+    /// `l op r`, with `AND`, `OR` and `XOR` in three-valued logic (`AND` and `OR`
+    /// evaluate `r` only when `l` does not decide).
+    pub(crate) fn binary(
+        &self,
+        op: BinaryOp,
+        l: impl FnOnce() -> Result<Value>,
+        r: impl FnOnce() -> Result<Value>,
+    ) -> Result<Value> {
         match op {
             BinaryOp::And => {
-                let a = to_tri(self.eval(l, env)?, "AND")?;
+                let a = to_tri(l()?, "AND")?;
                 if a == Some(false) {
                     return Ok(Value::Bool(false));
                 }
-                let b = to_tri(self.eval(r, env)?, "AND")?;
-                return Ok(match (a, b) {
+                let b = to_tri(r()?, "AND")?;
+                Ok(match (a, b) {
                     (_, Some(false)) => Value::Bool(false),
                     (Some(true), Some(true)) => Value::Bool(true),
                     _ => Value::Null,
-                });
+                })
             }
             BinaryOp::Or => {
-                let a = to_tri(self.eval(l, env)?, "OR")?;
+                let a = to_tri(l()?, "OR")?;
                 if a == Some(true) {
                     return Ok(Value::Bool(true));
                 }
-                let b = to_tri(self.eval(r, env)?, "OR")?;
-                return Ok(match (a, b) {
+                let b = to_tri(r()?, "OR")?;
+                Ok(match (a, b) {
                     (_, Some(true)) => Value::Bool(true),
                     (Some(false), Some(false)) => Value::Bool(false),
                     _ => Value::Null,
-                });
+                })
             }
             BinaryOp::Xor => {
-                let a = to_tri(self.eval(l, env)?, "XOR")?;
-                let b = to_tri(self.eval(r, env)?, "XOR")?;
-                return Ok(match (a, b) {
+                let a = to_tri(l()?, "XOR")?;
+                let b = to_tri(r()?, "XOR")?;
+                Ok(match (a, b) {
                     (Some(x), Some(y)) => Value::Bool(x != y),
                     _ => Value::Null,
-                });
+                })
             }
-            _ => {}
+            _ => {
+                let a = l()?;
+                let b = r()?;
+                self.binary_values(op, a, b)
+            }
         }
+    }
 
-        let a = self.eval(l, env)?;
-        let b = self.eval(r, env)?;
+    /// `a op b` for an operator that is not `AND`, `OR` or `XOR`.
+    fn binary_values(&self, op: BinaryOp, a: Value, b: Value) -> Result<Value> {
         match op {
             BinaryOp::Eq => Ok(from_tri(cypher_eq(&a, &b))),
             BinaryOp::Neq => Ok(from_tri(cypher_eq(&a, &b).map(|x| !x))),

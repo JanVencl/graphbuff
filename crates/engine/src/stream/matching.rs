@@ -252,10 +252,7 @@ pub(super) fn build_steps<'a>(
                     found: Vec::new().into_iter(),
                 },
             )),
-            Step::Filter(w) => Box::new(FilterStream {
-                input: s,
-                predicate: w,
-            }),
+            Step::Filter(w) => Box::new(FilterStream::new(s, w)),
         };
         if ex.profile.is_some() {
             s = Profiled::wrap(s, profile_key(step));
