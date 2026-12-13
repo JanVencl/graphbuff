@@ -1180,6 +1180,9 @@ fn composes_errors_and_transactions() {
             [
                 "algo.bfs",
                 "algo.conductance",
+                "algo.hdbscan",
+                "algo.hdbscan.stats",
+                "algo.hdbscan.write",
                 "algo.k1coloring",
                 "algo.k1coloring.stats",
                 "algo.k1coloring.write",

@@ -170,11 +170,11 @@ impl Prim<'_> {
                     .expect("at least one worker");
                 edges.push((d, end, j));
                 let mut next = if edges.len() + 1 == n { STOP } else { j };
-                if edges.len() % 256 == 0 {
-                    if let Err(e) = interrupt() {
-                        failed = Some(e);
-                        next = STOP;
-                    }
+                if edges.len() % 256 == 0
+                    && let Err(e) = interrupt()
+                {
+                    failed = Some(e);
+                    next = STOP;
                 }
                 self.current.store(next, Ordering::Release);
             }
@@ -309,8 +309,8 @@ impl Dendrogram {
                     rows[ra.max(rb) as usize] = ra.min(rb);
                 }
             }
-            for id in first..tree.size.len() {
-                let r = find(&mut rows, tree.min[id]);
+            for (id, &smallest) in tree.min.iter().enumerate().skip(first) {
+                let r = find(&mut rows, smallest);
                 node[r as usize] = id as u32;
             }
             for &x in &touched {

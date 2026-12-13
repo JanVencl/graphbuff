@@ -166,8 +166,8 @@ fn ids(labels: &[Option<u32>]) -> Vec<i64> {
 fn matches_the_reference_on_random_vectors() {
     let mut rng = SplitMix64::new(5);
     for case in 0..60 {
-        let n = 8 + rng.below(50) as usize;
-        let d = 1 + rng.below(3) as usize;
+        let n = 8 + rng.below(50);
+        let d = 1 + rng.below(3);
         let measure = if case % 3 == 2 { VectorSimilarity::Cosine } else { VectorSimilarity::Euclidean };
         // Some fixtures on a small grid, so that many distances tie; the others in blobs.
         let grid = case % 2 == 0;
@@ -189,8 +189,8 @@ fn matches_the_reference_on_random_vectors() {
             }
         }
         let rows = VectorRows::new(d, data.clone());
-        let samples = 1 + rng.below(6) as usize;
-        let min_size = 2 + rng.below(6) as usize;
+        let samples = 1 + rng.below(6);
+        let min_size = 2 + rng.below(6);
         let want = Reference::new(&data, d, measure, samples, min_size).labels();
         let got = run(&rows, measure, samples, min_size, 2);
         assert_eq!(ids(&got), ids(&want), "case {case}: n {n}, d {d}, samples {samples}, min size {min_size}, {measure:?}");
