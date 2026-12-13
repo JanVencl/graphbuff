@@ -19,11 +19,11 @@ use graphbuff_core::clock::Instant;
 use graphbuff_core::{
     Adjacency, Direction, Error, IndexEntity, NodeId, Path, RelId, Result, Scan, Value, ValueRange,
 };
-use graphbuff_cypher::ast::{Expr, NodePattern, RelPattern, SortItem, VarLength};
+use graphbuff_cypher::ast::{Expr, NodePattern, RelPattern, VarLength};
 
 use crate::context::{Env, Executor, Frame, Row, Scope};
 use crate::exec::Grouping;
-use crate::exec::compare_sort_keys;
+use crate::exec::{SortSpec, compare_sort_keys};
 use crate::seek::SeekKind;
 use crate::text_index::TextMatch;
 use crate::ops::cypher_eq;
@@ -173,8 +173,7 @@ fn build_op<'a>(ex: &'a Executor<'_>, op: &'a Operator, base: Frame) -> Result<B
             let input = build(ex, input, base)?;
             let (scope, hidden) = (input.scope().clone(), input.hidden().cloned());
             let sorting = Sorting {
-                keys,
-                items,
+                spec: SortSpec::new(keys, items),
                 scope: scope.clone(),
                 src: hidden.clone().unwrap_or_default(),
                 keyed: Vec::new(),
@@ -192,8 +191,7 @@ fn build_op<'a>(ex: &'a Executor<'_>, op: &'a Operator, base: Frame) -> Result<B
             let (scope, hidden) = (input.scope().clone(), input.hidden().cloned());
             Box::new(TopStream {
                 input: Some(input),
-                keys,
-                items,
+                spec: SortSpec::new(keys, items),
                 skip: skip.as_ref(),
                 limit,
                 scope,

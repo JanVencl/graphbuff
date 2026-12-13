@@ -339,7 +339,7 @@ impl Executor<'_> {
                     env.locals = out_scope
                         .names()
                         .iter()
-                        .cloned()
+                        .map(String::as_str)
                         .zip(vals.iter().cloned())
                         .collect();
                     env.aggs = Some(agg_values);

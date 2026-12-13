@@ -1325,35 +1325,23 @@ impl Executor<'_> {
     /// The `ORDER BY` key values of one projected row (`scope` columns, then the source
     /// row in `src`). A key equal to a projection item reuses its value; other keys see
     /// the source row, with the projected aliases shadowing its variables.
-    pub(crate) fn sort_keys(
-        &self,
-        keys: &[SortItem],
-        items: &[Item],
-        scope: &Scope,
-        src: &Scope,
-        row: &[Value],
-    ) -> Result<Vec<Value>> {
-        let k = scope.len();
-        let star = k - items.len(); // `*` columns come before the explicit items
-        let mut out = Vec::with_capacity(keys.len());
-        for s in keys {
-            if let Some(i) = items.iter().position(|(_, e)| *e == s.expr) {
-                out.push(row[star + i].clone());
-                continue;
+    pub(crate) fn sort_keys(&self, spec: &SortSpec<'_>, scope: &Scope, src: &Scope, row: &[Value]) -> Result<Vec<Value>> {
+        let star = scope.len() - spec.items; // `*` columns come before the explicit items
+        let mut out = Vec::with_capacity(spec.keys.len());
+        let mut env = None;
+        for (s, from) in spec.keys.iter().zip(&spec.from) {
+            match from {
+                SortFrom::Item(i) => out.push(row[star + i].clone()),
+                SortFrom::Aggregate => {
+                    return Err(Error::Semantic(
+                        "ORDER BY can only use aggregates that also appear in the projection".into(),
+                    ));
+                }
+                SortFrom::Eval => {
+                    let env = env.get_or_insert_with(|| Env::projected(scope, src, row));
+                    out.push(self.eval(&s.expr, env)?);
+                }
             }
-            if s.expr.contains_aggregate() {
-                return Err(Error::Semantic(
-                    "ORDER BY can only use aggregates that also appear in the projection".into(),
-                ));
-            }
-            let mut env = Env::new(src, &row[k..]);
-            env.locals = scope
-                .names()
-                .iter()
-                .cloned()
-                .zip(row[..k].iter().cloned())
-                .collect();
-            out.push(self.eval(&s.expr, &env)?);
         }
         Ok(out)
     }
@@ -1452,6 +1440,41 @@ pub(crate) fn initial_bound(old_len: usize, new_len: usize) -> Vec<bool> {
     let mut b = vec![true; old_len];
     b.resize(new_len, false);
     b
+}
+
+/// Where each `ORDER BY` key of a projection comes from, decided once per plan step.
+pub(crate) struct SortSpec<'a> {
+    pub keys: &'a [SortItem],
+    /// The number of explicit projection items.
+    items: usize,
+    from: Vec<SortFrom>,
+}
+
+enum SortFrom {
+    /// The value of projection item `i`.
+    Item(usize),
+    /// An aggregate that is not a projection item: an error.
+    Aggregate,
+    /// Evaluated over the projected row.
+    Eval,
+}
+
+impl<'a> SortSpec<'a> {
+    pub fn new(keys: &'a [SortItem], items: &[Item]) -> SortSpec<'a> {
+        let from = keys
+            .iter()
+            .map(|s| match items.iter().position(|(_, e)| *e == s.expr) {
+                Some(i) => SortFrom::Item(i),
+                None if s.expr.contains_aggregate() => SortFrom::Aggregate,
+                None => SortFrom::Eval,
+            })
+            .collect();
+        SortSpec {
+            keys,
+            items: items.len(),
+            from,
+        }
+    }
 }
 
 /// Compares two rows' `ORDER BY` key values (from [`Executor::sort_keys`]).
