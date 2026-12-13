@@ -967,20 +967,27 @@ pub trait Kernels: Send + Sync {
     /// One level of Louvain's local moving over `graph`, updating `community` (per node,
     /// a node index standing for its community) in place.
     ///
-    /// * A pass visits the nodes in index order, each move taking effect at once. A node
-    ///   may join a community it has relationship weight to (its self-loop and entries of
-    ///   weight 0 aside); it joins the one of largest modularity gain at resolution
-    ///   `settings.gamma`, on a tie the smallest, if that gain over staying is above 0.
+    /// * A pass visits the classes of `classes` in order. No two nodes of a class may be
+    ///   neighbours ([`color_classes`] of a [`k1_coloring`](Self::k1_coloring)).
+    /// * In a class, every node proposes from the state before the class
+    ///   ([`propose`](crate::louvain::propose)). It may join a community it has
+    ///   relationship weight to (its self-loop and entries of weight 0 aside); it proposes
+    ///   the one of largest modularity gain at resolution `settings.gamma`, on a tie the
+    ///   smallest, if that gain over staying is above 0.
     /// * The gain of joining community C is `k_C - d_C * gamma * k / 2m`: `k_C` the node's
-    ///   weight to C, added in neighbour order; `d_C` the strength of C without the node,
-    ///   totals added by node index at the start, then updated on each move; `k` the
-    ///   node's strength; `m` the graph's total weight.
+    ///   weight to C, added in neighbour order; `d_C` the strength of C without the node;
+    ///   `k` the node's strength; `m` the graph's total weight. Community totals are added
+    ///   by node index at the start, then updated on each move.
+    /// * Then the proposals apply in node order, each only if its gain over staying is
+    ///   still above 0 with the totals the class's earlier moves left. The weights do not
+    ///   change within a class, as its nodes are not neighbours.
     /// * Passes stop after one that moves nothing, one gaining less modularity than
     ///   `settings.tolerance`, or `settings.max_iterations` of them. `interrupt` is called
     ///   between passes; its error ends the call.
     fn louvain_local_moving(
         &self,
         graph: &UndirectedGraph,
+        classes: &[Vec<u32>],
         community: &mut [u32],
         settings: &LouvainSettings,
         interrupt: &dyn Fn() -> Result<()>,
@@ -1731,11 +1738,13 @@ impl Kernels for CpuKernels {
     fn louvain_local_moving(
         &self,
         graph: &UndirectedGraph,
+        classes: &[Vec<u32>],
         community: &mut [u32],
         settings: &LouvainSettings,
         interrupt: &dyn Fn() -> Result<()>,
     ) -> Result<LocalMoving> {
-        crate::louvain::local_moving(self, graph, community, settings, interrupt)
+        let on_the_cpu = &mut |_: usize, _: &[u32], _: &[u32], _: &[f64], _: &[u32]| None;
+        crate::louvain::local_moving_with(self, graph, classes, community, settings, interrupt, on_the_cpu)
     }
 
     fn aggregate_communities(&self, graph: &UndirectedGraph, community: &[u32]) -> UndirectedGraph {
@@ -1770,7 +1779,8 @@ impl Kernels for CpuKernels {
 const KMEANS_PARALLEL_MIN: usize = 1 << 22;
 
 /// The nodes of each colour of `color` (from [`Kernels::k1_coloring`]), ascending: the
-/// classes of [`Kernels::label_propagation_step`], colour 0 first.
+/// classes of [`Kernels::label_propagation_step`] and [`Kernels::louvain_local_moving`],
+/// colour 0 first.
 pub fn color_classes(color: &[u32]) -> Vec<Vec<u32>> {
     let mut classes: Vec<Vec<u32>> = vec![Vec::new(); color.iter().max().map_or(0, |&c| c as usize + 1)];
     for (i, &c) in color.iter().enumerate() {
@@ -2210,7 +2220,8 @@ mod tests {
                 let start: Vec<u32> = (0..view.node_count() as u32).collect();
                 let settings = LouvainSettings::default();
                 let mut community = start.clone();
-                let moved = cpu.louvain_local_moving(&view, &mut community, &settings, &|| Ok(())).unwrap();
+                let classes = crate::louvain::move_classes(cpu, &view);
+                let moved = cpu.louvain_local_moving(&view, &classes, &mut community, &settings, &|| Ok(())).unwrap();
                 let mut v = wide(community.clone());
                 v.extend([u64::from(moved.passes), moved.moves as u64, moved.gain.to_bits(), moved.modularity.to_bits()]);
                 out.push((format!("louvain_local_moving {what}"), v));

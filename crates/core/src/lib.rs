@@ -61,7 +61,7 @@ pub use spatial::{Crs, Point};
 pub use temporal::{Duration, Temporal, TemporalKind};
 pub use tz::Tz;
 pub use leiden::{LeidenSettings, Refinement, leiden};
-pub use louvain::{LocalMoving, Levels, LouvainSettings, dense_communities, louvain};
+pub use louvain::{LocalMoving, Levels, LouvainSettings, Proposal, dense_communities, louvain, move_classes};
 pub use sllpa::{LabelMemory, SllpaSettings, sllpa};
 pub use undirected::{CommunityWeights, RelWeights, UndirectedGraph};
 pub use value::{NodeId, Path, RelId, Value, format_float, take_items, write_quoted};

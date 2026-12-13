@@ -89,9 +89,11 @@ the same notes.
 - `algo.louvain` (`node, communityId, intermediateCommunityIds`): communities by the
   Louvain method over the undirected graph, weighted by `relationshipWeightProperty` or
   not. Every node starts alone, or with `seedProperty` one community per seed value. A
-  pass moves the nodes in order, each to the community it has weight to with the largest
-  modularity gain at resolution `gamma` (1.0), on a tie the smallest, if that beats
-  staying; passes stop when one moves nothing, gains less than `tolerance` (0.0001) or
+  pass moves the nodes by the colours of a k1 colouring (seed 0): every node of a colour
+  picks, from the state before the colour, the community it has weight to with the
+  largest modularity gain at resolution `gamma` (1.0), on a tie the smallest, if that
+  beats staying; then the picks apply in node order, each if it still beats staying.
+  Passes stop when one moves nothing, gains less than `tolerance` (0.0001) or
   after `maxIterations` (10). The communities then become the nodes of the next level,
   until a level merges nothing or after `maxLevels` (10). Modularity is that of
   `algo.modularity`. The result is the same on every run and any number of threads.
@@ -99,9 +101,10 @@ the same notes.
   0, 1, 2, … in that order; with `includeIntermediateCommunities: true`,
   `intermediateCommunityIds` lists each level's community the same way (the two cannot be
   combined). Takes `nodeLabels` and `relationshipTypes`. In Rust:
-  `Kernels::louvain_local_moving` (one level's passes) and
-  `Kernels::aggregate_communities`, with `louvain::louvain` running the levels, on the
-  CPU with the GPU backend too. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
+  `Kernels::louvain_local_moving` (one level's passes over the colour classes of
+  `louvain::move_classes`) and `Kernels::aggregate_communities`, with `louvain::louvain`
+  running the levels; with the GPU backend, the colouring and local moving can run on the
+  GPU (below). See [Graph algorithms](docs/Kernels.md#graph-algorithms).
 - `algo.leiden` (`node, communityId, intermediateCommunityIds`): communities by the Leiden
   method, every one connected. Each level runs `algo.louvain`'s local moving, then refines
   each community: nodes in order, while alone and well connected to it, join a
@@ -112,8 +115,8 @@ the same notes.
   other settings, ids and intermediate communities are those of `algo.louvain`. The same
   seed gives the same result, on any number of threads; unlike GDS, the seed defaults to 0.
   In Rust: `Kernels::leiden_refinement`, with `leiden::leiden` running the levels on the
-  level loop of `louvain::louvain` (both return `Levels`), on the CPU with the GPU backend
-  too. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
+  level loop of `louvain::louvain` (both return `Levels`); the refinement runs on the CPU
+  with the GPU backend too. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
 - `.stats` and `.write` forms of the per-node graph algorithms (`algo.wcc`, `algo.scc`,
   `algo.labelPropagation`, `algo.louvain`, `algo.leiden`, `algo.k1coloring`, `algo.kcore`,
   `algo.triangleCount`, `algo.localClusteringCoefficient`, `algo.pageRank`), with the
@@ -222,6 +225,26 @@ the same notes.
 
 ### Changed
 
+- `algo.louvain` and `algo.leiden` move nodes by colour class (above) instead of one at a
+  time in node-id order, so the picks of a colour run in parallel: on the kernel threads,
+  and with the GPU backend on the GPU. Communities differ from earlier builds on most
+  graphs. On LFR graphs (`communitybench`, 1,000 to 100,000 nodes, `mu` 0.1 to 0.8) the
+  mean modularity and NMI are about the same (Louvain modularity 0.4851 before, 0.4852
+  after; NMI 0.8134, 0.8142); the standard setting's rows change from `mu` 0.5 (see
+  [Community detection quality](docs/Kernels.md#community-detection-quality)). On the
+  `gpubench` graph the modularity is 0.1264 against 0.1289. The multi-level example of
+  GDS's documentation now gives two Louvain communities (modularity 0.3768) instead of
+  GDS's three (0.3816), and a seeded start that puts two triangles and their neighbours
+  in one community no longer splits. On the CPU, `gpubench`'s `algo.louvain` takes
+  about 70% of the time it did (four threads).
+- Louvain's local moving on the GPU backend: each colour's picks are made on the GPU when
+  the weights give exact sums (as for label propagation) and twice the total weight is
+  below 2^32 units. Gains are compared in `f32` within a bound that covers the CPU's
+  `f64` rounding; close ones, and rows of more than 1,024 entries, are decided on the CPU,
+  which applies every move, so results are the CPU's exactly. `Kernels::louvain_local_moving`
+  takes the colour classes, and `louvain::local_moving_with` lets a backend make a
+  colour's picks (`louvain::Proposal`, `louvain::propose`). See
+  [GPU kernels](docs/Kernels.md#gpu-kernels).
 - Graph algorithm settings are checked by type, and a value of the wrong type names the
   type the setting takes (`` `maxIterations` must be an integer, not FLOAT ``). A
   `relationshipTypes` or `orientation` of the wrong type was reported as an unknown

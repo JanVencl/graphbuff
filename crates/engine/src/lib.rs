@@ -87,7 +87,7 @@ pub use graphbuff_core::kernels::{
     label_mask,
 };
 pub use graphbuff_core::leiden::{self, LeidenSettings, Refinement};
-pub use graphbuff_core::louvain::{self, Levels, LocalMoving, LouvainSettings, dense_communities};
+pub use graphbuff_core::louvain::{self, Levels, LocalMoving, LouvainSettings, dense_communities, move_classes};
 pub use graphbuff_core::sllpa::{self, LabelMemory, SllpaSettings};
 pub use graphbuff_core::maintenance::BACKUP_MARKER;
 pub use graphbuff_core::accounting;

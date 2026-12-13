@@ -2943,45 +2943,88 @@ struct LouvainRef {
 
 const LOUVAIN: LouvainRef = LouvainRef { gamma: 1.0, tolerance: 0.0001, max_iterations: 10, max_levels: 10 };
 
+/// The classes of `local_moving_ref`: the greedy colouring of `g` (self-loops left out),
+/// one node at a time by degree, highest first, then by a SplitMix64 draw from seed 0 (one
+/// per node, in order), highest first, then by index; each node takes the smallest colour
+/// its neighbours coloured before it do not have. Per colour, its nodes ascending.
+fn classes_ref(g: &RefGraph) -> Vec<Vec<usize>> {
+    let n = g.rows.len();
+    let neighbours = |i: usize| g.rows[i].iter().map(|&(v, _)| v).filter(move |&v| v != i);
+    let mut state = 0u64;
+    let draws: Vec<u64> = (0..n).map(|_| splitmix64(&mut state)).collect();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| (Reverse((neighbours(i).count(), draws[i])), i));
+    let mut color: Vec<Option<usize>> = vec![None; n];
+    for i in order {
+        let taken: BTreeSet<usize> = neighbours(i).filter_map(|v| color[v]).collect();
+        color[i] = (0..).find(|c| !taken.contains(c));
+    }
+    let mut classes: Vec<Vec<usize>> = Vec::new();
+    for (i, c) in color.into_iter().enumerate() {
+        let c = c.unwrap();
+        if classes.len() <= c {
+            classes.resize(c + 1, Vec::new());
+        }
+        classes[c].push(i);
+    }
+    classes
+}
+
 /// One level's local moving over `g`, changing `community` (per node, a node standing for
-/// its community): passes over the nodes in order, each node joining the community it has
-/// weight to (not counting its self-loop or weights of 0) with the largest gain
-/// `k_C - d_C * gamma * k / 2m`, the smallest on a tie, if that beats staying. Returns the
-/// modularity at the end (`modularity_ref`).
+/// its community): passes over the classes of `classes_ref`. In a class, each node picks,
+/// from the state before the class, the community it has weight to (not counting its
+/// self-loop or weights of 0) with the largest gain `k_C - d_C * gamma * k / 2m`, the
+/// smallest on a tie, if that beats staying. Then the picks apply in node order, each if
+/// it still beats staying with the totals the earlier ones left. Returns the modularity at
+/// the end (`modularity_ref`).
 fn local_moving_ref(g: &RefGraph, community: &mut [usize], s: LouvainRef) -> f64 {
     let (n, m) = (g.rows.len(), g.total);
     if m > 0.0 {
+        let classes = classes_ref(g);
         let mut totals = vec![0.0; n];
         for i in 0..n {
             totals[community[i]] += g.strength[i];
         }
         for _ in 0..s.max_iterations {
             let (mut moves, mut gained) = (0, 0.0);
-            for i in 0..n {
-                let mut to: BTreeMap<usize, f64> = BTreeMap::new();
-                for &(v, w) in &g.rows[i] {
-                    if v != i && w > 0.0 {
-                        *to.entry(community[v]).or_default() += w;
+            for class in &classes {
+                // (node, community, weight to it, weight to its own)
+                let mut picks: Vec<(usize, usize, f64, f64)> = Vec::new();
+                for &i in class {
+                    let mut to: BTreeMap<usize, f64> = BTreeMap::new();
+                    for &(v, w) in &g.rows[i] {
+                        if v != i && w > 0.0 {
+                            *to.entry(community[v]).or_default() += w;
+                        }
+                    }
+                    let (own, k) = (community[i], g.strength[i]);
+                    let factor = s.gamma * k / (2.0 * m);
+                    let own_w = to.get(&own).copied().unwrap_or(0.0);
+                    let stay = own_w - (totals[own] - k) * factor;
+                    let mut best: Option<(f64, usize)> = None;
+                    for (&c, &w) in &to {
+                        let gain = w - totals[c] * factor;
+                        if c != own && best.is_none_or(|(b, _)| gain > b) {
+                            best = Some((gain, c));
+                        }
+                    }
+                    if let Some((gain, c)) = best
+                        && gain > stay
+                    {
+                        picks.push((i, c, to[&c], own_w));
                     }
                 }
-                let (own, k) = (community[i], g.strength[i]);
-                let factor = s.gamma * k / (2.0 * m);
-                let stay = to.get(&own).copied().unwrap_or(0.0) - (totals[own] - k) * factor;
-                let mut best: Option<(f64, usize)> = None;
-                for (&c, &w) in &to {
-                    let gain = w - totals[c] * factor;
-                    if c != own && best.is_none_or(|(b, _)| gain > b) {
-                        best = Some((gain, c));
+                for (i, c, w, own_w) in picks {
+                    let (own, k) = (community[i], g.strength[i]);
+                    let factor = s.gamma * k / (2.0 * m);
+                    let (gain, stay) = (w - totals[c] * factor, own_w - (totals[own] - k) * factor);
+                    if gain > stay {
+                        totals[own] -= k;
+                        totals[c] += k;
+                        community[i] = c;
+                        moves += 1;
+                        gained += gain - stay;
                     }
-                }
-                if let Some((gain, c)) = best
-                    && gain > stay
-                {
-                    totals[own] -= k;
-                    totals[c] += k;
-                    community[i] = c;
-                    moves += 1;
-                    gained += gain - stay;
                 }
             }
             if moves == 0 || gained / m < s.tolerance {
@@ -3361,8 +3404,9 @@ fn louvain_of_the_gds_example() {
     let (got, _) = louvain_checked(&db, "{seedProperty: 'seed'}", &[], &[], None, true, LOUVAIN);
     assert_eq!(named_communities(&db, &got), groups(&["Alice Bridget Charles", "Doug Mark Michael"]));
 
-    // The multi-level example: four communities after the first level, three after the
-    // second.
+    // The multi-level example: three communities after the first level, two after the
+    // second. GDS's documentation shows four and three (modularity 0.3816 against 0.3768
+    // here): its nodes move in another order.
     let db = Database::in_memory();
     rows(&db, "UNWIND ['a','b','c','d','e','f','g','h','i','j','k','l','m','n','x'] AS name CREATE (:Node {name: name})");
     let pairs = "ab ad af bd bx bg be cx cf dk ex ef eh fg gh hi hj ik jk jm jn km kl ln mn";
@@ -3371,10 +3415,10 @@ fn louvain_of_the_gds_example() {
         rows(&db, &format!("MATCH (a:Node {{name: '{a}'}}), (b:Node {{name: '{b}'}}) CREATE (a)-[:TYPE]->(b)"));
     }
     let (got, _) = louvain_checked(&db, "", &[], &[], None, false, LOUVAIN);
-    assert_eq!(named_communities(&db, &got), groups(&["a b c d e f x", "g h i", "j k l m n"]));
+    assert_eq!(named_communities(&db, &got), groups(&["a b c d e f g x", "h i j k l m n"]));
     let levels = louvain_rows(&db, "{includeIntermediateCommunities: true}");
     let first: BTreeMap<i64, i64> = levels.iter().map(|(n, (_, l))| (*n, l.as_ref().unwrap()[0])).collect();
-    assert_eq!(named_communities(&db, &first), groups(&["a b d", "c e f x", "g h i", "j k l m n"]));
+    assert_eq!(named_communities(&db, &first), groups(&["a b d g", "c e f x", "h i j k l m n"]));
     assert!(levels.values().all(|(c, l)| l.as_ref().is_some_and(|l| l.len() == 2 && l[1] == *c)));
 }
 
@@ -3467,10 +3511,10 @@ fn louvain_settings() {
     rows(&db, "MATCH (n {name: 'x'}) SET n.seed = null");
     let cfg = "{seedProperty: 'seed', relationshipWeightProperty: 'weight'}";
     let seeded = louvain_checked(&db, cfg, &[], &[], Some("weight"), true, l).0;
-    // Moves split the start: g and h, without relationships, stay in the community of
-    // seed 7, with d, e, f and i.
-    assert_eq!(named_communities(&db, &seeded), groups(&["a b c x", "d e f g h i", "y"]));
-    assert_eq!(seeded[&ids["g"]], ids["d"], "the smallest node id, not the seed");
+    // Seed 7 starts both triangles together. x, in the first colour class, joins them, and
+    // then no node has weight to another community: one community, of modularity 0.
+    assert_eq!(named_communities(&db, &seeded), groups(&["a b c d e f g h i x", "y"]));
+    assert_eq!(seeded[&ids["g"]], ids["a"], "the smallest node id, not the seed");
     rows(&db, "MATCH (n) WHERE n.name IN ['g', 'h'] SET n.seed = 3");
     rows(&db, "MATCH (n) WHERE n.name IN ['d', 'e', 'f'] SET n.seed = 0");
     let seeded = named_communities(&db, &louvain_checked(&db, cfg, &[], &[], Some("weight"), true, l).0);
@@ -4043,32 +4087,52 @@ fn leiden_known_answers() {
     assert!(leiden(&db, "").is_empty());
 }
 
-/// 21 nodes on which `algo.louvain` returns a disconnected community: its first level
-/// finds {7, 11, 12} and {9, 13}, both tied to {16, 17}; the second joins all three, then
-/// moves {16, 17} to {14, 15, 18, 19, 20}, leaving the other two in one community with no
-/// relationship between them. Leiden's refinement splits them.
+/// 21 nodes on which `algo.louvain` returns a disconnected community: {3, 5} and
+/// {4, 16, 18} end in one community, tied to each other only through 14, which is in
+/// another. Leiden's refinement splits them.
 #[test]
 fn leiden_fixes_louvains_disconnected_community() {
-    const PAIRS: [(i64, i64); 19] = [
-        (0, 2),
-        (1, 6),
-        (3, 10),
-        (4, 5),
-        (7, 12),
-        (7, 16),
-        (8, 10),
-        (9, 13),
-        (9, 17),
-        (11, 12),
-        (14, 15),
+    const PAIRS: [(i64, i64); 40] = [
+        (0, 8),
+        (0, 11),
+        (0, 14),
+        (0, 17),
+        (1, 3),
+        (1, 9),
+        (1, 14),
+        (1, 15),
+        (1, 16),
+        (1, 19),
+        (2, 8),
+        (2, 11),
+        (2, 14),
+        (2, 17),
+        (3, 5),
+        (3, 14),
+        (4, 14),
+        (4, 16),
+        (4, 19),
+        (6, 9),
+        (6, 11),
+        (6, 12),
+        (6, 13),
+        (6, 15),
+        (7, 13),
+        (8, 11),
+        (8, 14),
+        (8, 17),
+        (9, 12),
+        (10, 11),
+        (10, 13),
+        (11, 20),
+        (12, 15),
+        (12, 19),
         (14, 17),
+        (14, 19),
         (14, 20),
-        (16, 17),
-        (16, 20),
-        (17, 18),
-        (18, 19),
-        (18, 20),
-        (19, 20),
+        (15, 19),
+        (16, 18),
+        (17, 20),
     ];
     let db = Database::in_memory();
     rows(&db, "UNWIND range(0, 20) AS i CREATE (:V {i: i})");
@@ -4085,10 +4149,10 @@ fn leiden_fixes_louvains_disconnected_community() {
     };
     let louvain = louvain_checked(&db, "", &[], &[], None, false, LOUVAIN).0;
     assert!(!all_connected(&louvain, &rels, &[], false));
-    assert!(named(&louvain).contains(&vec![7, 9, 11, 12, 13]), "{:?}", named(&louvain));
+    assert!(named(&louvain).contains(&vec![3, 4, 5, 16, 18]), "{:?}", named(&louvain));
     let (got, q) = leiden_checked(&db, "", &[], &[], None, false, LEIDEN);
     assert!(all_connected(&got, &rels, &[], false));
-    assert!(named(&got).contains(&vec![7, 11, 12]) && named(&got).contains(&vec![9, 13]), "{:?}", named(&got));
+    assert!(named(&got).contains(&vec![3, 5]) && named(&got).contains(&vec![4, 16, 18]), "{:?}", named(&got));
     rows(&db, "CALL algo.louvain() YIELD node, communityId SET node.louvain = communityId");
     let louvain_q = total_modularity(&db, "{communityProperty: 'louvain'}");
     eprintln!("Louvain's flaw: Louvain modularity {louvain_q:.4}, Leiden {q:.4}");
@@ -4098,8 +4162,9 @@ fn leiden_fixes_louvains_disconnected_community() {
     }
 }
 
-/// The graphs of the Neo4j GDS documentation's Louvain examples: Leiden finds the same
-/// communities as Louvain there, with every level connected.
+/// The graphs of the Neo4j GDS documentation's Louvain examples, with every level
+/// connected: Leiden finds Louvain's communities on the first, and on the second splits
+/// Louvain's h i j k l m n in two.
 #[test]
 fn leiden_of_the_gds_example() {
     let db = Database::in_memory();
@@ -4133,13 +4198,13 @@ fn leiden_of_the_gds_example() {
         rows(&db, &format!("MATCH (a:Node {{name: '{a}'}}), (b:Node {{name: '{b}'}}) CREATE (a)-[:TYPE]->(b)"));
     }
     let (got, _) = leiden_checked(&db, "", &[], &[], None, false, LEIDEN);
-    assert_eq!(named_communities(&db, &got), groups(&["a b c d e f x", "g h i", "j k l m n"]));
-    // The first level is the refined partition, finer than Louvain's first level (a b d,
-    // c e f x, g h i, j k l m n): refinement moves single nodes only, so the pairs c x and
-    // e f, and j k m and l n, join at the next level.
+    assert_eq!(named_communities(&db, &got), groups(&["a b c d e f g x", "h i", "j k l m n"]));
+    // The first level is the refined partition, finer than Louvain's first level (a b d g,
+    // c e f x, h i j k l m n): refinement moves single nodes only, so the pairs c x and
+    // e f join at the next level, and so do j k m and l n.
     let levels = leiden_rows(&db, "{includeIntermediateCommunities: true}");
     let first: BTreeMap<i64, i64> = levels.iter().map(|(n, (_, l))| (*n, l.as_ref().unwrap()[0])).collect();
-    assert_eq!(named_communities(&db, &first), groups(&["a b d", "c x", "e f", "g h i", "j k m", "l n"]));
+    assert_eq!(named_communities(&db, &first), groups(&["a b d g", "c x", "e f", "h i", "j k m", "l n"]));
     assert!(levels.values().all(|(c, l)| l.as_ref().is_some_and(|l| l.len() >= 2 && l[l.len() - 1] == *c)));
 }
 
@@ -4220,24 +4285,18 @@ fn leiden_settings() {
     // Default: randomSeed 0, so repeated calls agree.
     assert_eq!(leiden(&db, ""), leiden(&db, "{randomSeed: 0}"));
     // theta: tiny, the refinement takes the largest gain and the seed does not matter;
-    // large, merges are near uniform among the gains of at least 0 and seeds differ.
-    let tiny: BTreeSet<_> = (0..8)
-        .map(|seed| {
-            named_ids(&leiden(
-                &db,
-                &format!("{{relationshipWeightProperty: 'weight', theta: 1.0e-9, randomSeed: {seed}}}"),
-            ))
-        })
-        .collect();
+    // large, merges are near uniform among the gains of at least 0 and the seeds' levels
+    // differ (their last levels can agree).
+    let all_levels = |theta: &str, seed: u64| {
+        let cfg = format!(
+            "{{relationshipWeightProperty: 'weight', theta: {theta}, randomSeed: {seed}, \
+             includeIntermediateCommunities: true}}"
+        );
+        leiden_rows(&db, &cfg)
+    };
+    let tiny: BTreeSet<_> = (0..8).map(|seed| all_levels("1.0e-9", seed)).collect();
     assert_eq!(tiny.len(), 1);
-    let large: BTreeSet<_> = (0..8)
-        .map(|seed| {
-            named_ids(&leiden(
-                &db,
-                &format!("{{relationshipWeightProperty: 'weight', theta: 1.0e6, randomSeed: {seed}}}"),
-            ))
-        })
-        .collect();
+    let large: BTreeSet<_> = (0..8).map(|seed| all_levels("1.0e6", seed)).collect();
     assert!(large.len() > 1, "theta 1e6: {} results", large.len());
     leiden_checked(
         &db,
@@ -4284,11 +4343,12 @@ fn leiden_settings() {
     assert_eq!(p, groups(&["a b c x", "d e f", "g", "h", "y"]));
     assert_eq!(leiden(&db, "{nodeLabels: ['Q'], consecutiveIds: true}"), BTreeMap::from([(ids["i"], 0)]));
     assert_eq!(leiden(&db, "{nodeLabels: ['Q', 'P']}"), leiden(&db, ""));
-    // Seeds: g and h, seeded with d, e and f, stay alone (Louvain keeps them with d, e, f).
+    // Seeds: local moving keeps everything but y in the community of seed 7, as for
+    // Louvain; the refinement splits it into connected pairs, and g and h stay alone.
     rows(&db, "MATCH (n) WHERE n.name IN ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] SET n.seed = 7");
     rows(&db, "MATCH (n {name: 'y'}) SET n.seed = -7");
     let seeded = checked("{seedProperty: 'seed', relationshipWeightProperty: 'weight'}", &[], &[], w, true);
-    assert_eq!(seeded, groups(&["a b c x", "d e f i", "g", "h", "y"]));
+    assert_eq!(seeded, groups(&["a c", "b x", "d e", "f i", "g", "h", "y"]));
     assert_eq!(leiden(&db, "{seedProperty: 'missing'}"), leiden(&db, ""));
 
     // Levels: in a ring of 30 cliques of 5 the first level finds the cliques, later ones
@@ -5255,7 +5315,7 @@ fn kmeans_is_the_same_on_any_number_of_threads() {
 }
 
 /// With the `gpu` feature and a GPU: `algo.k1coloring`, `algo.kcore`,
-/// `algo.labelPropagation`, `algo.kmeans` and `algo.knn` give the same rows on the GPU backend as on
+/// `algo.labelPropagation`, `algo.louvain`, `algo.leiden`, `algo.kmeans` and `algo.knn` give the same rows on the GPU backend as on
 /// the CPU, bit for bit, over a graph with hubs, self-loops and parallel relationships.
 #[cfg(feature = "gpu")]
 #[test]
@@ -5300,6 +5360,16 @@ fn community_procedures_are_the_same_on_the_gpu() {
         // Tenths are not multiples of a power of two: the votes are counted on the CPU (the
         // colouring still runs on the GPU).
         "CALL algo.labelPropagation({relationshipWeightProperty: 'f'}) YIELD node, communityId RETURN id(node), communityId",
+        "CALL algo.louvain({includeIntermediateCommunities: true}) \
+         YIELD node, communityId, intermediateCommunityIds RETURN id(node), communityId, intermediateCommunityIds",
+        "CALL algo.louvain({relationshipWeightProperty: 'w', gamma: 1.7}) \
+         YIELD node, communityId RETURN id(node), communityId",
+        // Tenths: local moving on the CPU (the colouring on the GPU).
+        "CALL algo.louvain({relationshipWeightProperty: 'f'}) YIELD node, communityId RETURN id(node), communityId",
+        "CALL algo.leiden({randomSeed: 4, includeIntermediateCommunities: true}) \
+         YIELD node, communityId, intermediateCommunityIds RETURN id(node), communityId, intermediateCommunityIds",
+        "CALL algo.leiden({relationshipWeightProperty: 'w', theta: 0.3}) \
+         YIELD node, communityId RETURN id(node), communityId",
         "CALL algo.kmeans({nodeProperty: 'v', k: 9, randomSeed: 3}) \
          YIELD node, communityId, distanceFromCentroid RETURN id(node), communityId, distanceFromCentroid",
         "CALL algo.kmeans({nodeProperty: 'v', k: 6, similarity: 'COSINE', initialSampler: 'kmeans++', computeSilhouette: true}) \

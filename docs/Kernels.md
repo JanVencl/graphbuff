@@ -277,12 +277,21 @@ in several communities:
 * Start: every node in a community of its own. With `seedProperty`, nodes with the same
   integer from 0 up start in one community; a node with a negative value, `null` or no
   value starts alone, and any other value fails the call, naming the node.
-* Local moving: a pass visits the nodes in node-id order and moves each at once. A node
-  may join a community it has relationship weight to (its self-loop and relationships of
-  weight 0 aside). The gain of joining community C is `k_C - d_C * gamma * k / 2m`, with
-  `k_C` the node's weight to C, `d_C` the weighted degree of C without the node, `k` the
-  node's weighted degree. The node joins the community of largest gain, on a tie the
-  smallest community, if that gain is above the gain of staying.
+* Local moving: a node may join a community it has relationship weight to (its self-loop
+  and relationships of weight 0 aside). The gain of joining community C is
+  `k_C - d_C * gamma * k / 2m`, with `k_C` the node's weight to C, `d_C` the weighted
+  degree of C without the node, `k` the node's weighted degree. A node picks the community
+  of largest gain, on a tie the smallest community, if that gain is above the gain of
+  staying.
+* Move order: each level colours its graph as `algo.k1coloring` does (seed 0), so that no
+  two nodes of a colour are neighbours. A pass visits the colours in order:
+  * every node of the colour picks from the communities as they were before the colour;
+  * then the picks apply in node order, each only if its gain over staying is still above
+    0 with the community degrees the colour's earlier moves left.
+
+  A node's weights to communities do not change within its colour, because none of its
+  neighbours moves then. The picks of a colour are independent, so they run in parallel
+  (on the kernel threads, or on the GPU) and the result does not depend on how.
 * Passes stop after one that moves nothing, one gaining less modularity than `tolerance`,
   or `maxIterations` passes.
 * Aggregation: each community becomes one node of the next level's graph. Weights between
@@ -302,12 +311,15 @@ in several communities:
 * `gamma` above 1 gives more and smaller communities, below 1 fewer and larger ones. In a
   ring of cliques joined by single relationships, at `gamma` 1 Louvain joins neighbouring
   cliques once the ring has more cliques than a clique's weighted degree.
-* One kernel call per level for local moving and one for aggregation, on the CPU with the
-  GPU backend too; the call can be cancelled or time out between them and between passes.
+* One kernel call per level for the colouring, one for local moving and one for
+  aggregation; with the GPU backend, the colouring and local moving can run on the GPU
+  ([GPU kernels](#gpu-kernels)). The call can be cancelled or time out between them and
+  between passes.
 * Names and columns follow Neo4j GDS's `gds.louvain.stream`, with `node` for `nodeId`.
-  Unlike GDS: nodes move one at a time in a fixed order rather than in parallel, so the
-  result is the same on every run; ids are the smallest node ids, and a seed value is not
-  kept as the community id; `gamma` is taken; and `minCommunitySize` is not.
+  Unlike GDS: nodes move by colour in a fixed order rather than as GDS's threads go, so
+  the result is the same on every run (communities can differ from GDS's, as on the
+  multi-level example of its documentation); ids are the smallest node ids, and a seed
+  value is not kept as the community id; `gamma` is taken; and `minCommunitySize` is not.
 
 `algo.leiden` finds communities by the Leiden method (Traag, Waltman and van Eck, 2019),
 deterministically for a given `randomSeed`. It is Louvain with a refinement phase, so
@@ -316,8 +328,8 @@ every community is connected:
 * Graph, weights, modularity, `gamma` and the start (`seedProperty`) are those of
   `algo.louvain`. `algo.modularity` on the result gives Leiden's modularity at `gamma` 1.
 * Each level has three phases:
-  * Local moving: as in `algo.louvain`, with the same gain, tie rule, `tolerance` and
-    `maxIterations`.
+  * Local moving: as in `algo.louvain`, with the same gain, tie rule, move order by
+    colour, `tolerance` and `maxIterations`.
   * Refinement: inside each community from local moving, every node starts as a refined
     community of its own. Nodes are visited in node-id order. A node is considered only
     while it is still alone and well connected to its community S: its weight to the rest
@@ -349,12 +361,13 @@ every community is connected:
   `algo.louvain`; the intermediate entries are each level's refined communities.
 * `randomSeed`, an integer from 0 up, defaults to 0, so repeated calls give the same
   result. Sums run in a fixed order, so the result is the same on any number of threads.
-* One kernel call per level for local moving, one for refinement and one for aggregation,
-  on the CPU with the GPU backend too; the call can be cancelled or time out between them
-  and between passes.
+* One kernel call per level for the colouring, one for local moving, one for refinement
+  and one for aggregation. With the GPU backend the colouring and local moving can run on
+  the GPU; the refinement stays on the CPU, as its draws depend on the nodes before.
+  The call can be cancelled or time out between them and between passes.
 * Names and columns follow Neo4j GDS's `gds.leiden.stream`, with `node` for `nodeId`.
-  Unlike GDS: `randomSeed` defaults to 0 rather than a random seed; local moving visits the
-  nodes in a fixed order; ids are the smallest node ids, and a seed value is not kept as
+  Unlike GDS: `randomSeed` defaults to 0 rather than a random seed; local moving moves the
+  nodes by colour in a fixed order; ids are the smallest node ids, and a seed value is not kept as
   the community id; and `minCommunitySize` is not taken. Only modularity is optimized (no
   CPM).
 
@@ -747,16 +760,22 @@ listed as planted / Louvain / Leiden / label propagation.
 | 0.2 | 0.200 | 1.000 | 1.000 | 1.000 | 0.733 | 0.733 | 0.733 | 0.733 | 20 / 20 / 20 / 20 |
 | 0.3 | 0.300 | 1.000 | 1.000 | 1.000 | 0.635 | 0.635 | 0.635 | 0.635 | 20 / 20 / 20 / 20 |
 | 0.4 | 0.400 | 1.000 | 1.000 | 1.000 | 0.536 | 0.536 | 0.536 | 0.536 | 20 / 20 / 20 / 20 |
-| 0.5 | 0.500 | 1.000 | 1.000 | 0.990 | 0.436 | 0.436 | 0.436 | 0.428 | 20 / 20 / 20 / 21 |
-| 0.6 | 0.600 | 0.899 | 0.935 | 0.000 | 0.336 | 0.324 | 0.329 | 0.000 | 20 / 15 / 17 / 1 |
-| 0.7 | 0.700 | 0.271 | 0.297 | 0.000 | 0.237 | 0.217 | 0.218 | 0.000 | 20 / 10 / 12 / 1 |
-| 0.8 | 0.800 | 0.074 | 0.076 | 0.000 | 0.136 | 0.197 | 0.197 | 0.000 | 20 / 11 / 12 / 1 |
+| 0.5 | 0.500 | 0.966 | 0.986 | 0.990 | 0.436 | 0.427 | 0.431 | 0.428 | 20 / 18 / 20 / 21 |
+| 0.6 | 0.600 | 0.799 | 0.850 | 0.000 | 0.336 | 0.309 | 0.316 | 0.000 | 20 / 15 / 16 / 1 |
+| 0.7 | 0.700 | 0.309 | 0.320 | 0.000 | 0.237 | 0.221 | 0.222 | 0.000 | 20 / 12 / 14 / 1 |
+| 0.8 | 0.800 | 0.117 | 0.116 | 0.000 | 0.136 | 0.199 | 0.199 | 0.000 | 20 / 12 / 13 / 1 |
 
 * The graphs have 1,000 nodes and about 9,710 edges each: a mean degree of 19.4.
-* Louvain and Leiden find the planted communities exactly up to `mu` 0.5. From 0.6 they
-  merge some; Leiden is at or above Louvain in every row. At 0.8 the planted communities
-  are no longer the partition of highest modularity (0.136 against 0.197), and NMI falls
-  to about 0.
+* Louvain and Leiden find the planted communities exactly up to `mu` 0.4, and Leiden
+  nearly at 0.5. From 0.5 they merge some; Leiden's modularity is at or above Louvain's
+  in every row. At 0.8 the planted communities are no longer the partition of highest
+  modularity (0.136 against 0.199), and NMI falls to about 0.
+* Moving by colour rather than one node at a time in node-id order changed these rows from
+  `mu` 0.5: lower at 0.5 and 0.6 (Louvain NMI 1.000 and 0.899 before), higher at 0.7 and
+  0.8 (0.271 and 0.074 before). Over seeds 1 to 3 at this size, and over 10,000 and
+  100,000 nodes up to `mu` 0.7 (14 graphs, `--maxk 100 --maxc 500` and `--maxc 1000`),
+  the mean modularity is the same to 0.0001 and the mean NMI is within 0.001; on the
+  larger graphs it is at or above the earlier result in most rows.
 * Label propagation finds the planted communities up to `mu` 0.4, and nearly at 0.5
   (21 communities, NMI 0.990). From 0.6 it ends in one community.
 * With one tie order for every node (the smallest label first), label propagation lost
@@ -815,16 +834,17 @@ distances and k-NN similarities bit for bit).
 | Colouring (`algo.k1coloring`, and the colour classes of label propagation) | always |
 | Core values (`algo.kcore`) | until 1,024 sweeps, then the CPU |
 | Label propagation iterations | when the weights give exact sums (below); long rows vote on the CPU |
+| Louvain and Leiden local moving (each colour's picks) | when the weights give exact sums (below); long rows and close gains on the CPU |
 | k-means assignment (each Lloyd iteration of `algo.kmeans`) | 16 centroids or more (Euclidean), 48 or more (cosine); near ties on the CPU |
 | k-NN scores (`algo.knn`, and the core distances of `algo.hdbscan`), batches of vectors against all, the next batch scored while the CPU picks the neighbours of one | always; candidates near the cut scored again on the CPU |
 
-Filters, aggregates, Top-N, expansions, strongly connected components, SLLPA, Louvain,
-Leiden, k-means++ seeding, centroid updates, `distanceFromCentroid`, silhouettes, the
-choice of k-NN neighbours, the HDBSCAN spanning tree, hierarchy and cluster choice,
-modularity and conductance stay on the CPU, as do kernels
-reading fewer than 262,144 relationships (`WgpuKernels::with_min_work`; entries of the
-undirected view for colouring, core values and label propagation, and vector values for
-k-means and k-NN) and any the device cannot hold;
+Filters, aggregates, Top-N, expansions, strongly connected components, SLLPA, Louvain's
+and Leiden's moves and aggregation, Leiden's refinement, k-means++ seeding, centroid
+updates, `distanceFromCentroid`, silhouettes, the choice of k-NN neighbours, the HDBSCAN
+spanning tree, hierarchy and cluster choice, modularity and conductance stay on the CPU,
+as do kernels reading fewer than 262,144 relationships (`WgpuKernels::with_min_work`;
+entries of the undirected view for colouring, core values and label propagation, and
+vector values for k-means and k-NN) and any the device cannot hold;
 after a device error the backend runs everything on the CPU.
 
 * **Colouring**: the CPU's Jones–Plassmann rounds. The priorities (degree, the draw from
@@ -856,6 +876,28 @@ after a device error the backend runs everything on the CPU.
   memory, with a reduction to the largest sum and then the highest rank (distinct labels
   have distinct ranks); and longer rows on the CPU, from the labels their neighbours have
   on the device.
+* **Louvain local moving**: one submission per colour. The device holds the communities
+  and the community degrees in whole units (as for label propagation; the call runs on the
+  CPU unless the weights have such a unit and twice the total weight is below 2^32 units).
+  Each node of the colour sums its weight to each neighbouring community exactly, as
+  label propagation sums votes (rows of up to 64 entries an invocation each, up to 1,024 a
+  workgroup each, longer on the CPU), and picks the best in `f32`:
+  * Two choices of weights `w_a`, `w_b` and community degrees `d_a`, `d_b` differ in gain
+    by `x = (w_a - w_b) - (d_a - d_b)·f` exactly, `f = gamma·k/2m` the CPU's factor. Equal
+    inputs give equal gains on the CPU too: the smaller community wins, and staying is
+    kept.
+  * Otherwise the GPU computes `x` from the differences in `f32`, within
+    `10^-6·(|Δw| + |Δd·f| + |x|)` of the exact value; the CPU's two `f64` gains are each
+    within `2^-53·(w + 2d·f)` of theirs. When `|x|` exceeds both bounds together the
+    comparison is the CPU's; otherwise the node is marked unsure.
+  * The CPU reads the colour's picks back, decides the unsure nodes and the long rows
+    again with its own arithmetic from the same state, and applies the moves (the gain
+    re-check, the community degrees, the pass's gain). The moved nodes' communities and
+    the changed degrees go to the device before the next colour.
+
+  On the 200,000-node `gpubench` graph, 12 of 2.6 million picks on the GPU were unsure.
+  Leiden's refinement draws from one random sequence in node order, and each draw depends
+  on the merges before it, so it stays on the CPU.
 * **k-means assignment**: the GPU finds each vector's best and second-best centroid in
   `f32`. With `u = 2^-24`, `γ(t) = t·u / (1 - t·u)`, `d` dimensions, `|v|` the vector's
   norm, `C` the largest centroid norm and `A = 2^-120·(d + 1)·(1 + |v| + C)` (for devices
