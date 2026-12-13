@@ -102,12 +102,7 @@ impl<'a> Stream<'a> for FilterStream<'a> {
                 let keep = match hidden {
                     // Between a projection and its `Select`: the projected values
                     // shadow the source row's variables.
-                    Some(src) => {
-                        let k = scope.len();
-                        let mut env = Env::new(src, &row[k..]);
-                        env.locals = scope.names().iter().cloned().zip(row[..k].iter().cloned()).collect();
-                        ex.eval_predicate(self.predicate, &env)?
-                    }
+                    Some(src) => ex.eval_predicate(self.predicate, &Env::projected(scope, src, &row))?,
                     None => ex.eval_predicate(self.predicate, &Env::new(scope, &row))?,
                 };
                 if keep {

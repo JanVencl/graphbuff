@@ -29,8 +29,7 @@ impl Collect for Aggregation {
 
 /// `ORDER BY`: keeps every row with its sort keys, then sorts them (stably).
 pub(super) struct Sorting<'a> {
-    pub(super) keys: &'a [SortItem],
-    pub(super) items: &'a [Item],
+    pub(super) spec: SortSpec<'a>,
     /// The input's scope and the source scope behind it.
     pub(super) scope: Scope,
     pub(super) src: Scope,
@@ -40,14 +39,14 @@ pub(super) struct Sorting<'a> {
 impl Collect for Sorting<'_> {
     fn add(&mut self, ex: &Executor<'_>, batch: Vec<Row>) -> Result<()> {
         for row in batch {
-            let k = ex.sort_keys(self.keys, self.items, &self.scope, &self.src, &row)?;
+            let k = ex.sort_keys(&self.spec, &self.scope, &self.src, &row)?;
             self.keyed.push((k, row));
         }
         Ok(())
     }
 
     fn finish(&mut self, _: &Executor<'_>) -> Result<Vec<Row>> {
-        let keys = self.keys;
+        let keys = self.spec.keys;
         let mut keyed = std::mem::take(&mut self.keyed);
         keyed.sort_by(|(a, _), (b, _)| compare_sort_keys(keys, a, b));
         Ok(keyed.into_iter().map(|(_, r)| r).collect())
@@ -105,8 +104,7 @@ impl<'a, W: Collect> Stream<'a> for Blocking<'a, W> {
 /// The input position breaks ties, so the result equals a stable sort's first rows.
 pub(super) struct TopStream<'a> {
     pub(super) input: Option<BoxStream<'a>>,
-    pub(super) keys: &'a [SortItem],
-    pub(super) items: &'a [Item],
+    pub(super) spec: SortSpec<'a>,
     pub(super) skip: Option<&'a Expr>,
     pub(super) limit: &'a Expr,
     pub(super) scope: Scope,
@@ -122,23 +120,30 @@ impl<'a> TopStream<'a> {
         if n == 0 {
             return Ok(());
         }
-        let keys = self.keys;
+        let keys = self.spec.keys;
         let cmp = |a: &(Vec<Value>, usize, Row), b: &(Vec<Value>, usize, Row)| {
             compare_sort_keys(keys, &a.0, &b.0).then(a.1.cmp(&b.1))
         };
         let cap = n.saturating_mul(2).max(BATCH);
         let src = input.hidden().cloned().unwrap_or_default();
         let mut buf: Vec<(Vec<Value>, usize, Row)> = Vec::new();
+        // Once the buffer has been cut to `n`: the keys of the last row kept. A later row
+        // whose keys are not smaller would sort after it, so it is dropped at once.
+        let mut worst: Option<Vec<Value>> = None;
         let mut seq = 0usize;
         while let Some(batch) = input.next(ex, BATCH)? {
             for row in batch {
-                let k = ex.sort_keys(keys, self.items, input.scope(), &src, &row)?;
-                buf.push((k, seq, row));
+                let k = ex.sort_keys(&self.spec, input.scope(), &src, &row)?;
                 seq += 1;
+                if worst.as_ref().is_some_and(|w| compare_sort_keys(keys, &k, w).is_ge()) {
+                    continue;
+                }
+                buf.push((k, seq, row));
             }
             if buf.len() >= cap && buf.len() > n {
                 buf.select_nth_unstable_by(n, cmp);
                 buf.truncate(n);
+                worst = buf.iter().max_by(|a, b| cmp(a, b)).map(|w| w.0.clone());
             }
         }
         buf.sort_unstable_by(cmp);

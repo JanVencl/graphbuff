@@ -122,7 +122,7 @@ impl Executor<'_> {
             .subshapes
             .borrow()
             .get(&source)
-            .filter(|s| s.outer.id() == env.scope.id() && s.locals.iter().eq(env.locals.iter().map(|(n, _)| n)))
+            .filter(|s| s.outer.id() == env.scope.id() && s.locals.iter().eq(env.locals.iter().map(|(n, _)| *n)))
             .map(start);
         let (sub, row) = match known {
             Some(found) => found,
@@ -153,10 +153,10 @@ impl Executor<'_> {
         env: &Env,
     ) -> Result<SubShape> {
         let mut names: Vec<String> = Vec::new();
-        let visible = env.scope.names().iter().chain(env.locals.iter().map(|(n, _)| n));
+        let visible = env.scope.names().iter().map(String::as_str).chain(env.locals.iter().map(|(n, _)| *n));
         for n in visible {
-            if !n.starts_with('\u{0}') && !names.contains(n) {
-                names.push(n.clone());
+            if !n.starts_with('\u{0}') && !names.iter().any(|m| m == n) {
+                names.push(n.to_string());
             }
         }
         let key = (source, names);
@@ -176,14 +176,14 @@ impl Executor<'_> {
             .scope
             .names()
             .iter()
-            .map(|n| match env.locals.iter().rposition(|(l, _)| l == n) {
+            .map(|n| match env.locals.iter().rposition(|(l, _)| *l == n) {
                 Some(i) => (true, Some(i)),
                 None => (false, env.scope.get(n)),
             })
             .collect();
         Ok(SubShape {
             outer: env.scope.clone(),
-            locals: env.locals.iter().map(|(n, _)| n.clone()).collect(),
+            locals: env.locals.iter().map(|(n, _)| n.to_string()).collect(),
             from,
             sub,
         })
@@ -249,12 +249,15 @@ impl Executor<'_> {
                 let Some(items) = self.list_operand(list, env, "reduce()")? else {
                     return Ok(Value::Null);
                 };
-                let mut value = self.eval(init, env)?;
+                let init = self.eval(init, env)?;
+                let with_acc = env.with_local(acc, init);
+                let mut child = with_acc.with_local(var, Value::Null);
                 for item in items {
-                    let child = env.with_local(acc, value).with_local(var, item);
-                    value = self.eval(expr, &child)?;
+                    child.set_last(0, item);
+                    let value = self.eval(expr, &child)?;
+                    child.set_last(1, value);
                 }
-                Ok(value)
+                Ok(child.locals.swap_remove(child.locals.len() - 2).1)
             }
             Expr::Quantified { kind, var, list, pred } => self.eval_quantified(*kind, var, list, pred, env),
             Expr::PatternPredicate(part) => Ok(Value::Bool(self.eval_pattern_predicate(part, env)?)),
@@ -404,8 +407,9 @@ impl Executor<'_> {
             return Ok(Value::Null);
         };
         let mut out = Vec::with_capacity(items.len());
+        let mut child = env.with_local(var, Value::Null);
         for item in items {
-            let child = env.with_local(var, item.clone());
+            child.set_last(0, item);
             if let Some(f) = filter
                 && !self.eval_predicate(f, &child)?
             {
@@ -413,7 +417,7 @@ impl Executor<'_> {
             }
             out.push(match map {
                 Some(m) => self.eval(m, &child)?,
-                None => item,
+                None => std::mem::take(&mut child.locals.last_mut().expect("the item").1),
             });
         }
         Ok(Value::list(out))
@@ -425,14 +429,17 @@ impl Executor<'_> {
             return Ok(Value::Null);
         };
         let (mut trues, mut nulls) = (0usize, 0usize);
-        for item in &items {
-            match to_tri(self.eval(pred, &env.with_local(var, item.clone()))?, "quantifier")? {
+        let total = items.len();
+        let mut child = env.with_local(var, Value::Null);
+        for item in items {
+            child.set_last(0, item);
+            match to_tri(self.eval(pred, &child)?, "quantifier")? {
                 Some(true) => trues += 1,
                 None => nulls += 1,
                 Some(false) => {}
             }
         }
-        let falses = items.len() - trues - nulls;
+        let falses = total - trues - nulls;
         Ok(match kind {
             Quantifier::All if falses > 0 => Value::Bool(false),
             Quantifier::All if nulls > 0 => Value::Null,
