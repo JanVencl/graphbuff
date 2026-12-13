@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use graphbuff_core::{
     Bits, CpuKernels, Csr, Direction, GraphStore, Hop, KMeansMetric, Kernels, LeidenSettings, LouvainSettings, MemoryGraph, NodeId,
-    RelWeights, UndirectedGraph, Value, VectorRows, VectorSimilarity, color_classes, dense_communities, leiden, louvain, move_classes,
+    RelWeights, UndirectedGraph, Value, VectorRows, VectorSimilarity, color_classes, dense_communities, leiden, louvain,
+    move_classes,
 };
 use graphbuff_gpu::{DEFAULT_MIN_WORK, KCORE_SWEEPS, LP_NARROW, LP_ROW, WgpuKernels};
 
@@ -143,8 +144,9 @@ fn compare_graph_kernels(cpu: &CpuKernels, gpu: &WgpuKernels, csr: &Csr, rng: &m
         }
         let settings = LouvainSettings::default();
         let (mut a, mut b): (Vec<u32>, Vec<u32>) = ((0..n as u32).collect(), (0..n as u32).collect());
-        let ma = cpu.louvain_local_moving(&view, &move_classes(&CpuKernels::new(), &view), &mut a, &settings, &|| Ok(())).unwrap();
-        let mb = gpu.louvain_local_moving(&view, &move_classes(&CpuKernels::new(), &view), &mut b, &settings, &|| Ok(())).unwrap();
+        let classes = move_classes(cpu, &view);
+        let ma = cpu.louvain_local_moving(&view, &classes, &mut a, &settings, &|| Ok(())).unwrap();
+        let mb = gpu.louvain_local_moving(&view, &classes, &mut b, &settings, &|| Ok(())).unwrap();
         assert_eq!((&a, ma.passes, ma.moves), (&b, mb.passes, mb.moves), "louvain_local_moving {types:?}");
         assert_eq!((ma.gain.to_bits(), ma.modularity.to_bits()), (mb.gain.to_bits(), mb.modularity.to_bits()));
         dense_communities(&mut a);
@@ -162,7 +164,7 @@ fn compare_graph_kernels(cpu: &CpuKernels, gpu: &WgpuKernels, csr: &Csr, rng: &m
         assert_eq!(ra.modularity().to_bits(), rb.modularity().to_bits(), "louvain {types:?}");
         let settings = LeidenSettings { theta: 0.3, random_seed: 5, ..LeidenSettings::default() };
         let mut community = start.clone();
-        cpu.louvain_local_moving(&view, &move_classes(&CpuKernels::new(), &view), &mut community, &settings.louvain, &|| Ok(())).unwrap();
+        cpu.louvain_local_moving(&view, &classes, &mut community, &settings.louvain, &|| Ok(())).unwrap();
         let (fa, fb) = (
             cpu.leiden_refinement(&view, &community, &settings, 8),
             gpu.leiden_refinement(&view, &community, &settings, 8),
@@ -550,25 +552,13 @@ fn label_propagation_matches_the_cpu() {
     assert_eq!(gpu.error(), None);
 }
 
-/// Rows at the lengths where the vote changes hands: an invocation each up to `LP_NARROW`
-/// entries, a workgroup each up to `LP_ROW`, the CPU above. Hub `h` has exactly
-/// `lengths[h]` distinct neighbours, among nodes with few labels (many ties).
-#[test]
-fn label_propagation_rows_at_the_limits_match_the_cpu() {
-    let Some(gpu) = gpu() else { return };
-    let cpu = CpuKernels::new();
-    let lengths = [
-        1,
-        LP_NARROW - 1,
-        LP_NARROW,
-        LP_NARROW + 1,
-        255,
-        256,
-        257,
-        LP_ROW - 1,
-        LP_ROW,
-        LP_ROW + 1,
-    ];
+/// Row lengths around the GPU's limits: an invocation each up to `LP_NARROW` entries, a
+/// workgroup each up to `LP_ROW`, the CPU above.
+const LIMITS: [usize; 10] = [1, LP_NARROW - 1, LP_NARROW, LP_NARROW + 1, 255, 256, 257, LP_ROW - 1, LP_ROW, LP_ROW + 1];
+
+/// 3,000 nodes, hub `h` with exactly `lengths[h]` distinct neighbours and a self-loop,
+/// the rest linked at random; weights 1 to 3 in `w`.
+fn limit_rows(lengths: &[usize]) -> (MemoryGraph, Csr) {
     let nodes = 3_000;
     let mut rng = Rng(0x11a1);
     let mut g = MemoryGraph::new();
@@ -589,13 +579,25 @@ fn label_propagation_rows_at_the_limits_match_the_cpu() {
         g.create_relationship(ids[a], ids[b], "A", w).unwrap();
     }
     let csr = Csr::build(&g).unwrap();
+    (g, csr)
+}
+
+/// Rows at the lengths where the vote changes hands: an invocation each up to `LP_NARROW`
+/// entries, a workgroup each up to `LP_ROW`, the CPU above. Hub `h` has exactly
+/// `LIMITS[h]` distinct neighbours, among nodes with few labels (many ties).
+#[test]
+fn label_propagation_rows_at_the_limits_match_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let cpu = CpuKernels::new();
+    let (g, csr) = limit_rows(&LIMITS);
     let types = csr.type_ids(&[]);
     let weights = RelWeights::build(&g, &csr, &types, "w").unwrap();
+    let mut rng = Rng(0x11a2);
     for view in [
         UndirectedGraph::build(&csr, &types, None, &cpu),
         UndirectedGraph::build(&csr, &types, Some(&weights), &cpu),
     ] {
-        for (h, &len) in lengths.iter().enumerate() {
+        for (h, &len) in LIMITS.iter().enumerate() {
             assert_eq!(view.neighbors(h as u32).len(), len + 1, "hub {h}: its neighbours and itself");
         }
         let n = view.node_count() as u32;
@@ -641,6 +643,113 @@ fn weighted_label_propagation_matches_the_cpu() {
     assert_eq!(gpu.error(), None);
 }
 
+/// Louvain's local moving from `start` at each of `gammas`, then whole Louvain and Leiden
+/// runs, on both backends: the same communities, passes, moves and modularity bits.
+/// `on_gpu`: whether local moving runs on the GPU.
+fn compare_louvain(
+    cpu: &CpuKernels,
+    gpu: &WgpuKernels,
+    view: &UndirectedGraph,
+    start: &[u32],
+    gammas: &[f64],
+    on_gpu: bool,
+) {
+    let classes = move_classes(cpu, view);
+    let what = format!("{} nodes", view.node_count());
+    for &gamma in gammas {
+        let settings = LouvainSettings { gamma, tolerance: 0.0, max_iterations: 20, max_levels: 10 };
+        let (mut a, mut b) = (start.to_vec(), start.to_vec());
+        let before = gpu.gpu_runs();
+        let ma = cpu.louvain_local_moving(view, &classes, &mut a, &settings, &|| Ok(())).unwrap();
+        let mb = gpu.louvain_local_moving(view, &classes, &mut b, &settings, &|| Ok(())).unwrap();
+        let ran = gpu.gpu_runs() - before;
+        assert_eq!(ran, u64::from(on_gpu), "{what}, gamma {gamma}: ran on the GPU: {on_gpu}");
+        assert_eq!((&a, ma.passes, ma.moves), (&b, mb.passes, mb.moves), "{what}, gamma {gamma}");
+        assert_eq!((ma.gain.to_bits(), ma.modularity.to_bits()), (mb.gain.to_bits(), mb.modularity.to_bits()));
+        let ra = louvain(cpu, view, start, &settings, &|| Ok(())).unwrap();
+        let rb = louvain(gpu, view, start, &settings, &|| Ok(())).unwrap();
+        assert_eq!(ra.levels, rb.levels, "{what}, gamma {gamma}: louvain");
+        let bits = |q: &[f64]| q.iter().map(|q| q.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&ra.modularities), bits(&rb.modularities), "{what}, gamma {gamma}: louvain");
+        let settings = LeidenSettings { louvain: settings, theta: 0.05, random_seed: 3 };
+        let ra = leiden(cpu, view, start, &settings, &|| Ok(())).unwrap();
+        let rb = leiden(gpu, view, start, &settings, &|| Ok(())).unwrap();
+        assert_eq!(ra.levels, rb.levels, "{what}, gamma {gamma}: leiden");
+        assert_eq!(ra.modularity().to_bits(), rb.modularity().to_bits(), "{what}, gamma {gamma}: leiden");
+    }
+}
+
+#[test]
+fn louvain_local_moving_matches_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let cpu = CpuKernels::new();
+    let mut rng = Rng(0x10ca1);
+    for (_, csr) in undirected_cases() {
+        let n = csr.node_count();
+        for view in views(&csr, &cpu) {
+            // Without weight (no relationships) local moving does nothing on either.
+            let on_gpu = view.total_weight() > 0.0;
+            compare_louvain(&cpu, &gpu, &view, &(0..n as u32).collect::<Vec<_>>(), &[1.0, 0.3, 2.5], on_gpu);
+            // From a few communities: large totals, many near ties.
+            let few: Vec<u32> = (0..n).map(|_| rng.below(4.min(n as u64)) as u32).collect();
+            compare_louvain(&cpu, &gpu, &view, &few, &[1.0], on_gpu);
+        }
+    }
+    assert_eq!(gpu.error(), None);
+}
+
+/// Rows of every length class: an invocation, a workgroup, the CPU.
+#[test]
+fn louvain_rows_at_the_limits_match_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let cpu = CpuKernels::new();
+    let (g, csr) = limit_rows(&LIMITS);
+    let types = csr.type_ids(&[]);
+    let weights = RelWeights::build(&g, &csr, &types, "w").unwrap();
+    let mut rng = Rng(0x10ca2);
+    for view in [
+        UndirectedGraph::build(&csr, &types, None, &cpu),
+        UndirectedGraph::build(&csr, &types, Some(&weights), &cpu),
+    ] {
+        let n = view.node_count() as u32;
+        compare_louvain(&cpu, &gpu, &view, &(0..n).collect::<Vec<_>>(), &[1.0, 0.1], true);
+        let few: Vec<u32> = (0..n).map(|_| rng.below(3) as u32 * 1000).collect();
+        compare_louvain(&cpu, &gpu, &view, &few, &[1.0], true);
+    }
+    assert_eq!(gpu.error(), None);
+}
+
+/// Weighted views move on the GPU when their weights are whole multiples of one power of
+/// two below 2^32 units in all, and on the CPU otherwise.
+#[test]
+fn weighted_louvain_matches_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let cpu = CpuKernels::new();
+    let integers = |rng: &mut Rng| Value::Int(rng.below(5) as i64);
+    let quarters = |rng: &mut Rng| Value::Float(rng.below(9) as f64 * 0.25 + 0.5);
+    let large = |rng: &mut Rng| Value::Int((1 << 22) + rng.below(3) as i64);
+    let tenths = |rng: &mut Rng| Value::Float(rng.below(9) as f64 * 0.1);
+    type Weight<'a> = &'a dyn Fn(&mut Rng) -> Value;
+    let cases: [(&str, Weight, bool); 4] = [
+        ("integers, with zeros", &integers, true),
+        ("quarters", &quarters, true),
+        ("a total past 2^32", &large, false),
+        ("tenths", &tenths, false),
+    ];
+    for (what, weight, on_gpu) in cases {
+        for (seed, nodes, rels, hubs) in [(11, 40, 120, 1), (12, 3_000, 12_000, 4)] {
+            let (g, csr) = undirected_store(seed, nodes, rels, hubs, 3 * LP_ROW, weight);
+            let types = csr.type_ids(&[]);
+            let weights = RelWeights::build(&g, &csr, &types, "w").unwrap();
+            let view = UndirectedGraph::build(&csr, &types, Some(&weights), &cpu);
+            eprintln!("{what}, {nodes} nodes");
+            let start: Vec<u32> = (0..csr.node_count() as u32).collect();
+            compare_louvain(&cpu, &gpu, &view, &start, &[1.0, 0.7], on_gpu);
+        }
+    }
+    assert_eq!(gpu.error(), None);
+}
+
 /// The CPU's thread count does not change the GPU backend's results (long rows and k-means
 /// re-checks run on it).
 #[test]
@@ -658,6 +767,7 @@ fn undirected_kernels_are_the_same_on_any_number_of_threads() {
     for threads in [1, 2, 8] {
         let Some(gpu) = gpu_with(threads) else { return };
         compare_label_propagation(&cpu, &gpu, &view, &(0..csr.node_count() as u32).collect::<Vec<_>>(), true);
+        compare_louvain(&cpu, &gpu, &view, &(0..csr.node_count() as u32).collect::<Vec<_>>(), &[1.0], true);
         assert_eq!(cpu.k1_coloring(&view, 4), gpu.k1_coloring(&view, 4));
         assert_eq!(cpu.k_core(&view), gpu.k_core(&view));
         for metric in [KMeansMetric::Euclidean, KMeansMetric::Cosine] {

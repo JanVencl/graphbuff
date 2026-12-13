@@ -801,6 +801,280 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3
 }
 ";
 
+/// Louvain's local moving, one colour class at a time (`Gpu::louvain_class`): each row of
+/// `nodes` picks the community it would join, from the communities and totals before the
+/// class; `scatter` writes the moves of the class before. Weights, totals and strengths are
+/// whole units, so the weights to each community are exact. Gains are compared in `f32`
+/// within a bound that also covers the CPU's `f64` rounding; a comparison inside it marks
+/// the row unsure, and the CPU decides it again.
+const LOUVAIN: &str = r"
+@group(0) @binding(1) var<storage, read> offsets: array<u32>;
+@group(0) @binding(2) var<storage, read> targets: array<u32>;
+@group(0) @binding(3) var<storage, read> weights: array<u32>;
+@group(0) @binding(4) var<storage, read_write> community: array<u32>;
+@group(0) @binding(5) var<storage, read> nodes: array<u32>;
+@group(0) @binding(6) var<storage, read_write> out: array<u32>;
+@group(0) @binding(7) var<storage, read_write> totals: array<u32>;
+// Per node: its strength in units, and its gain factor as `f32` bits.
+@group(0) @binding(8) var<storage, read> node_kf: array<vec2<u32>>;
+// (index, value): the first `p.arg` for `community`, the rest for `totals`.
+@group(0) @binding(9) var<storage, read> pairs: array<vec2<u32>>;
+
+const NONE: u32 = 0xffffffffu;
+const NARROW: u32 = 64u;
+const WIDE: u32 = 1024u;
+
+// a - b as a float.
+fn diff(a: u32, b: u32) -> f32 {
+    if (a >= b) {
+        return f32(a - b);
+    }
+    return -f32(b - a);
+}
+
+// Whether joining (weight wa, total da) gains more than (wb, db) at factor f: 1 yes, 0 no,
+// 2 unsure. The gains differ by x = (wa - wb) - (da - db) f exactly. The GPU's x is within
+// ~4 ulp of each term; the CPU's two gains within 2^-53 (w + 2 d f) each.
+fn ahead(wa: u32, da: u32, wb: u32, db: u32, f: f32) -> u32 {
+    let dw = diff(wa, wb);
+    let pd = diff(da, db) * f;
+    let x = dw - pd;
+    let e_gpu = 1.0e-6 * (abs(dw) + abs(pd) + abs(x));
+    let e_cpu = 1.0e-15 * (f32(wa) + f32(wb) + 2.0 * (f32(da) + f32(db)) * f);
+    if (abs(x) <= e_gpu + e_cpu) {
+        return 2u;
+    }
+    return select(0u, 1u, x > 0.0);
+}
+
+// Candidate a against b, both communities with weight: 1 if a goes first, 0 if b does,
+// 2 unsure. Equal inputs give equal gains on the CPU: the smaller community goes first.
+fn first(wa: u32, da: u32, ca: u32, wb: u32, db: u32, cb: u32, f: f32) -> u32 {
+    if (wa == wb && da == db) {
+        return select(0u, 1u, ca < cb);
+    }
+    return ahead(wa, da, wb, db, f);
+}
+
+// Writes row q's result: the community it joins (NONE to stay), whether it is unsure, its
+// weight to the best other community and to its own.
+fn finish(q: u32, v: u32, own: u32, bw: u32, bd: u32, bc: u32, own_w: u32, unsure0: u32, k: u32, f: f32) {
+    var unsure = unsure0;
+    var to = NONE;
+    if (bc != NONE) {
+        let sd = totals[own] - k;
+        // Equal inputs: the same gain as staying, which does not move.
+        if (!(bw == own_w && bd == sd)) {
+            let r = ahead(bw, bd, own_w, sd, f);
+            if (r == 2u) {
+                unsure = 1u;
+            } else if (r == 1u) {
+                to = bc;
+            }
+        }
+    }
+    let o = 4u * q;
+    out[o] = to;
+    out[o + 1u] = unsure;
+    out[o + 2u] = bw;
+    out[o + 3u] = own_w;
+}
+
+@compute @workgroup_size(256)
+fn decide(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+          @builtin(local_invocation_id) lid: vec3<u32>) {
+    let q = idx(wg, nwg, lid);
+    if (q >= p.n) {
+        return;
+    }
+    let v = nodes[p.arg + q];
+    let own = community[v];
+    let kf = node_kf[v];
+    let f = bitcast<f32>(kf.y);
+    let start = offsets[v];
+    let len = min(offsets[v + 1u] - start, NARROW);
+    // The row's communities and weights, the self-loop at weight 0 (left out).
+    var com: array<u32, 64>;
+    var wt: array<u32, 64>;
+    for (var j = 0u; j < len; j = j + 1u) {
+        let u = targets[start + j];
+        com[j] = community[u];
+        wt[j] = select(weights[start + j], 0u, u == v);
+    }
+    var bw = 0u;
+    var bd = 0u;
+    var bc = NONE;
+    var own_w = 0u;
+    var unsure = 0u;
+    for (var j = 0u; j < len; j = j + 1u) {
+        if (wt[j] == 0u) {
+            continue;
+        }
+        let c = com[j];
+        var seen = false;
+        for (var i = 0u; i < j; i = i + 1u) {
+            if (wt[i] != 0u && com[i] == c) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) {
+            continue;
+        }
+        var s = wt[j];
+        for (var i = j + 1u; i < len; i = i + 1u) {
+            if (com[i] == c) {
+                s = s + wt[i];
+            }
+        }
+        if (c == own) {
+            own_w = s;
+            continue;
+        }
+        let d = totals[c];
+        if (bc == NONE) {
+            bw = s;
+            bd = d;
+            bc = c;
+            continue;
+        }
+        let r = first(s, d, c, bw, bd, bc, f);
+        if (r == 2u) {
+            unsure = 1u;
+        } else if (r == 1u) {
+            bw = s;
+            bd = d;
+            bc = c;
+        }
+    }
+    finish(q + p.slot, v, own, bw, bd, bc, own_w, unsure, kf.x, f);
+}
+
+var<workgroup> row_com: array<u32, 1024>;
+var<workgroup> row_wt: array<u32, 1024>;
+var<workgroup> red_w: array<u32, 256>;
+var<workgroup> red_d: array<u32, 256>;
+var<workgroup> red_c: array<u32, 256>;
+var<workgroup> red_u: array<u32, 256>;
+var<workgroup> own_total: atomic<u32>;
+
+@compute @workgroup_size(256)
+fn decide_wide(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+               @builtin(local_invocation_index) li: u32) {
+    let r = wg.y * nwg.x + wg.x;
+    if (r >= p.n) {
+        return;
+    }
+    let v = nodes[p.arg + r];
+    let own = community[v];
+    let kf = node_kf[v];
+    let f = bitcast<f32>(kf.y);
+    let start = offsets[v];
+    let len = min(offsets[v + 1u] - start, WIDE);
+    if (li == 0u) {
+        atomicStore(&own_total, 0u);
+    }
+    for (var j = li; j < len; j = j + 256u) {
+        let u = targets[start + j];
+        row_com[j] = community[u];
+        row_wt[j] = select(weights[start + j], 0u, u == v);
+    }
+    workgroupBarrier();
+    var bw = 0u;
+    var bd = 0u;
+    var bc = NONE;
+    var unsure = 0u;
+    for (var j = li; j < len; j = j + 256u) {
+        if (row_wt[j] == 0u) {
+            continue;
+        }
+        let c = row_com[j];
+        var seen = false;
+        for (var i = 0u; i < j; i = i + 1u) {
+            if (row_wt[i] != 0u && row_com[i] == c) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) {
+            continue;
+        }
+        var s = row_wt[j];
+        for (var i = j + 1u; i < len; i = i + 1u) {
+            if (row_com[i] == c) {
+                s = s + row_wt[i];
+            }
+        }
+        if (c == own) {
+            atomicStore(&own_total, s);
+            continue;
+        }
+        let d = totals[c];
+        if (bc == NONE) {
+            bw = s;
+            bd = d;
+            bc = c;
+            continue;
+        }
+        let x = first(s, d, c, bw, bd, bc, f);
+        if (x == 2u) {
+            unsure = 1u;
+        } else if (x == 1u) {
+            bw = s;
+            bd = d;
+            bc = c;
+        }
+    }
+    red_w[li] = bw;
+    red_d[li] = bd;
+    red_c[li] = bc;
+    red_u[li] = unsure;
+    workgroupBarrier();
+    // Each comparison keeps the CPU's order of the two, so any tree gives the CPU's best.
+    for (var half = 128u; half > 0u; half = half >> 1u) {
+        if (li < half) {
+            let b = li + half;
+            var u = red_u[li] | red_u[b];
+            if (red_c[b] != NONE) {
+                var take = red_c[li] == NONE;
+                if (!take) {
+                    let x = first(red_w[b], red_d[b], red_c[b], red_w[li], red_d[li], red_c[li], f);
+                    if (x == 2u) {
+                        u = 1u;
+                    }
+                    take = x == 1u;
+                }
+                if (take) {
+                    red_w[li] = red_w[b];
+                    red_d[li] = red_d[b];
+                    red_c[li] = red_c[b];
+                }
+            }
+            red_u[li] = u;
+        }
+        workgroupBarrier();
+    }
+    if (li == 0u) {
+        finish(r + p.slot, v, own, red_w[0], red_d[0], red_c[0], atomicLoad(&own_total), red_u[0], kf.x, f);
+    }
+}
+
+@compute @workgroup_size(256)
+fn scatter(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+           @builtin(local_invocation_id) lid: vec3<u32>) {
+    let q = idx(wg, nwg, lid);
+    if (q >= p.n) {
+        return;
+    }
+    let x = pairs[q];
+    if (q < p.arg) {
+        community[x.x] = x.y;
+    } else {
+        totals[x.x] = x.y;
+    }
+}
+";
+
 pub(crate) fn k1_coloring() -> String {
     format!("{COMMON}{K1_COLORING}")
 }
@@ -811,6 +1085,10 @@ pub(crate) fn k_core() -> String {
 
 pub(crate) fn label_propagation() -> String {
     format!("{COMMON}{LABEL_PROPAGATION}")
+}
+
+pub(crate) fn louvain() -> String {
+    format!("{COMMON}{LOUVAIN}")
 }
 
 pub(crate) fn kmeans() -> String {
@@ -868,6 +1146,7 @@ mod tests {
             ("k1_coloring", super::k1_coloring()),
             ("k_core", super::k_core()),
             ("label_propagation", super::label_propagation()),
+            ("louvain", super::louvain()),
             ("kmeans", super::kmeans()),
         ];
         for (name, src) in shaders {

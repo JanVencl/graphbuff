@@ -5095,7 +5095,7 @@ fn kmeans_is_the_same_on_any_number_of_threads() {
 }
 
 /// With the `gpu` feature and a GPU: `algo.k1coloring`, `algo.kcore`,
-/// `algo.labelPropagation` and `algo.kmeans` give the same rows on the GPU backend as on
+/// `algo.labelPropagation`, `algo.louvain`, `algo.leiden` and `algo.kmeans` give the same rows on the GPU backend as on
 /// the CPU, bit for bit, over a graph with hubs, self-loops and parallel relationships.
 #[cfg(feature = "gpu")]
 #[test]
@@ -5140,6 +5140,16 @@ fn community_procedures_are_the_same_on_the_gpu() {
         // Tenths are not multiples of a power of two: the votes are counted on the CPU (the
         // colouring still runs on the GPU).
         "CALL algo.labelPropagation({relationshipWeightProperty: 'f'}) YIELD node, communityId RETURN id(node), communityId",
+        "CALL algo.louvain({includeIntermediateCommunities: true}) \
+         YIELD node, communityId, intermediateCommunityIds RETURN id(node), communityId, intermediateCommunityIds",
+        "CALL algo.louvain({relationshipWeightProperty: 'w', gamma: 1.7}) \
+         YIELD node, communityId RETURN id(node), communityId",
+        // Tenths: local moving on the CPU (the colouring on the GPU).
+        "CALL algo.louvain({relationshipWeightProperty: 'f'}) YIELD node, communityId RETURN id(node), communityId",
+        "CALL algo.leiden({randomSeed: 4, includeIntermediateCommunities: true}) \
+         YIELD node, communityId, intermediateCommunityIds RETURN id(node), communityId, intermediateCommunityIds",
+        "CALL algo.leiden({relationshipWeightProperty: 'w', theta: 0.3}) \
+         YIELD node, communityId RETURN id(node), communityId",
         "CALL algo.kmeans({nodeProperty: 'v', k: 9, randomSeed: 3}) \
          YIELD node, communityId, distanceFromCentroid RETURN id(node), communityId, distanceFromCentroid",
         "CALL algo.kmeans({nodeProperty: 'v', k: 6, similarity: 'COSINE', initialSampler: 'kmeans++', computeSilhouette: true}) \

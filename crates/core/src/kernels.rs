@@ -1694,7 +1694,8 @@ impl Kernels for CpuKernels {
         settings: &LouvainSettings,
         interrupt: &dyn Fn() -> Result<()>,
     ) -> Result<LocalMoving> {
-        crate::louvain::local_moving_with(self, graph, classes, community, settings, interrupt, &mut |_, _, _, _, _| None)
+        let on_the_cpu = &mut |_: usize, _: &[u32], _: &[u32], _: &[f64], _: &[u32]| None;
+        crate::louvain::local_moving_with(self, graph, classes, community, settings, interrupt, on_the_cpu)
     }
 
     fn aggregate_communities(&self, graph: &UndirectedGraph, community: &[u32]) -> UndirectedGraph {
@@ -2170,7 +2171,8 @@ mod tests {
                 let start: Vec<u32> = (0..view.node_count() as u32).collect();
                 let settings = LouvainSettings::default();
                 let mut community = start.clone();
-                let moved = cpu.louvain_local_moving(&view, &crate::louvain::move_classes(&CpuKernels::new(), &view), &mut community, &settings, &|| Ok(())).unwrap();
+                let classes = crate::louvain::move_classes(cpu, &view);
+                let moved = cpu.louvain_local_moving(&view, &classes, &mut community, &settings, &|| Ok(())).unwrap();
                 let mut v = wide(community.clone());
                 v.extend([u64::from(moved.passes), moved.moves as u64, moved.gain.to_bits(), moved.modularity.to_bits()]);
                 out.push((format!("louvain_local_moving {what}"), v));

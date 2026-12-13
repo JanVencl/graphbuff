@@ -4,8 +4,8 @@
 //!
 //! * On the GPU: walk counts ([`Kernels::propagate`]), [`Kernels::bfs`], [`Kernels::wcc`],
 //!   [`Kernels::triangles`], [`Kernels::k1_coloring`], [`Kernels::k_core`], on devices with
-//!   64-bit floats [`Kernels::page_rank`], and in part [`Kernels::label_propagation_step`]
-//!   and [`Kernels::kmeans_assign`] (below).
+//!   64-bit floats [`Kernels::page_rank`], and in part [`Kernels::label_propagation_step`],
+//!   [`Kernels::louvain_local_moving`] and [`Kernels::kmeans_assign`] (below).
 //! * Results equal the CPU's exactly: integer work is order-independent, and PageRank sums
 //!   each node's shares in the CPU's order with additions only (divisions and damping stay
 //!   on the CPU).
@@ -13,6 +13,10 @@
 //!   two (every unweighted view), so that sums are exact; rows of up to [`LP_NARROW`]
 //!   entries vote an invocation each, up to [`LP_ROW`] a workgroup each, longer ones on the
 //!   CPU.
+//! * Louvain local moving: each colour class's picks on the GPU, with the weights in
+//!   label propagation's units and twice the total weight below 2^32 of them. Gains are
+//!   compared in `f32` within a bound covering the CPU's `f64` rounding; unsure rows and
+//!   rows over [`LP_ROW`] entries are decided on the CPU, which applies every move.
 //! * k-means: the GPU finds each vector's nearest centroid in `f32`; a vector whose best
 //!   and second-best centroids are within the error bound of each other is assigned again
 //!   on the CPU, and every distance is the CPU's. Fewer centroids than
@@ -21,8 +25,7 @@
 //!   CPU's peeling runs instead.
 //! * On [`CpuKernels`]: expand, filter, select, aggregates and Top-N (one pass over host
 //!   data, where the copy would cost as much as the pass), [`Kernels::scc`],
-//!   [`Kernels::louvain_local_moving`], [`Kernels::aggregate_communities`],
-//!   [`Kernels::leiden_refinement`], kernels below [`WgpuKernels::with_min_work`]
+//!   [`Kernels::aggregate_communities`], [`Kernels::leiden_refinement`], kernels below [`WgpuKernels::with_min_work`]
 //!   relationships (entries of an undirected view, values of k-means vectors), and anything
 //!   the device cannot hold.
 //! * A device error (out of memory, lost device) turns the backend off; everything runs on
@@ -39,10 +42,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use graphbuff_core::{
-    Aggregates, CmpOp, Column, CpuKernels, Csr, Direction, Error, ExpandBatch, Hop, KMeansMetric, Kernels, LeidenSettings, LocalMoving,
-    LouvainSettings, Refinement,
-    Mask, Result, UndirectedGraph, Value, VectorRows, VectorScores, VectorSimilarity, hop_degree, kernels::tie_key,
-    layouts, rng::SplitMix64,
+    Aggregates, CmpOp, Column, CpuKernels, Csr, Direction, Error, ExpandBatch, Hop, KMeansMetric, Kernels,
+    LeidenSettings, LocalMoving, LouvainSettings, Mask, Proposal, Refinement, Result, UndirectedGraph, Value,
+    VectorRows, VectorScores, VectorSimilarity, hop_degree,
+    kernels::tie_key,
+    layouts,
+    louvain::{gain_factor, local_moving_with, propose},
+    rng::SplitMix64,
 };
 use wgpu::util::DeviceExt;
 
@@ -86,14 +92,12 @@ pub const KCORE_SWEEPS: u32 = 1024;
 const POOLED: usize = 16;
 
 /// The usage of device copies of vector rows: a patched copy is copied from an earlier one.
-const VECTOR_ROWS: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
-    .union(wgpu::BufferUsages::COPY_SRC)
-    .union(wgpu::BufferUsages::COPY_DST);
+const VECTOR_ROWS: wgpu::BufferUsages =
+    wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_SRC).union(wgpu::BufferUsages::COPY_DST);
 
 /// The usage of buffers a kernel call reads, writes and copies out.
-const SCRATCH: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
-    .union(wgpu::BufferUsages::COPY_SRC)
-    .union(wgpu::BufferUsages::COPY_DST);
+const SCRATCH: wgpu::BufferUsages =
+    wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_SRC).union(wgpu::BufferUsages::COPY_DST);
 
 /// Kernels on a GPU through `wgpu`, with [`CpuKernels`] for the rest.
 pub struct WgpuKernels {
@@ -135,6 +139,9 @@ struct Gpu {
     lp_vote_wide: wgpu::ComputePipeline,
     lp_apply: wgpu::ComputePipeline,
     lp_gather: wgpu::ComputePipeline,
+    lm_decide: wgpu::ComputePipeline,
+    lm_decide_wide: wgpu::ComputePipeline,
+    lm_scatter: wgpu::ComputePipeline,
     kmeans: wgpu::ComputePipeline,
     exports: Mutex<Vec<(u64, Arc<DeviceCsr>)>>,
     /// Undirected views copied to the device, by [`UndirectedGraph::id`], most recent last.
@@ -168,9 +175,9 @@ struct Layout {
 struct DeviceGraph {
     offsets: wgpu::Buffer,
     targets: wgpu::Buffer,
-    /// The weights in label propagation's units, made on first use; `None` inside if they
-    /// have none ([`integer_weights`]).
-    weights: OnceLock<Option<wgpu::Buffer>>,
+    /// The weights in whole units of 2^-s and that `s`, made on first use; `None` inside
+    /// if they have none ([`integer_weights`]).
+    weights: OnceLock<Option<(wgpu::Buffer, i32)>>,
 }
 
 /// Rows longer than this many entries are summed by a whole workgroup (`HEAVY` in the
@@ -431,8 +438,13 @@ impl Kernels for WgpuKernels {
         self.cpu.scc(csr, types, dir)
     }
 
-    fn label_propagation_step(&self, graph: &UndirectedGraph, classes: &[Vec<u32>], labels: &mut [u32], seed: u64)
-    -> usize {
+    fn label_propagation_step(
+        &self,
+        graph: &UndirectedGraph,
+        classes: &[Vec<u32>],
+        labels: &mut [u32],
+        seed: u64,
+    ) -> usize {
         if self.on_gpu(graph.targets().len())
             && let Some(r) = self.ran(self.gpu.label_propagation_step(graph, classes, labels, seed, &self.cpu))
         {
@@ -449,6 +461,24 @@ impl Kernels for WgpuKernels {
         settings: &LouvainSettings,
         interrupt: &dyn Fn() -> Result<()>,
     ) -> Result<LocalMoving> {
+        if self.on_gpu(graph.targets().len())
+            && let Some(mut lm) = self.gpu.local_moving(graph, classes, settings.gamma)
+        {
+            let r = local_moving_with(
+                &self.cpu,
+                graph,
+                classes,
+                community,
+                settings,
+                interrupt,
+                &mut |c, class, com, tot, moved| lm.decide(c, class, com, tot, moved, &self.cpu),
+            );
+            if lm.ran {
+                self.gpu_runs.fetch_add(1, Relaxed);
+            }
+            lm.recycle();
+            return r;
+        }
         self.cpu.louvain_local_moving(graph, classes, community, settings, interrupt)
     }
 
@@ -466,7 +496,13 @@ impl Kernels for WgpuKernels {
         self.cpu.leiden_refinement(graph, community, settings, seed)
     }
 
-    fn kmeans_assign(&self, vectors: &[f32], d: usize, centroids: &[f32], metric: KMeansMetric) -> (Vec<u32>, Vec<f64>) {
+    fn kmeans_assign(
+        &self,
+        vectors: &[f32],
+        d: usize,
+        centroids: &[f32],
+        metric: KMeansMetric,
+    ) -> (Vec<u32>, Vec<f64>) {
         // With one centroid there is nothing to choose, and the distances are the CPU's.
         let k = centroids.len().checked_div(d).unwrap_or(0);
         let floor = KMEANS_MIN_CENTROIDS.iter().find(|(m, _)| *m == metric).map_or(2, |&(_, k)| k);
@@ -644,7 +680,7 @@ fn simple_degree(graph: &UndirectedGraph, i: u32) -> u32 {
 /// `s` up to 60, and each row's weights must add up to fewer than 2^32 units. Then every
 /// partial sum of a row is a multiple of 2^-s below 2^(32 - s): exact in `f64` (as the CPU
 /// adds) and in `u32` (as the GPU adds), so both choose the same labels.
-fn integer_weights(graph: &UndirectedGraph) -> Option<Vec<u32>> {
+fn integer_weights(graph: &UndirectedGraph) -> Option<(Vec<u32>, i32)> {
     let weights = graph.all_weights();
     let mut s = 0i32;
     for &w in weights {
@@ -676,7 +712,166 @@ fn integer_weights(graph: &UndirectedGraph) -> Option<Vec<u32>> {
             return None;
         }
     }
-    Some(units)
+    Some((units, s))
+}
+
+/// One colour class of [`Gpu::local_moving`]: its rows of up to [`LP_ROW`] entries (a range
+/// of the call's `short`, the first `narrow` of up to [`LP_NARROW`]) and its longer rows.
+struct ClassRows {
+    short: Range<usize>,
+    narrow: usize,
+    long: Vec<u32>,
+}
+
+/// The device state of one [`Kernels::louvain_local_moving`] call: the communities and
+/// community totals (in units) as of the last class, and the class rows.
+struct LocalMovingGpu<'g> {
+    gpu: &'g Gpu,
+    graph: &'g UndirectedGraph,
+    gamma: f64,
+    /// 2^s: one weight is this many units.
+    unit: f64,
+    g: Arc<DeviceGraph>,
+    kf: wgpu::Buffer,
+    nodes: wgpu::Buffer,
+    out: wgpu::Buffer,
+    community: wgpu::Buffer,
+    totals: wgpu::Buffer,
+    short: Vec<u32>,
+    parts: Vec<ClassRows>,
+    /// The communities as on the device; empty before the first class.
+    mirror: Vec<u32>,
+    /// Set by a device error: later classes go to the CPU.
+    failed: bool,
+    /// Whether a class ran on the device.
+    ran: bool,
+}
+
+impl LocalMovingGpu<'_> {
+    /// Class `c`'s proposals, as `local_moving_with` asks for them: its short rows decide
+    /// on the device; rows the device is unsure of and long rows on `cpu`, from `community`
+    /// and `totals`. First the nodes of `moved` are written to the device. `None` after a
+    /// device error.
+    fn decide(
+        &mut self,
+        c: usize,
+        class: &[u32],
+        community: &[u32],
+        totals: &[f64],
+        moved: &[u32],
+        cpu: &CpuKernels,
+    ) -> Option<Vec<Proposal>> {
+        if self.failed || !self.gpu.ok() {
+            self.failed = true;
+            return None;
+        }
+        let r = self.decide_gpu(c, community, totals, moved);
+        let Some((mut proposals, mut again)) = r else {
+            self.failed = true;
+            return None;
+        };
+        self.ran = true;
+        let part = &self.parts[c];
+        again.extend_from_slice(&part.long);
+        if !again.is_empty() {
+            again.sort_unstable();
+            proposals.extend(propose(cpu, self.graph, &again, community, totals, self.gamma));
+            proposals.sort_unstable_by_key(|p| p.node);
+        }
+        debug_assert!(proposals.iter().all(|p| class.binary_search(&p.node).is_ok()));
+        Some(proposals)
+    }
+
+    /// The device's part of [`decide`](Self::decide): its proposals in node order, and the
+    /// rows it is unsure of.
+    fn decide_gpu(
+        &mut self,
+        c: usize,
+        community: &[u32],
+        totals: &[f64],
+        moved: &[u32],
+    ) -> Option<(Vec<Proposal>, Vec<u32>)> {
+        let gpu = self.gpu;
+        let units = |x: f64| (x * self.unit) as u32; // whole units below 2^32: exact
+        let mut enc = gpu.encoder();
+        let mut pairs_buf = None;
+        if self.mirror.is_empty() {
+            self.mirror = community.to_vec();
+            let t: Vec<u32> = totals.iter().map(|&x| units(x)).collect();
+            gpu.queue.write_buffer(&self.community, 0, bytes(community));
+            gpu.queue.write_buffer(&self.totals, 0, bytes(&t));
+        } else if !moved.is_empty() {
+            // The moved nodes' communities, then the totals of the communities they left
+            // and joined.
+            let mut pairs: Vec<[u32; 2]> = moved.iter().map(|&v| [v, community[v as usize]]).collect();
+            let mut touched: Vec<u32> = Vec::with_capacity(2 * moved.len());
+            for &v in moved {
+                touched.push(self.mirror[v as usize]);
+                touched.push(community[v as usize]);
+                self.mirror[v as usize] = community[v as usize];
+            }
+            touched.sort_unstable();
+            touched.dedup();
+            pairs.extend(touched.iter().map(|&t| [t, units(totals[t as usize])]));
+            let buf = gpu.input("moves", bytes(&pairs))?;
+            let params = gpu.params_raw([pairs.len() as u32, moved.len() as u32, 0, 0]);
+            gpu.dispatch_bound(
+                &mut enc,
+                &gpu.lm_scatter,
+                &params,
+                &[(4, &self.community), (7, &self.totals), (9, &buf)],
+                pairs.len() as u32,
+            );
+            pairs_buf = Some(buf);
+        }
+        let part = &self.parts[c];
+        let count = part.short.len() as u32;
+        let (narrow, wide) = (part.narrow as u32, count - part.narrow as u32);
+        let start = part.short.start as u32;
+        let (weights, _) = gpu.unit_weights(self.graph, &self.g)?;
+        let bufs = [
+            (1, &self.g.offsets),
+            (2, &self.g.targets),
+            (3, weights),
+            (4, &self.community),
+            (5, &self.nodes),
+            (6, &self.out),
+            (7, &self.totals),
+            (8, &self.kf),
+        ];
+        let params = gpu.params_raw([narrow, start, 0, 0]);
+        gpu.dispatch_bound(&mut enc, &gpu.lm_decide, &params, &bufs, narrow);
+        if wide > 0 {
+            // A workgroup per row: `dispatch_bound` counts invocations.
+            let params = gpu.params_raw([wide, start + narrow, 0, narrow]);
+            gpu.dispatch_bound(&mut enc, &gpu.lm_decide_wide, &params, &bufs, wide * 256);
+        }
+        let read = gpu.finish(enc, &[(&self.out, u64::from(count) * 16)])?;
+        let out: Vec<[u32; 4]> = if count == 0 { Vec::new() } else { read[0].get() };
+        drop(read);
+        if let Some(b) = pairs_buf {
+            gpu.recycle([b]);
+        }
+        let (mut proposals, mut again) = (Vec::new(), Vec::new());
+        let scale = 1.0 / self.unit;
+        for (&v, &[to, unsure, w_to, w_own]) in self.short[part.short.clone()].iter().zip(&out) {
+            if unsure != 0 {
+                again.push(v);
+            } else if to != u32::MAX {
+                let p =
+                    Proposal { node: v, to, weight_to: f64::from(w_to) * scale, weight_own: f64::from(w_own) * scale };
+                proposals.push(p);
+            }
+        }
+        // Narrow rows, then wide ones: back to node order.
+        proposals.sort_unstable_by_key(|p| p.node);
+        Some((proposals, again))
+    }
+
+    /// Returns the call's buffers to the pool.
+    fn recycle(self) {
+        self.gpu.recycle([self.kf, self.nodes, self.out, self.community, self.totals]);
+    }
 }
 
 /// Triangles over oriented neighbour lists on the calling thread (the GPU failed after
@@ -810,6 +1005,9 @@ impl Gpu {
             lp_vote_wide: pipeline(shaders::label_propagation(), "vote_wide"),
             lp_apply: pipeline(shaders::label_propagation(), "apply"),
             lp_gather: pipeline(shaders::label_propagation(), "gather"),
+            lm_decide: pipeline(shaders::louvain(), "decide"),
+            lm_decide_wide: pipeline(shaders::louvain(), "decide_wide"),
+            lm_scatter: pipeline(shaders::louvain(), "scatter"),
             kmeans: pipeline(shaders::kmeans(), "main"),
             vector_rows: Mutex::new(Vec::new()),
             graphs: Mutex::new(Vec::new()),
@@ -867,7 +1065,12 @@ impl Gpu {
             return pool.swap_remove(k);
         }
         drop(pool);
-        self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
+        self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
     }
 
     /// Returns buffers to the pool, which keeps the most recent `POOLED`.
@@ -1056,9 +1259,8 @@ impl Gpu {
             return Some(b);
         }
         // A copy of an earlier value, brought up to date with the rows changed since.
-        let earlier = rows
-            .changed_since()
-            .find_map(|(id, at)| kept.iter().find(|(k, _)| *k == id).map(|(_, b)| (b.clone(), at)));
+        let earlier =
+            rows.changed_since().find_map(|(id, at)| kept.iter().find(|(k, _)| *k == id).map(|(_, b)| (b.clone(), at)));
         let b = match earlier {
             Some((earlier, at)) => self.patched_rows(&earlier, rows, at)?,
             None => {
@@ -1229,8 +1431,7 @@ impl Gpu {
         let pipeline = self.page_rank.as_ref()?;
         let n = csr.node_count();
         let base = 1.0 - damping;
-        let degree: Vec<u32> =
-            (0..n as u32).map(|i| types.iter().map(|&t| hop_degree(csr, t, dir, i)).sum()).collect();
+        let degree: Vec<u32> = (0..n as u32).map(|i| types.iter().map(|&t| hop_degree(csr, t, dir, i)).sum()).collect();
         let pulls = self.pulls(csr, dir, types)?;
         let share_buf = self.zeroed("share", n as u64 * 8)?;
         let sum = self.zeroed("sum", n as u64 * 8)?;
@@ -1448,6 +1649,17 @@ impl Gpu {
         Some(core)
     }
 
+    /// The device copy of `graph`'s weights in whole units and the unit's exponent
+    /// ([`integer_weights`]), made on first use.
+    fn unit_weights<'g>(&self, graph: &UndirectedGraph, g: &'g DeviceGraph) -> Option<(&'g wgpu::Buffer, i32)> {
+        g.weights
+            .get_or_init(|| {
+                integer_weights(graph).and_then(|(w, s)| Some((self.upload("view weights", bytes(&w))?, s)))
+            })
+            .as_ref()
+            .map(|(b, s)| (b, *s))
+    }
+
     /// One iteration of label propagation, class by class: rows of at most [`LP_ROW`]
     /// entries vote on the GPU in integer units ([`integer_weights`]; `None` without them),
     /// an invocation each up to [`LP_NARROW`] entries and a workgroup each above, and
@@ -1466,10 +1678,7 @@ impl Gpu {
             return None; // the CPU's call panics
         }
         let g = self.graph(graph)?;
-        let weights = g
-            .weights
-            .get_or_init(|| integer_weights(graph).and_then(|w| self.upload("view weights", bytes(&w))))
-            .as_ref()?;
+        let (weights, _) = self.unit_weights(graph, &g)?;
         /// One class: its short rows (a range of `short`, the narrow ones first, then
         /// `wide` of them), its long rows, and their neighbours (a range of `around`).
         struct Part {
@@ -1561,6 +1770,81 @@ impl Gpu {
         drop(read);
         self.recycle([labels_buf, short_buf, around_buf, out, gathered, changed]);
         Some(gpu_changed + cpu_changed)
+    }
+
+    /// Device state for one [`Kernels::louvain_local_moving`] call over `graph` with
+    /// `classes`, or `None` if it must run on the CPU: weights without whole units
+    /// ([`integer_weights`]), strengths or twice the total weight of 2^32 units or more, a
+    /// gain factor that is not a normal `f32`, or buffers the device cannot hold.
+    fn local_moving<'g>(
+        &'g self,
+        graph: &'g UndirectedGraph,
+        classes: &[Vec<u32>],
+        gamma: f64,
+    ) -> Option<LocalMovingGpu<'g>> {
+        let n = graph.node_count();
+        let m = graph.total_weight();
+        if n == 0 || !m.is_finite() || m <= 0.0 || classes.iter().flatten().any(|&v| v as usize >= n) {
+            return None;
+        }
+        let g = self.graph(graph)?;
+        let (_, s) = self.unit_weights(graph, &g)?;
+        let unit = 2f64.powi(s);
+        const LIMIT: f64 = 4_294_967_296.0;
+        if 2.0 * m * unit >= LIMIT {
+            return None;
+        }
+        let mut kf = Vec::with_capacity(n);
+        for i in 0..n as u32 {
+            let k = graph.strength(i);
+            let f = gain_factor(gamma, k, m);
+            let f32_ = f as f32;
+            if !(f32_.is_finite() && (f == 0.0 || f32_.is_normal())) {
+                return None;
+            }
+            kf.push([(k * unit) as u32, f32_.to_bits()]);
+        }
+        let offsets = graph.offsets();
+        let (mut short, mut parts) = (Vec::new(), Vec::new());
+        for class in classes {
+            let start = short.len();
+            let (mut wide, mut long) = (Vec::new(), Vec::new());
+            for &v in class {
+                let len = offsets[v as usize + 1] - offsets[v as usize];
+                if len > LP_ROW {
+                    long.push(v);
+                } else if len > LP_NARROW {
+                    wide.push(v);
+                } else {
+                    short.push(v);
+                }
+            }
+            let narrow = short.len() - start;
+            short.extend(wide);
+            parts.push(ClassRows { short: start..short.len(), narrow, long });
+        }
+        if short.len() > u32::MAX as usize || parts.iter().any(|p| p.short.len() - p.narrow > (u32::MAX / 256) as usize)
+        {
+            return None;
+        }
+        let widest = parts.iter().map(|p| p.short.len()).max().unwrap_or(0) as u64;
+        Some(LocalMovingGpu {
+            gpu: self,
+            graph,
+            gamma,
+            unit,
+            kf: self.input("strengths and factors", bytes(&kf))?,
+            nodes: self.input("class rows", bytes(&short))?,
+            out: self.zeroed("proposals", widest * 16)?,
+            community: self.zeroed("communities", n as u64 * 4)?,
+            totals: self.zeroed("community totals", n as u64 * 4)?,
+            g,
+            short,
+            parts,
+            mirror: Vec::new(),
+            failed: false,
+            ran: false,
+        })
     }
 
     /// The nearest centroid of each of `n` vectors of `d` values in `f32` (see the shader),
