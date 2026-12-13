@@ -19,6 +19,13 @@ the same notes.
   [Graph algorithms](docs/Kernels.md#graph-algorithms).
 - `consecutiveIds` for `algo.wcc`: with `true`, `componentId` is 0, 1, 2, … in the order
   of each component's smallest node id, instead of that id.
+- `seedProperty` for `algo.wcc`, `algo.wcc.stats` and `algo.wcc.write`: integer seeds
+  from 0 up name the starting components, so ids written by one run stay stable in the
+  next. A component takes its smallest seed (nodes with the same seed are in one
+  component); one without a seed takes the largest seed + 1 + its smallest node id. A
+  seed that is not an integer fails the call, naming the node and the property, and
+  `consecutiveIds: true` cannot be combined with it. See
+  [Graph algorithms](docs/Kernels.md#graph-algorithms).
 - `algo.k1coloring` (`node, color`): a distance-1 colouring as an undirected simple graph,
   colours 0, 1, 2, … that no two neighbours share and at most one more than the highest
   degree. Nodes take the smallest free colour in priority order: more neighbours first,
@@ -168,6 +175,53 @@ the same notes.
   and community file given by path (`--snap`), loaded through the bulk import. `csrbench`
   has rows for `algo.wcc.stats` and `algo.wcc.write`, `gpubench` one for
   `algo.k1coloring`. See [Community detection quality](docs/Kernels.md#community-detection-quality).
+- `algo.knn` (`node1, node2, similarity`), with `.stats` (`nodesCompared,
+  nodePairsConsidered, similarityPairs, similarityDistribution`) and `.write`: the exact
+  k-nearest-neighbour graph of the vectors in `nodeProperty`. Each node gets the `topK`
+  (10) other nodes of highest similarity at least `similarityCutoff` (0), highest first,
+  the smaller node id first on a tie. `similarity` is `'COSINE'` (the default) or
+  `'EUCLIDEAN'`, scored as the vector indexes score: `(1 + cos) / 2` or `1 / (1 + d²)`.
+  Vectors are read and checked as for `algo.kmeans`, from a vector index where one keeps
+  them. The same result on any number of threads, and on the GPU backend, which scores
+  batches of nodes against all in one dispatch (`Kernels::vector_scores_of_rows`, new)
+  and the CPU scores again those near each node's cut: 2.7x the CPU on 20,000 vectors of
+  16 dimensions on an RX 5700 XT. In Rust: `graphbuff_ann::knn::top_k`; `gpubench` has a row for it. See
+  [Graph algorithms](docs/Kernels.md#graph-algorithms).
+- `algo.knn.write` is the first algorithm to write relationships: one per neighbour, of
+  type `writeRelationshipType`, with the similarity in `writeProperty`. As with the other
+  write forms, they are created when the call returns, later statements of the
+  transaction see them, and a rollback undoes them. Write procedures can create
+  relationships through `ProcedureContext::create_relationship`.
+- `algo.sllpa` (`node, communityIds`), with `.stats` (`communityCount, ranIterations,
+  overlappingNodeCount, communityDistribution`) and `.write` (the list `communityIds`):
+  overlapping communities by speaker–listener label propagation over the undirected
+  graph, weighted by `relationshipWeightProperty` or not, as Neo4j GDS's `gds.sllpa`.
+  Every node remembers its own label; in each of `maxIterations` (20) iterations every
+  node speaks a label drawn from its memory to all its neighbours and remembers the label
+  heard with the most weight, a tie drawn. A node keeps the labels of at least
+  `minAssociationStrength` (0.2) of its memory, and at least its most frequent one. All
+  draws come from SplitMix64 streams per node and iteration of `randomSeed` (0, any
+  integer), so the result is the same on every run and any number of threads. A
+  community's id is the node id its label started at (labels kept by the same nodes are
+  one community), or with `consecutiveIds: true` 0, 1, 2, … in that order; a node's ids
+  are ascending. Takes `nodeLabels` and `relationshipTypes`. CPU only: on the GPU backend
+  it runs on the CPU. In Rust: `sllpa::sllpa` with `SllpaSettings`, a
+  `LabelMemory`, `Kernels::sllpa_listen` (one iteration), and `SplitMix64::stream` for
+  derived streams. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
+- `algo.hdbscan` (`node, label`), with `.stats` (`nodeCount, numberOfClusters,
+  numberOfNoisePoints, clusterDistribution`) and `.write` (the label): density-based
+  clusters of the vectors in `nodeProperty`, as Neo4j GDS's `gds.hdbscan`. Core
+  distances are to the `samples`-th (10) nearest other node, from the k-NN of
+  `algo.knn`; then a minimum spanning tree of the mutual-reachability distances, the
+  single-linkage hierarchy condensed to clusters of at least `minClusterSize` (5) nodes,
+  and the clusters of most stability (excess of mass). `label` is the smallest node id in
+  the cluster, or with `consecutiveIds: true` 0, 1, 2, … in that order; -1 for noise.
+  `similarity` is `'EUCLIDEAN'` (the default) or `'COSINE'` (distance `1 - cos`).
+  Vectors are read and checked as for `algo.kmeans`, from a vector index where one keeps
+  them. The spanning tree is an exact O(n²) Prim on every core, for up to tens of
+  thousands of nodes. The same result on any number of threads, and on the GPU backend,
+  where only the k-NN scores run on the GPU. In Rust: `graphbuff_ann::hdbscan::clusters`;
+  `gpubench` has a row for it. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
 
 ### Changed
 

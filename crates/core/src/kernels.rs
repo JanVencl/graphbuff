@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use crate::leiden::{LeidenSettings, Refinement};
 use crate::louvain::{LocalMoving, LouvainSettings};
 use crate::rng::SplitMix64;
+use crate::sllpa::LabelMemory;
 use crate::store::VectorSimilarity;
 use crate::{Csr, CsrAdjacency, Direction, Error, GraphStore, RelId, Result, UndirectedGraph, Value};
 
@@ -716,6 +717,22 @@ impl VectorScores {
     }
 }
 
+/// What [`Kernels::vector_scores_of_rows`] computes: [`VectorScores`] of several queries,
+/// as `f32`, the type the device sums in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VectorPairScores {
+    pub values: Vec<f32>,
+    /// As [`VectorScores::f32_terms`], above 0.
+    pub f32_terms: u32,
+}
+
+impl VectorPairScores {
+    /// [`VectorScores::error_bound`] for these scores.
+    pub fn error_bound(&self, similarity: VectorSimilarity, max_norm: f64, query_norm: f64) -> f64 {
+        VectorScores { values: Vec::new(), f32_terms: self.f32_terms }.error_bound(similarity, max_norm, query_norm)
+    }
+}
+
 /// What [`Kernels::vector_scores`] computes for one row, with `f64` sums.
 pub fn vector_row_score(row: &[f32], query: &[f64], similarity: VectorSimilarity) -> f64 {
     match similarity {
@@ -939,6 +956,14 @@ pub trait Kernels: Send + Sync {
     fn label_propagation_step(&self, graph: &UndirectedGraph, classes: &[Vec<u32>], labels: &mut [u32], seed: u64)
     -> usize;
 
+    /// One iteration of speaker–listener label propagation over `graph` at the iteration
+    /// `memory` is at (`memory.size() - 1`): every node speaks a label drawn from its
+    /// memory ([`spoken_label`](crate::sllpa::spoken_label)), then each hears the label its
+    /// neighbours' weight votes for most ([`heard_label`](crate::sllpa::heard_label)).
+    /// Returns the heard labels. Every node draws from a stream of its own and reads
+    /// `memory` as given, so the order of nodes does not matter.
+    fn sllpa_listen(&self, graph: &UndirectedGraph, memory: &LabelMemory, seed: u64) -> Vec<u32>;
+
     /// One level of Louvain's local moving over `graph`, updating `community` (per node,
     /// a node index standing for its community) in place.
     ///
@@ -1008,6 +1033,20 @@ pub trait Kernels: Send + Sync {
     /// their cut. The default runs on the calling thread with `f64` sums.
     fn vector_scores(&self, rows: &VectorRows, query: &[f64], similarity: VectorSimilarity) -> VectorScores {
         VectorScores { values: vector_scores_cpu(rows, query, similarity, 0..rows.len()), f32_terms: 0 }
+    }
+
+    /// [`Kernels::vector_scores`] of every row against each of rows `queries` as the query
+    /// (for cosine, rows of unit length), query by query: `queries.len()` times
+    /// `rows.len()` values, within the same bound. `None` where the kernels have no faster
+    /// way than one [`Kernels::vector_scores`] per query; the default.
+    fn vector_scores_of_rows(
+        &self,
+        rows: &VectorRows,
+        queries: Range<usize>,
+        similarity: VectorSimilarity,
+    ) -> Option<VectorPairScores> {
+        let _ = (rows, queries, similarity);
+        None
     }
 
     /// One k-means assignment: for each of `vectors` (`d` each), the nearest of
@@ -1684,6 +1723,16 @@ impl Kernels for CpuKernels {
             }
         }
         changed
+    }
+
+    fn sllpa_listen(&self, graph: &UndirectedGraph, memory: &LabelMemory, seed: u64) -> Vec<u32> {
+        let n = graph.node_count();
+        let spoken = self.split(n, |r| r.map(|v| crate::sllpa::spoken_label(memory, v as u32, seed)).collect::<Vec<u32>>()).concat();
+        let parts = self.split_by_work(n, |v| graph.neighbors(v as u32).len(), |r| {
+            let mut votes = Vec::new();
+            r.map(|v| crate::sllpa::heard_label(graph, memory, &spoken, v as u32, seed, &mut votes)).collect::<Vec<u32>>()
+        });
+        parts.concat()
     }
 
     fn louvain_local_moving(

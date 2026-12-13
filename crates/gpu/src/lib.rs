@@ -25,9 +25,9 @@
 //!   CPU's peeling runs instead.
 //! * On [`CpuKernels`]: expand, filter, select, aggregates and Top-N (one pass over host
 //!   data, where the copy would cost as much as the pass), [`Kernels::scc`],
-//!   [`Kernels::aggregate_communities`], [`Kernels::leiden_refinement`], kernels below [`WgpuKernels::with_min_work`]
-//!   relationships (entries of an undirected view, values of k-means vectors), and anything
-//!   the device cannot hold.
+//!   [`Kernels::aggregate_communities`], [`Kernels::leiden_refinement`], [`Kernels::sllpa_listen`], kernels below
+//!   [`WgpuKernels::with_min_work`] relationships (entries of an undirected view, values of
+//!   k-means vectors), and anything the device cannot hold.
 //! * A device error (out of memory, lost device) turns the backend off; everything runs on
 //!   the CPU from then on.
 //! * The CSR adjacency is copied to the GPU once per export ([`Csr::id`]), one layout (type
@@ -43,8 +43,8 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use graphbuff_core::{
     Aggregates, CmpOp, Column, CpuKernels, Csr, Direction, Error, ExpandBatch, Hop, KMeansMetric, Kernels,
-    LeidenSettings, LocalMoving, LouvainSettings, Mask, Proposal, Refinement, Result, UndirectedGraph, Value,
-    VectorRows, VectorScores, VectorSimilarity, hop_degree,
+    LabelMemory, LeidenSettings, LocalMoving, LouvainSettings, Mask, Proposal, Refinement, Result, UndirectedGraph,
+    Value, VectorPairScores, VectorRows, VectorScores, VectorSimilarity, hop_degree,
     kernels::tie_key,
     layouts,
     louvain::{gain_factor, local_moving_with, propose},
@@ -130,6 +130,7 @@ struct Gpu {
     page_rank: Option<wgpu::ComputePipeline>,
     vectors: wgpu::ComputePipeline,
     vector_patch: wgpu::ComputePipeline,
+    vector_pairs: wgpu::ComputePipeline,
     k1_init: wgpu::ComputePipeline,
     k1_color: wgpu::ComputePipeline,
     k1_release: wgpu::ComputePipeline,
@@ -405,6 +406,20 @@ impl Kernels for WgpuKernels {
         self.cpu.vector_scores(rows, query, similarity)
     }
 
+    fn vector_scores_of_rows(
+        &self,
+        rows: &VectorRows,
+        queries: Range<usize>,
+        similarity: VectorSimilarity,
+    ) -> Option<VectorPairScores> {
+        let in_range = (2.0 * rows.max_norm()).powi(2) < 1e30;
+        if !in_range || !self.on_gpu(rows.data().len()) {
+            return None;
+        }
+        let values = self.ran(self.gpu.vector_pairs(rows, queries, similarity))?;
+        Some(VectorPairScores { values, f32_terms: rows.dims().max(1) as u32 })
+    }
+
     fn triangles(&self, csr: &Csr, types: &[u32]) -> Vec<u64> {
         if self.on_gpu(pull_work(csr, Direction::Outgoing, types)) {
             let (offsets, targets) = self.cpu.oriented_neighbours(csr, types);
@@ -451,6 +466,10 @@ impl Kernels for WgpuKernels {
             return r;
         }
         self.cpu.label_propagation_step(graph, classes, labels, seed)
+    }
+
+    fn sllpa_listen(&self, graph: &UndirectedGraph, memory: &LabelMemory, seed: u64) -> Vec<u32> {
+        self.cpu.sllpa_listen(graph, memory, seed)
     }
 
     fn louvain_local_moving(
@@ -996,6 +1015,7 @@ impl Gpu {
             page_rank: f64.then(|| pipeline(shaders::page_rank(), "main")),
             vectors: pipeline(shaders::vectors(), "main"),
             vector_patch: pipeline(shaders::vector_patch(), "main"),
+            vector_pairs: pipeline(shaders::vector_pairs(), "main"),
             k1_init: pipeline(shaders::k1_coloring(), "init"),
             k1_color: pipeline(shaders::k1_coloring(), "color_round"),
             k1_release: pipeline(shaders::k1_coloring(), "release"),
@@ -1335,6 +1355,34 @@ impl Gpu {
         drop(read);
         self.recycle([query_buf, out]);
         Some(values.into_iter().map(f64::from).collect())
+    }
+
+    /// The scores of every row of `rows` against each of rows `queries` as the query, in
+    /// `f32` (see the shader), query by query.
+    fn vector_pairs(&self, rows: &VectorRows, queries: Range<usize>, similarity: VectorSimilarity) -> Option<Vec<f32>> {
+        let n = rows.len();
+        let count = queries.len() * n;
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        if count > u32::MAX as usize || count as u64 * 4 > self.max_binding {
+            return None;
+        }
+        let device_rows = self.vector_rows(rows)?;
+        let out = self.zeroed("vector pair scores", count as u64 * 4)?;
+        let slot = match similarity {
+            VectorSimilarity::Cosine => 0,
+            VectorSimilarity::Euclidean => 1,
+        };
+        let params = self.params_raw([count as u32, rows.dims() as u32, n as u32, slot]);
+        let slice = self.params_raw([queries.start as u32, 0, 0, 0]);
+        let mut enc = self.encoder();
+        self.dispatch_bound(&mut enc, &self.vector_pairs, &params, &[(1, &device_rows), (2, &out), (3, &slice)], count as u32);
+        let read = self.finish(enc, &[(&out, count as u64 * 4)])?;
+        let values: Vec<f32> = read[0].get();
+        drop(read);
+        self.recycle([out]);
+        Some(values)
     }
 
     fn fail(&self, m: &str) {

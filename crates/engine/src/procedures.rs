@@ -10,7 +10,8 @@
 //! * Procedures only read unless their signature says [`ProcedureMode::Write`].
 //! * Writing procedures change the graph through the context:
 //!   [`ProcedureContext::set_property`], [`add_label`](ProcedureContext::add_label),
-//!   [`remove_label`](ProcedureContext::remove_label).
+//!   [`remove_label`](ProcedureContext::remove_label),
+//!   [`create_relationship`](ProcedureContext::create_relationship).
 //! * A query calling one is a writing query: it runs as a write and needs write access.
 //! * Changes are applied in order when the call returns, so the next input row's call sees
 //!   them; the call itself does not.
@@ -27,10 +28,13 @@
 //! * graph algorithms: `algo.pageRank`, `algo.wcc`, `algo.scc`, `algo.triangleCount`,
 //!   `algo.localClusteringCoefficient`, `algo.k1coloring`, `algo.kcore`, `algo.bfs`;
 //! * community detection: `algo.labelPropagation`, `algo.louvain`, `algo.leiden`;
-//! * clustering of node vectors: `algo.kmeans`;
+//!   overlapping: `algo.sllpa`;
+//! * node vectors: `algo.kmeans` (clusters), `algo.hdbscan` (density-based clusters),
+//!   `algo.knn` (a k-nearest-neighbour graph);
 //! * community quality: `algo.modularity`, `algo.conductance`;
 //! * the `.stats` and writing `.write` forms of every graph algorithm above but `algo.bfs`
-//!   and the community quality ones, such as `algo.wcc.stats` and `algo.wcc.write`.
+//!   and the community quality ones, such as `algo.wcc.stats` and `algo.wcc.write`;
+//!   `algo.knn.write` creates relationships, the others set node properties.
 //!
 //! ## Graph algorithms
 //!
@@ -43,6 +47,7 @@
 //!   * `relationshipTypes`: a type or a list; default all;
 //!   * `orientation`: `'NATURAL'`, `'REVERSE'` or `'UNDIRECTED'`;
 //!   * `maxIterations`, `dampingFactor`, `tolerance` (PageRank), `consecutiveIds` (WCC, SCC),
+//!     `seedProperty` (WCC),
 //!     `randomSeed` (colouring), `maxDepth` (BFS), `communityProperty` and
 //!     `relationshipWeightProperty` (modularity, conductance), or
 //!     `relationshipWeightProperty`, `seedProperty`, `maxIterations`, `consecutiveIds` and
@@ -75,15 +80,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+mod hdbscan;
 mod kmeans;
+mod knn;
 mod modes;
+mod node_vectors;
 
 use modes::{NodeAlgorithm, NodeOutput};
 
 use graphbuff_core::{
     Bits, Column, CommunityWeights, CpuKernels, Csr, Direction, Error, GraphStore, Kernels, LeidenSettings, Levels,
-    LouvainSettings, NodeId, Num, RelWeights, Result, UndirectedGraph, Value, color_classes, label_mask, leiden,
-    louvain,
+    LouvainSettings, NodeId, Num, RelWeights, Result, SllpaSettings, UndirectedGraph, Value, color_classes, label_mask,
+    leiden, louvain, sllpa,
 };
 
 /// The rows a procedure returns: one value per output field, in signature order.
@@ -334,6 +342,8 @@ pub(crate) enum ProcedureWrite {
     /// Sets (or with `Null` removes) a property of a node or relationship.
     Property { target: Value, key: String, value: Value },
     Label { node: NodeId, label: String, add: bool },
+    /// Creates a relationship.
+    Relationship { start: NodeId, end: NodeId, rel_type: String, props: BTreeMap<String, Value> },
 }
 
 impl<'a> ProcedureContext<'a> {
@@ -362,6 +372,16 @@ impl<'a> ProcedureContext<'a> {
     /// when the call returns.
     pub fn remove_label(&self, node: NodeId, label: &str) -> Result<()> {
         self.write(ProcedureWrite::Label { node, label: label.to_string(), add: false })
+    }
+
+    /// Creates a relationship of type `rel_type` (not empty) from `start` to `end` with
+    /// properties `props`, as `CREATE` does. Only for [`ProcedureMode::Write`] procedures;
+    /// done when the call returns.
+    pub fn create_relationship(&self, start: NodeId, end: NodeId, rel_type: &str, props: BTreeMap<String, Value>) -> Result<()> {
+        if rel_type.is_empty() {
+            return Err(Error::Semantic("a relationship type must not be empty".into()));
+        }
+        self.write(ProcedureWrite::Relationship { start, end, rel_type: rel_type.to_string(), props })
     }
 
     fn write(&self, change: ProcedureWrite) -> Result<()> {
@@ -821,13 +841,90 @@ fn community_summary(ids: &[i64], before: Vec<Value>, after: Vec<Value>) -> Vec<
 }
 
 fn algo_wcc(ctx: &ProcedureContext<'_>, config: &Value) -> Result<NodeOutput> {
-    let cfg = AlgoConfig::parse("algo.wcc", config, &[("consecutiveIds", ProcedureType::Boolean, Value::Bool(false))])?;
+    const NAME: &str = "algo.wcc";
+    let cfg = AlgoConfig::parse(
+        NAME,
+        config,
+        &[
+            ("seedProperty", ProcedureType::String, Value::Null),
+            ("consecutiveIds", ProcedureType::Boolean, Value::Bool(false)),
+        ],
+    )?;
+    let (seed, consecutive) = (cfg.get("seedProperty").as_str(), cfg.flag("consecutiveIds"));
+    if seed.is_some() && consecutive {
+        return Err(Error::Semantic(format!("{NAME}: `consecutiveIds` cannot be combined with `seedProperty`")));
+    }
     let csr = ctx.subgraph(&cfg.labels)?;
     ctx.check_interrupt()?;
     let comp = ctx.kernels().wcc(&csr, &csr.type_ids(&cfg.types));
     ctx.check_interrupt()?;
-    let ids = community_ids(&csr, &comp, cfg.flag("consecutiveIds"));
+    let ids = match seed {
+        Some(key) => {
+            let seeds = node_groups(ctx, NAME, "seed", &csr, key)?;
+            ctx.check_interrupt()?;
+            seeded_component_ids(NAME, &csr, &comp, &seeds)?
+        }
+        None => community_ids(&csr, &comp, consecutive),
+    };
     Ok(components(&csr, ids, Vec::new()))
+}
+
+/// Per node index of `csr`, the id of its component under `seeds` (per node index, from
+/// [`node_groups`]); `comp` gives each node's component as a node index.
+///
+/// * Components that share a seed are one component, with the smallest seed in it as id.
+/// * A component without a seed has id `s + 1 + v`: `s` the largest seed (-1 if none),
+///   `v` its smallest node id.
+/// * An id above `i64::MAX` fails the call (`name` names it).
+fn seeded_component_ids(name: &str, csr: &Csr, comp: &[u32], seeds: &[Option<u64>]) -> Result<Vec<i64>> {
+    fn root(parent: &mut [u32], mut c: u32) -> u32 {
+        while parent[c as usize] != c {
+            let up = parent[parent[c as usize] as usize];
+            parent[c as usize] = up;
+            c = up;
+        }
+        c
+    }
+    // Join the components that share a seed; the smaller index stays the root.
+    let mut parent: Vec<u32> = (0..comp.len() as u32).collect();
+    let mut first: HashMap<u64, u32> = HashMap::new();
+    for (i, seed) in seeds.iter().enumerate() {
+        if let Some(seed) = *seed {
+            let other = *first.entry(seed).or_insert(comp[i]);
+            let (a, b) = (root(&mut parent, comp[i]), root(&mut parent, other));
+            parent[a.max(b) as usize] = a.min(b);
+        }
+    }
+    let roots: Vec<u32> = comp.iter().map(|&c| root(&mut parent, c)).collect();
+    // Per root, the smallest seed of its nodes.
+    let mut smallest: Vec<Option<u64>> = vec![None; comp.len()];
+    for (i, seed) in seeds.iter().enumerate() {
+        if let Some(seed) = *seed {
+            let s = &mut smallest[roots[i] as usize];
+            *s = Some(s.map_or(seed, |s| s.min(seed)));
+        }
+    }
+    let base = seeds.iter().flatten().max().map_or(0, |&s| u128::from(s) + 1);
+    // In index order, so the first node seen of a component is its smallest.
+    let mut id: Vec<Option<i64>> = vec![None; comp.len()];
+    roots
+        .iter()
+        .enumerate()
+        .map(|(i, &r)| {
+            if let Some(id) = id[r as usize] {
+                return Ok(id);
+            }
+            let wide = smallest[r as usize].map_or_else(|| base + u128::from(csr.node_id(i as u32).0), u128::from);
+            let new = i64::try_from(wide).map_err(|_| {
+                Error::Semantic(format!(
+                    "{name}: a component without a seed would get id {wide} (the largest seed + 1 + its \
+                     smallest node id), which is too large"
+                ))
+            })?;
+            id[r as usize] = Some(new);
+            Ok(new)
+        })
+        .collect()
 }
 
 fn algo_scc(ctx: &ProcedureContext<'_>, config: &Value) -> Result<NodeOutput> {
@@ -1016,6 +1113,87 @@ fn algo_label_propagation(ctx: &ProcedureContext<'_>, config: &Value) -> Result<
     }
     let ids = community_ids(&csr, &labels, cfg.flag("consecutiveIds"));
     Ok(components(&csr, ids, vec![Value::Int(ran), Value::Bool(converged)]))
+}
+
+fn algo_sllpa(ctx: &ProcedureContext<'_>, config: &Value) -> Result<NodeOutput> {
+    const NAME: &str = "algo.sllpa";
+    let cfg = AlgoConfig::parse(
+        NAME,
+        config,
+        &[
+            ("relationshipWeightProperty", ProcedureType::String, Value::Null),
+            ("maxIterations", ProcedureType::Integer, Value::Int(20)),
+            ("minAssociationStrength", ProcedureType::Float, Value::Float(0.2)),
+            ("randomSeed", ProcedureType::Integer, Value::Int(0)),
+            ("consecutiveIds", ProcedureType::Boolean, Value::Bool(false)),
+        ],
+    )?;
+    let iterations = cfg.int("maxIterations");
+    if !(1..=1_000_000).contains(&iterations) {
+        return Err(Error::Semantic(format!("{NAME}: `maxIterations` must be from 1 to 1000000, not {iterations}")));
+    }
+    let strength = cfg.float("minAssociationStrength");
+    if !(0.0..=1.0).contains(&strength) {
+        return Err(Error::Semantic(format!("{NAME}: `minAssociationStrength` must be from 0 to 1, not {strength}")));
+    }
+    // Any integer is a seed: a negative one stands for its two's-complement bits.
+    let settings = SllpaSettings {
+        max_iterations: iterations as u32,
+        min_association_strength: strength,
+        random_seed: cfg.int("randomSeed") as u64,
+    };
+    let csr = ctx.subgraph(&cfg.labels)?;
+    ctx.check_interrupt()?;
+    let view = weighted_view(ctx, NAME, &cfg, &csr)?;
+    ctx.check_interrupt()?;
+    let kept = sllpa(&*ctx.kernels(), &view, &settings, &|| ctx.check_interrupt())?;
+    let ids = overlapping_ids(&csr, &kept, cfg.flag("consecutiveIds"));
+    let rows = per_node(&csr, |i| Value::list(ids[i].iter().map(|&c| Value::Int(c)).collect()));
+    Ok(NodeOutput::new(rows, move || {
+        let overlapping = ids.iter().filter(|c| c.len() > 1).count() as i64;
+        let memberships: Vec<i64> = ids.into_iter().flatten().collect();
+        community_summary(&memberships, vec![Value::Int(iterations)], vec![Value::Int(overlapping)])
+    }))
+}
+
+/// Per node index of `csr`, ascending, the ids of the overlapping communities it is in.
+///
+/// * `labels`: per node index, the labels it keeps. A label is the index of the node it
+///   started at.
+/// * A community is the nodes keeping a label; labels kept by the same nodes are one.
+/// * Its id is the node id its label started at (the smallest such label's), or with
+///   `consecutive` 0, 1, 2, … in that order.
+fn overlapping_ids(csr: &Csr, labels: &[Vec<u32>], consecutive: bool) -> Vec<Vec<i64>> {
+    let mut members: Vec<Vec<u32>> = vec![Vec::new(); labels.len()];
+    for (i, kept) in labels.iter().enumerate() {
+        for &l in kept {
+            members[l as usize].push(i as u32);
+        }
+    }
+    // In label order, so the first label seen with a set of members is the smallest.
+    let mut first: HashMap<&[u32], i64> = HashMap::new();
+    let mut seen = 0;
+    let id: Vec<Option<i64>> = members
+        .iter()
+        .enumerate()
+        .map(|(l, m)| {
+            (!m.is_empty()).then(|| {
+                *first.entry(&m[..]).or_insert_with(|| {
+                    seen += 1;
+                    if consecutive { seen - 1 } else { csr.node_id(l as u32).0 as i64 }
+                })
+            })
+        })
+        .collect();
+    labels
+        .iter()
+        .map(|kept| {
+            let mut ids: Vec<i64> = kept.iter().filter_map(|&l| id[l as usize]).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        })
+        .collect()
 }
 
 /// Per node index of `csr`, the node index standing for its starting community: its own,
@@ -1452,8 +1630,10 @@ fn register_builtins(p: &mut Procedures) {
             summary: &["componentCount", "componentDistribution"],
             writes: "its componentId",
             description: "Weakly connected components: per node, the id of the smallest node in its component, \
-                or with consecutiveIds 0, 1, 2, … in that order. Config: nodeLabels, relationshipTypes, \
-                consecutiveIds (false).",
+                or with consecutiveIds 0, 1, 2, … in that order. With seedProperty, a component takes the \
+                smallest integer seed of its nodes, and one without a seed the largest seed + 1 + its smallest \
+                node id. Config: nodeLabels, relationshipTypes, seedProperty, consecutiveIds (false; not with \
+                seedProperty).",
             run: algo_wcc,
         },
     );
@@ -1542,6 +1722,25 @@ fn register_builtins(p: &mut Procedures) {
     modes::register(
         p,
         NodeAlgorithm {
+            name: "algo.sllpa",
+            columns: &["communityIds"],
+            summary: &["communityCount", "ranIterations", "overlappingNodeCount", "communityDistribution"],
+            writes: "the list of its communityIds",
+            description: "Overlapping communities by speaker-listener label propagation, as an undirected weighted \
+                graph: every node remembers its own label; in each iteration every neighbour speaks a label \
+                drawn from its memory, and the node remembers the label heard with the most relationship \
+                weight (a tie drawn); draws come from randomSeed, per node and iteration. A node keeps the \
+                labels of at least minAssociationStrength of its memory (at least its most frequent one). \
+                communityIds: per community, the id of the node its label started at, or with \
+                consecutiveIds 0, 1, 2, … in that order; ascending. Config: nodeLabels, relationshipTypes, \
+                relationshipWeightProperty, maxIterations (20), minAssociationStrength (0.2), randomSeed \
+                (0), consecutiveIds (false).",
+            run: algo_sllpa,
+        },
+    );
+    modes::register(
+        p,
+        NodeAlgorithm {
             name: "algo.louvain",
             columns: &["communityId", "intermediateCommunityIds"],
             summary: &["communityCount", "ranLevels", "modularity", "modularities", "didConverge", "communityDistribution"],
@@ -1596,6 +1795,24 @@ fn register_builtins(p: &mut Procedures) {
             run: kmeans::algo_kmeans,
         },
     );
+    modes::register(
+        p,
+        NodeAlgorithm {
+            name: "algo.hdbscan",
+            columns: &["label"],
+            summary: &["nodeCount", "numberOfClusters", "numberOfNoisePoints", "clusterDistribution"],
+            writes: "its label",
+            description: "HDBSCAN clusters of the nodes' vectors in nodeProperty (required; lists of numbers of one \
+                dimension): core distances to the samples-th nearest other node, a minimum spanning tree of the \
+                mutual-reachability distances, its single-linkage hierarchy condensed to clusters of at least \
+                minClusterSize nodes, and the clusters of most stability (excess of mass). label: the smallest \
+                node id in the cluster, or with consecutiveIds 0, 1, 2, … in that order; -1 for noise. \
+                Distance: Euclidean, or 1 - cosine. Config: nodeLabels, nodeProperty, minClusterSize (5), \
+                samples (10), similarity ('EUCLIDEAN' or 'COSINE'), consecutiveIds (false).",
+            run: hdbscan::algo_hdbscan,
+        },
+    );
+    knn::register(p);
 }
 
 #[cfg(test)]

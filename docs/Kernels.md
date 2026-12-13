@@ -67,22 +67,26 @@ the call; a null value counts as left out.
 | Procedure | Yields | Settings |
 |---|---|---|
 | `algo.pageRank(config)` | `node, score` | `maxIterations` (20), `dampingFactor` (0.85), `tolerance` (1e-7); Neo4j GDS formula |
-| `algo.wcc(config)` | `node, componentId` | weakly connected components; the id of the smallest node in each, or with `consecutiveIds` (false) 0, 1, 2, … in that order |
+| `algo.wcc(config)` | `node, componentId` | weakly connected components; the id of the smallest node in each, or with `consecutiveIds` (false) 0, 1, 2, … in that order; `seedProperty` (none), below |
 | `algo.scc(config)` | `node, componentId` | strongly connected components; ids as `algo.wcc`, `consecutiveIds` (false); `orientation`, below |
 | `algo.triangleCount(config)` | `node, triangleCount` | as an undirected simple graph |
 | `algo.localClusteringCoefficient(config)` | `node, localClusteringCoefficient` | `2T / (d(d-1))` as an undirected simple graph; 0 where `d < 2`, below |
 | `algo.k1coloring(config)` | `node, color` | distance-1 colouring as an undirected simple graph: colours 0, 1, 2, … that no two neighbours share; `randomSeed` (0), below |
 | `algo.kcore(config)` | `node, coreValue` | core value as an undirected simple graph: the largest `k` with the node in the k-core, below |
 | `algo.labelPropagation(config)` | `node, communityId` | label propagation communities as an undirected weighted graph; `relationshipWeightProperty` (none: weight 1), `seedProperty` (none), `maxIterations` (10), `randomSeed` (0), `consecutiveIds` (false), below |
+| `algo.sllpa(config)` | `node, communityIds` | overlapping communities by speaker–listener label propagation as an undirected weighted graph; `relationshipWeightProperty` (none: weight 1), `maxIterations` (20), `minAssociationStrength` (0.2), `randomSeed` (0), `consecutiveIds` (false), below |
 | `algo.louvain(config)` | `node, communityId, intermediateCommunityIds` | Louvain communities as an undirected weighted graph; `relationshipWeightProperty` (none: weight 1), `seedProperty` (none), `maxLevels` (10), `maxIterations` (10), `tolerance` (0.0001), `gamma` (1.0), `includeIntermediateCommunities` (false), `consecutiveIds` (false), below |
 | `algo.leiden(config)` | `node, communityId, intermediateCommunityIds` | Leiden communities, each connected, as an undirected weighted graph; the settings of `algo.louvain` with `theta` (0.01) and `randomSeed` (0), below |
 | `algo.kmeans(config)` | `node, communityId, distanceFromCentroid, silhouette` | k-means clusters of a vector property; `nodeProperty` (required), `k` (10), `maxIterations` (10), `deltaThreshold` (0.05), `numberOfRestarts` (1), `initialSampler` (`'uniform'`), `seedCentroids` (none), `similarity` (`'EUCLIDEAN'`), `computeSilhouette` (false), `randomSeed` (0), `consecutiveIds` (false); no relationships, below |
+| `algo.hdbscan(config)` | `node, label` | density-based clusters of a vector property, -1 for noise; `nodeProperty` (required), `minClusterSize` (5), `samples` (10), `similarity` (`'EUCLIDEAN'`), `consecutiveIds` (false); no relationships, below |
+| `algo.knn(config)` | `node1, node2, similarity` | the exact k-nearest-neighbour graph of a vector property; `nodeProperty` (required), `topK` (10), `similarityCutoff` (0), `similarity` (`'COSINE'`); no relationships, below |
 | `algo.modularity(config)` | `communityId, modularity` | each community's share of the modularity of the communities in `communityProperty` (required); `relationshipWeightProperty` (none: weight 1), below |
 | `algo.conductance(config)` | `community, conductance` | each community's conductance; `communityProperty` (required), `relationshipWeightProperty` (none: weight 1), below |
 | `algo.bfs(sourceNode, config)` | `node, depth` | from a node or a list (those outside `nodeLabels` left out); `maxDepth` (-1 = none); nearest first |
 
 Every algorithm but `algo.bfs`, `algo.modularity` and `algo.conductance` also has a
 `.stats` and a `.write` form ([Stats and write forms](#stats-and-write-forms)).
+`algo.knn.write` creates relationships; the others set a node property.
 
 Every `algo.*` procedure returns the same result on any number of CPU threads, and the
 same on the GPU backend as on the CPU (PageRank scores bit for bit). A component is
@@ -96,6 +100,38 @@ then those with a higher draw from a generator seeded with `randomSeed` (any int
 draw per node in id order), then those with a smaller id. The same graph and seed give the
 same colouring; another seed can give another one. A node without neighbours has colour 0.
 It runs on the GPU with the GPU backend ([GPU kernels](#gpu-kernels)).
+
+`algo.wcc` with `seedProperty` keeps component ids from an earlier run, as Neo4j GDS's
+`gds.wcc` does:
+
+* Seeds: the property's value at each node. An integer from 0 up is a seed; a negative
+  integer, `null` or no value is none. Any other value fails the call, naming the node and
+  the property.
+* Seeded components: nodes with the same seed are in one component, even when no
+  relationship joins them. A component holding seeds has the smallest of them as its id.
+  So when a relationship joins two seeded components, both take the smaller seed.
+* Components without a seed: id `s + 1 + v`, where `s` is the largest seed among the nodes
+  the call covers and `v` the component's smallest node id. Ids stay above every seed and
+  do not depend on other unseeded components. An id beyond the integer range fails the
+  call.
+* No seed at all (the property is missing everywhere): the ids are those without
+  `seedProperty`.
+* `consecutiveIds: true` cannot be combined with `seedProperty`; the call fails.
+* The components come from the same kernel as without seeds, on the GPU too; the seeds are
+  applied on the CPU afterwards, in node-id order, so the ids are the same on every
+  backend and any number of threads.
+
+Writing the ids back and seeding the next run with them keeps them stable: after adding
+nodes or relationships, each old component keeps its id, a component that joined others
+takes the smallest of their ids, and a new one gets an id above all of them. A component
+that a delete split keeps its id on both sides; a run without `seedProperty` separates
+them.
+
+```cypher
+CALL algo.wcc.write({writeProperty: 'component'});
+// … later, after changes:
+CALL algo.wcc.write({seedProperty: 'component', writeProperty: 'component'});
+```
 
 `algo.scc` yields each node's strongly connected component:
 
@@ -175,6 +211,59 @@ It runs on the GPU with the GPU backend ([GPU kernels](#gpu-kernels)).
   `nodeId`. Unlike GDS: the update order is fixed rather than set by GDS's threads, so the
   result is the same on every run; a seed value is not kept as the community id; and
   `nodeWeightProperty` and `minCommunitySize` are not taken.
+
+`algo.sllpa` finds overlapping communities by speaker–listener label propagation (SLPA,
+Xie, Szymanski and Liu, 2011), deterministically for a given `randomSeed`. A node can be
+in several communities:
+
+* The graph is undirected and weighted as for `algo.labelPropagation`: `orientation` is
+  accepted and ignored, parallel relationships and the two directions between a pair add
+  up, and `relationshipWeightProperty` gives the weights (1 where missing or `null`).
+  Self-loops and pairs of weight 0 do not vote.
+* Memory: every node starts remembering its own label once. Each iteration adds one label
+  to every node's memory, so after `maxIterations` (default 20; 1 to 1,000,000) each
+  holds `maxIterations + 1` labels, counted with repeats.
+* An iteration:
+  * Speaking: every node draws one label from its memory, each with probability count /
+    size, and sends it to all its neighbours.
+  * Listening: every node takes the label with the largest summed weight among the labels
+    its neighbours sent, and adds it to its memory. A tie is drawn among the tied labels.
+    A node without votes adds the label it spoke.
+  * Every node reads the memories as they were before the iteration.
+* Randomness comes only from SplitMix64. In iteration `t` (from 0), node `v` draws from
+  `SplitMix64::new(seed).stream(t).stream(v)`, where `stream(k)` is a generator seeded
+  with the number the parent would give after `k` others. Its first number picks the
+  label it speaks (the label at which the counts, added by label, pass the number modulo
+  the memory's size); its second breaks a tie (modulo the number of tied labels, counted
+  by label). `v` is the position in node-id order among the nodes the call covers, and
+  `seed` is `randomSeed` (any integer; a negative one stands for its two's-complement
+  bits). Every node has its own stream, so the result does not depend on the order of
+  nodes or the number of threads.
+* After the last iteration a node keeps each label whose share of its memory (count /
+  size) is at least `minAssociationStrength` (default 0.2, from 0 to 1). A node with no
+  such label keeps its most frequent one, the smallest on a tie, so every node is in at
+  least one community. At strength `s` a node is in at most `1 / s` communities; at 1, in
+  exactly one.
+* Communities: the nodes keeping a label form a community; labels kept by exactly the same
+  nodes are one community. A community's id is the id of the node its label started at
+  (for merged labels, the smallest of those). That node need not be a member. The rule
+  of `algo.wcc` does not carry over: overlapping communities can share their smallest
+  node, but never their starting node. With `consecutiveIds: true` the ids are 0, 1,
+  2, … in the order of those node ids.
+* `communityIds` lists a node's community ids, ascending.
+* One kernel call per iteration (`Kernels::sllpa_listen`), on the CPU with the GPU backend
+  too; the call can be cancelled or time out between iterations.
+* How a node splits its memory between two groups depends on how uniform each group's
+  memories became, so a node shared by two dense groups can end up on one side for some
+  seeds. In two 8-cliques sharing a node, with `maxIterations: 100` and
+  `minAssociationStrength: 0.1`, the shared node keeps both cliques' labels for 34 of the
+  seeds 0 to 39. More iterations make memories more uniform; a lower strength keeps weaker
+  memberships, and some noise from the first iterations.
+* Names and columns follow Neo4j GDS's `gds.sllpa.stream`, with `node` for `nodeId` and
+  `communityIds` as a column of its own rather than in a `values` map. Unlike GDS:
+  `maxIterations` has a default; the draws come from per-node streams of `randomSeed`, so
+  the result is the same on every run and on any number of threads; and relationship
+  weights are taken.
 
 `algo.louvain` finds communities by the Louvain method, deterministically:
 
@@ -345,6 +434,108 @@ CALL algo.kmeans({nodeLabels: 'Doc', nodeProperty: 'embedding', k: 20, similarit
 YIELD node, communityId SET node.topic = communityId
 ```
 
+`algo.knn` yields the exact k-nearest-neighbour graph of the vectors in property
+`nodeProperty`: for each node, the `topK` other nodes most similar to it. It reads no
+relationships: `relationshipTypes` and `orientation` are unknown settings.
+
+* Vectors: as for `algo.kmeans`, from the property or a vector index that keeps them,
+  with the same checks and errors. Vectors are rounded to 32-bit floats; with
+  `'COSINE'` they are first scaled to unit length.
+* `similarity`: `'COSINE'` (the default) or `'EUCLIDEAN'`, in any case. The similarity is
+  that of the vector indexes and `vector.similarity.*`, from 0 to 1, higher meaning
+  nearer: `(1 + cos) / 2` for cosine, `1 / (1 + d²)` for Euclidean. The dot product or the
+  squared distance of the two 32-bit vectors is summed in 64-bit floats in dimension
+  order, so a pair has the same similarity both ways, bit for bit.
+* `topK`, at least 1, is the number of neighbours per node. A node never has itself as a
+  neighbour; with `topK` at or above the number of other nodes, every other node is one.
+* `similarityCutoff`, from 0 to 1, leaves out neighbours of lower similarity; equal is
+  kept. A node can have fewer than `topK` neighbours, or none.
+* The result is exact: every pair of nodes is scored, `n²` scores of `d` dimensions on
+  every core; the call can be cancelled or time out between batches of nodes.
+* Rows come by `node1` in node-id order, then by similarity, highest first, the smaller
+  `node2` id first on a tie. Equal similarities are equal bit for bit, so the result is
+  the same on any number of threads.
+* With the GPU backend, the GPU scores the pairs and the CPU scores again those that
+  could be among a node's neighbours within the GPU scores' error bound, so the result is
+  the CPU's, bit for bit ([GPU kernels](#gpu-kernels)).
+* `algo.knn.write` creates one relationship of type `writeRelationshipType` per row, from
+  `node1` to `node2`, with the similarity in property `writeProperty`
+  ([Stats and write forms](#stats-and-write-forms)). Two nodes that are each other's
+  neighbours get a relationship each way.
+* Names and columns follow Neo4j GDS's `gds.knn.stream`, with `node1` and `node2`. Unlike
+  GDS: the result is exact rather than from NN-descent, so `sampleRate`,
+  `deltaThreshold`, `maxIterations`, `randomJoins`, `initialSampler` and `randomSeed` are
+  not taken; one vector property is compared (`nodeProperty`, not `nodeProperties`);
+  `similarity` is taken in place of a per-property metric, and the similarities are
+  those of the vector indexes.
+
+In Rust, `graphbuff_ann::knn::top_k` computes the neighbours of `VectorRows` with any
+kernels.
+
+```cypher
+CALL algo.knn({nodeLabels: 'Doc', nodeProperty: 'embedding', topK: 5, similarityCutoff: 0.8})
+YIELD node1, node2, similarity
+RETURN node1.title, node2.title, similarity
+```
+
+`algo.hdbscan` clusters the nodes by the density of the vectors in property
+`nodeProperty`, with HDBSCAN; nodes in no dense region are noise. It reads no
+relationships: `relationshipTypes` and `orientation` are unknown settings.
+
+* Vectors: as for `algo.kmeans`, from the property or a vector index that keeps them,
+  with the same checks and errors.
+* `similarity`: `'EUCLIDEAN'` (the default) or `'COSINE'`, in any case. The distance is
+  Euclidean, or `1 - cos` (from 0 to 2) between the unit vectors. The squared distance or
+  the dot product of the two 32-bit vectors is summed in 64-bit floats in dimension
+  order, so a pair has the same distance both ways, bit for bit.
+* Steps:
+  1. Core distance: the distance to the `samples`-th nearest other node (the node itself
+     not counted), or to the farthest with fewer other nodes. The neighbours are those of
+     `algo.knn` (`graphbuff_ann::knn::top_k`; equal similarities by node id), and the
+     distance to each is computed again from the vectors rather than from the similarity.
+  2. Mutual-reachability distance of two nodes: the largest of their core distances and
+     their distance. A minimum spanning tree of it, by Prim from the first node: each step
+     adds the nearest node outside the tree, the smallest node id on a tie.
+  3. The single-linkage hierarchy of the tree's edges, the edges of one distance merged at
+     once. It depends only on which nodes are connected below each distance, so not on
+     which spanning tree a tie chose.
+  4. The condensed tree, from the top, with `λ = 1 / distance` (infinite at 0, for equal
+     vectors): where a cluster splits into two or more parts of at least `minClusterSize`
+     nodes, each becomes a new cluster; smaller parts fall out of the cluster as noise of
+     it. A cluster's stability is `Σ (λ_p - λ_birth)` over its nodes, `λ_p` where node
+     `p` leaves it.
+  5. Excess of mass, from the leaves up: a cluster is chosen unless its children's chosen
+     clusters have a larger total stability (on a tie, the cluster). The root, every node,
+     can be chosen if there are at least `minClusterSize` nodes; then there is no noise.
+  6. A node's label is its chosen cluster: the one it fell out of, or an ancestor of it.
+     A node under no chosen cluster is noise.
+* `minClusterSize` is at least 2, `samples` at least 1. With fewer nodes than
+  `minClusterSize`, every node is noise. A larger `samples` smooths the density: small
+  groups merge with their neighbours, or become noise.
+* `label` is the smallest node id in the cluster, or with `consecutiveIds` 0, 1, 2, … in
+  that order; -1 for noise.
+* Cost: the k-NN and the spanning tree each compute `n²` distances of `d` dimensions on
+  every core; memory is O(n·samples). About 6 seconds for 20,000 16-dimensional vectors on
+  4 cores, growing with `n²`: up to tens of thousands of nodes. The call can be
+  cancelled or time out between phases and every 256 steps of the tree.
+* The result is the same on any number of threads. On the GPU backend the k-NN scores run
+  on the GPU as for `algo.knn`, with the CPU's result bit for bit; the rest runs on the CPU
+  ([GPU kernels](#gpu-kernels)).
+* Names and columns follow Neo4j GDS's `gds.hdbscan.stream`, with `node` for `nodeId`.
+  Unlike GDS: the spanning tree is an exact Prim over all pairs rather than Borůvka over a
+  k-d tree, so `leafSize` is not taken; `similarity` is taken (GDS is Euclidean only);
+  labels are the smallest node ids, or with `consecutiveIds` consecutive, rather than
+  numbers of the condensed tree; the root is chosen only with at least `minClusterSize`
+  nodes; and vectors are read from a vector index where one keeps them.
+
+In Rust, `graphbuff_ann::hdbscan::clusters` clusters `VectorRows` with any kernels.
+
+```cypher
+CALL algo.hdbscan({nodeLabels: 'Doc', nodeProperty: 'embedding', minClusterSize: 10, similarity: 'COSINE'})
+YIELD node, label WHERE label <> -1
+RETURN label, count(*) AS size ORDER BY size DESC
+```
+
 `algo.triangleCount` and `algo.localClusteringCoefficient` count on the simple undirected
 graph of the chosen nodes and types: direction is ignored (`orientation` is accepted and
 ignored), parallel relationships and the two directions between a pair count once, and
@@ -395,27 +586,32 @@ On the `csrbench` graph (100,000 nodes, 1.3 million relationships, in memory): P
 
 ### Stats and write forms
 
-The per-node algorithms (all of the above but `algo.bfs`, `algo.modularity` and
+The graph algorithms (all of the above but `algo.bfs`, `algo.modularity` and
 `algo.conductance`) come in three forms, as in Neo4j GDS:
 
-* `algo.<name>(config)`: the stream form above, one row per node.
+* `algo.<name>(config)`: the stream form above, one row per node (per neighbour for
+  `algo.knn`).
 * `algo.<name>.stats(config)`: runs the same computation and changes nothing. It yields
   one row: a summary of the result, then `computeMillis`.
 * `algo.<name>.write(config)`: runs it and sets node property `writeProperty` of every
   node it covered. It yields the stats row, then `writeMillis` and
-  `nodePropertiesWritten`.
+  `nodePropertiesWritten`. `algo.knn.write` creates relationships instead (below) and
+  yields `relationshipsWritten` in place of `nodePropertiesWritten`.
 
-All three take the same configuration. The write form also takes `writeProperty`, a
-non-empty string, which it requires; for the stream and stats forms it is an unknown
-setting.
+All three take the same configuration. The write form also takes `writeProperty`, and
+`algo.knn.write` `writeRelationshipType` too: non-empty strings, which it requires; for
+the stream and stats forms they are unknown settings.
 
 | Procedure | `.stats` columns before `computeMillis` | `.write` stores |
 |---|---|---|
 | `algo.wcc`, `algo.scc` | `componentCount, componentDistribution` | `componentId` |
 | `algo.labelPropagation` | `communityCount, ranIterations, didConverge, communityDistribution` | `communityId` |
+| `algo.sllpa` | `communityCount, ranIterations, overlappingNodeCount, communityDistribution` | the list `communityIds` |
 | `algo.louvain` | `communityCount, ranLevels, modularity, modularities, didConverge, communityDistribution` | `communityId`, or with `includeIntermediateCommunities` the list `intermediateCommunityIds` |
 | `algo.leiden` | `communityCount, ranLevels, modularity, modularities, nodeCount, didConverge, communityDistribution` | as `algo.louvain` |
 | `algo.kmeans` | `communityDistribution, centroids, averageDistanceToCentroid, averageSilhouette` | `communityId` |
+| `algo.hdbscan` | `nodeCount, numberOfClusters, numberOfNoisePoints, clusterDistribution` | `label`, -1 for noise |
+| `algo.knn` | `nodesCompared, nodePairsConsidered, similarityPairs, similarityDistribution` | a relationship per row, with its `similarity` |
 | `algo.k1coloring` | `nodeCount, colorCount, ranIterations, didConverge` | `color` |
 | `algo.kcore` | `degeneracy` | `coreValue` |
 | `algo.triangleCount` | `globalTriangleCount, nodeCount` | `triangleCount` |
@@ -426,9 +622,14 @@ The columns:
 
 * `nodeCount`: the nodes the computation covered (those of `nodeLabels`).
 * `componentCount`, `communityCount`: the distinct ids among them.
+* `numberOfClusters`, `numberOfNoisePoints` (HDBSCAN): the clusters, and the nodes labelled
+  -1. `clusterDistribution` is the sizes of the clusters, as `communityDistribution`; noise
+  is not counted in it.
 * `componentDistribution`, `communityDistribution`: the sizes of the components or
   communities. `min`, `max`, `p50`, `p75`, `p90`, `p95`, `p99` and `p999` are integers;
-  `mean`, the nodes per component, is a float.
+  `mean`, the nodes per component, is a float. For `algo.sllpa` a node counts in each of
+  its communities, so `mean` is the memberships per community.
+* `overlappingNodeCount` (SLLPA): the nodes in more than one community.
 * `centralityDistribution`: the PageRank scores, with the same keys and `stdDev`, all
   floats.
 * `ranIterations` and `didConverge`:
@@ -436,7 +637,8 @@ The columns:
     (rather than reaching `maxIterations`);
   * PageRank: the iterations run, and whether the last one moved no score by more than
     `tolerance`;
-  * k1coloring: always 1 and `true`, since the greedy colouring has no conflicts to fix.
+  * k1coloring: always 1 and `true`, since the greedy colouring has no conflicts to fix;
+  * SLLPA: `ranIterations` only, always `maxIterations`, since it runs them all.
 * `ranLevels`: the levels kept, the length of `intermediateCommunityIds`.
 * `modularities`: the modularity of each level at `gamma`; `modularity` is the last one.
   At `gamma` 1, `algo.modularity` on the written `communityId` gives the same value, up
@@ -451,6 +653,10 @@ The columns:
 * `colorCount`: the colours used. `degeneracy`: the largest core value.
 * `globalTriangleCount`: the triangles in the graph, the sum of `triangleCount` over 3.
 * `averageClusteringCoefficient`: the mean of `localClusteringCoefficient`.
+* `nodesCompared` (k-NN): the nodes of `nodeLabels`, `n`. `nodePairsConsidered`: the
+  pairs of distinct nodes scored, `n(n - 1)`. `similarityPairs`: the rows of the stream
+  form, the relationships the write form creates. `similarityDistribution`: their
+  similarities, with the keys of `centralityDistribution`.
 * `computeMillis`: the time from the start of the call to the end of the computation.
   `writeMillis`: the time to hand the values over for writing.
 
@@ -461,7 +667,7 @@ Percentiles and means:
   `ceil(0.999 × n)`). The rank is worked out in integers, so it is exact.
 * Means and `stdDev` (the population standard deviation) add the values in ascending
   order.
-* Without nodes, every entry of a distribution map is `null`, as is
+* Without nodes (for k-NN, without pairs), every entry of a distribution map is `null`, as is
   `averageClusteringCoefficient`; `degeneracy` is 0.
 * Like the stream results, the stats are the same on every run and on any number of
   threads; only `computeMillis` and `writeMillis` vary.
@@ -474,7 +680,10 @@ Writing:
 * It writes only the nodes the computation covered: with `nodeLabels`, those with one of
   the labels. Other nodes keep their values. A value already there is replaced, whatever
   its type. `consecutiveIds` applies to the written ids as to the streamed ones.
-* The values are written when the call returns, as for every write procedure. The rest of
+* `algo.knn.write` creates one relationship per row of the stream form, from `node1` to
+  `node2`, of type `writeRelationshipType`, with property `writeProperty` the similarity.
+  It changes no node and no relationship already there: a second call adds another set.
+* The values and relationships are written when the call returns, as for every write procedure. The rest of
   the query and later statements of the same transaction see them, and a rollback undoes
   them. A call that fails, times out or is cancelled writes nothing.
 * It runs on the graph the writing query sees. While the query's transaction has changed
@@ -486,8 +695,8 @@ Writing:
   transaction's state for the call and runs on the CPU kernels. The results are the same
   either way.
 
-Unlike Neo4j GDS: there are no `mutate` or `estimate` forms, no `writeConcurrency`
-setting, and no relationship writes. The only timing columns are `computeMillis` and
+Unlike Neo4j GDS: there are no `mutate` or `estimate` forms and no `writeConcurrency`
+setting. The only timing columns are `computeMillis` and
 `writeMillis`: there is no `preProcessingMillis`, `postProcessingMillis` or
 `configuration`. Percentiles are exact nearest-rank values rather than histogram
 estimates. `algo.louvain.stats` also yields `didConverge`.
@@ -615,8 +824,8 @@ cargo run --release -p graphbuff-server --features gpu   # with gpu = true in [q
 
 `gpu = true` in `[queries]` of the server's config file puts every database on the GPU backend; in code,
 `DatabaseManager::set_kernels(graphbuff::gpu_kernels()?)` or `Database::set_kernels`.
-`EXPLAIN` then shows `(wgpu; …)`. Every result is the CPU's exactly (PageRank and k-means
-distances bit for bit).
+`EXPLAIN` then shows `(wgpu; …)`. Every result is the CPU's exactly (PageRank, k-means
+distances and k-NN similarities bit for bit).
 
 | On the GPU | When |
 |---|---|
@@ -627,12 +836,15 @@ distances bit for bit).
 | Label propagation iterations | when the weights give exact sums (below); long rows vote on the CPU |
 | Louvain and Leiden local moving (each colour's picks) | when the weights give exact sums (below); long rows and close gains on the CPU |
 | k-means assignment (each Lloyd iteration of `algo.kmeans`) | 16 centroids or more (Euclidean), 48 or more (cosine); near ties on the CPU |
+| k-NN scores (`algo.knn`, and the core distances of `algo.hdbscan`), batches of vectors against all, the next batch scored while the CPU picks the neighbours of one | always; candidates near the cut scored again on the CPU |
 
-Filters, aggregates, Top-N, expansions, strongly connected components, Louvain's and
-Leiden's moves and aggregation, Leiden's refinement, k-means++ seeding, centroid updates, `distanceFromCentroid`, silhouettes, modularity and
-conductance stay on the CPU, as do kernels reading fewer than 262,144 relationships
-(`WgpuKernels::with_min_work`; entries of the undirected view for colouring, core values
-and label propagation, and vector values for k-means) and any the device cannot hold;
+Filters, aggregates, Top-N, expansions, strongly connected components, SLLPA, Louvain's
+and Leiden's moves and aggregation, Leiden's refinement, k-means++ seeding, centroid
+updates, `distanceFromCentroid`, silhouettes, the choice of k-NN neighbours, the HDBSCAN
+spanning tree, hierarchy and cluster choice, modularity and conductance stay on the CPU,
+as do kernels reading fewer than 262,144 relationships (`WgpuKernels::with_min_work`;
+entries of the undirected view for colouring, core values and label propagation, and
+vector values for k-means and k-NN) and any the device cannot hold;
 after a device error the backend runs everything on the CPU.
 
 * **Colouring**: the CPU's Jones–Plassmann rounds. The priorities (degree, the draw from
@@ -707,6 +919,14 @@ after a device error the backend runs everything on the CPU.
   (cosine, whose `f32` dot product the CPU computes about three times as fast) the call
   runs on the CPU (`KMEANS_MIN_CENTROIDS`), unless `with_min_work(0)` sends every kernel
   to the GPU.
+
+* **k-NN scores**: per node, one `vector_scores` call scores its vector against every
+  vector in `f32`, within the bound `VectorScores::error_bound` gives (as for the vector
+  indexes' exact search). With `e` that bound and `t` the `topK`-th highest similarity
+  among the GPU's scores, the CPU scores again, in its own arithmetic, every other node
+  whose GPU similarity is at least `t - 2e` and at least `similarityCutoff - e`: every
+  node among the exact `topK` passes, so selecting from the CPU's scores gives the CPU's
+  result. The similarity moves by at most as much as the score, so `e` holds for it too.
 
 `gpubench` (`cargo run --release -p graphbuff --features gpu --example gpubench`) times
 each of these kernels and procedures on both backends and checks their results equal. On

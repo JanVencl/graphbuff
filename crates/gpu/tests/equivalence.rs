@@ -362,6 +362,42 @@ fn kmeans_assignments_match_the_cpu() {
     assert_eq!(gpu.error(), None);
 }
 
+/// `graphbuff_ann::knn::top_k` with the GPU scoring: the same neighbours and similarities,
+/// bit for bit, also where many pairs tie or nearly tie.
+#[test]
+fn knn_matches_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let cpu = CpuKernels::new();
+    let mut rng = Rng(0x6B6E6E);
+    for (n, d, scale) in [(2, 3, 1.0), (400, 5, 1.0), (1_500, 48, 1000.0)] {
+        for similarity in [VectorSimilarity::Euclidean, VectorSimilarity::Cosine] {
+            let unit = similarity == VectorSimilarity::Cosine;
+            let (rows, _) = vector_rows(&mut rng, n, d, unit, scale);
+            // Near ties: copies of a few rows, moved by a unit in the last place or not at all.
+            let mut data = rows.data().to_vec();
+            for i in (0..n).step_by(7).skip(1) {
+                let from = (i / 21) * d;
+                for j in 0..d {
+                    let x = data[from + j];
+                    data[i * d + j] = f32::from_bits(x.to_bits().wrapping_add(rng.below(3) as u32));
+                }
+            }
+            let rows = VectorRows::new(d, data);
+            for (k, cutoff) in [(1, 0.0), (10, 0.0), (10, 0.6), (n + 1, 0.0)] {
+                let top = |k_: &dyn Kernels| graphbuff_ann::knn::top_k(k_, &rows, similarity, k, cutoff, 4, &|| Ok(())).unwrap();
+                let before = gpu.gpu_runs();
+                let (a, b) = (top(&cpu), top(&gpu));
+                assert!(gpu.gpu_runs() > before, "ran on the GPU");
+                for i in 0..n {
+                    let bits = |x: &[graphbuff_ann::knn::Neighbour]| x.iter().map(|x| (x.index, x.similarity.to_bits())).collect::<Vec<_>>();
+                    assert_eq!(bits(a.of(i)), bits(b.of(i)), "{n} × {d}, {similarity:?}, k {k}, cutoff {cutoff}, vector {i}");
+                }
+            }
+        }
+    }
+    assert_eq!(gpu.error(), None);
+}
+
 /// A graph for the undirected kernels: `nodes` nodes, `rels` relationships of two types
 /// between random nodes, `hubs` nodes joined to `hub_size` random others each, a
 /// self-loop on every 13th node, every 7th relationship twice (parallel), the last tenth

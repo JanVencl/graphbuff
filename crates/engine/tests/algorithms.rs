@@ -203,6 +203,48 @@ fn wcc_ref(nodes: &[i64], rels: &Rels, types: &[&str]) -> BTreeMap<i64, i64> {
     nodes.iter().map(|&n| (n, reach(n))).collect()
 }
 
+/// Seeded weakly connected components: groups of nodes joined by relationships of `types`
+/// or by a shared seed in `seeds` (node id → seed; a negative one: none). A group's id is
+/// its smallest seed, or without one the largest seed + 1 + its smallest node id.
+fn wcc_seeded_ref(nodes: &[i64], rels: &Rels, types: &[&str], seeds: &BTreeMap<i64, i64>) -> BTreeMap<i64, i64> {
+    let seed = |n: &i64| seeds.get(n).copied().filter(|s| *s >= 0);
+    let mut adj: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (a, b) in hops(rels, types, "UNDIRECTED") {
+        adj.entry(a).or_default().push(b);
+    }
+    let mut by_seed: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for n in nodes {
+        if let Some(s) = seed(n) {
+            by_seed.entry(s).or_default().push(*n);
+        }
+    }
+    for group in by_seed.values() {
+        for pair in group.windows(2) {
+            adj.entry(pair[0]).or_default().push(pair[1]);
+            adj.entry(pair[1]).or_default().push(pair[0]);
+        }
+    }
+    let base = by_seed.keys().last().map_or(0, |s| s + 1);
+    let mut out = BTreeMap::new();
+    for &n in nodes {
+        if out.contains_key(&n) {
+            continue;
+        }
+        let mut seen = BTreeSet::from([n]);
+        let mut queue = VecDeque::from([n]);
+        while let Some(x) = queue.pop_front() {
+            for &y in adj.get(&x).into_iter().flatten() {
+                if seen.insert(y) {
+                    queue.push_back(y);
+                }
+            }
+        }
+        let id = seen.iter().filter_map(seed).min().unwrap_or_else(|| base + seen.first().unwrap());
+        out.extend(seen.into_iter().map(|m| (m, id)));
+    }
+    out
+}
+
 /// Strongly connected components by mutual reachability: per node, the smallest id that it
 /// reaches over `types` (in their direction) and that reaches it.
 fn scc_ref(nodes: &[i64], rels: &Rels, types: &[&str]) -> BTreeMap<i64, i64> {
@@ -644,6 +686,8 @@ fn check<S: GraphStore>(db: &Database<S>) {
     check_node_labels(db, &nodes, &rels);
     check_consecutive_ids(db);
     check_label_propagation(db);
+    check_sllpa(db);
+    check_wcc_seeds(db);
     check_louvain(db);
     check_leiden(db);
     check_quality(db);
@@ -753,6 +797,44 @@ fn check_label_propagation<S: GraphStore>(db: &Database<S>) {
     assert_ne!(lpa(db, ""), lpa(db, "{seedProperty: 'seed'}"));
     assert_ne!(lpa(db, ""), lpa(db, "{randomSeed: 7}"));
     assert_eq!(lpa(db, ""), lpa(db, "{randomSeed: 0}"));
+}
+
+/// `algo.wcc` with `seedProperty`: the seeds of label propagation (some negative or null),
+/// with relationship types and labelled subgraphs; then its own written ids as seeds.
+fn check_wcc_seeds<S: GraphStore>(db: &Database<S>) {
+    let (nodes, rels) = edges(db);
+    let labels = labels(db);
+    let seeds = int_property(db, "seed");
+    for (want, types, cfg) in [
+        (vec![], vec![], "{seedProperty: 'seed'}"),
+        (vec![], vec!["B"], "{seedProperty: 'seed', relationshipTypes: 'B', orientation: 'REVERSE'}"),
+        (vec!["X", "Y"], vec!["A"], "{seedProperty: 'seed', nodeLabels: ['X', 'Y'], relationshipTypes: 'A'}"),
+        (vec!["Missing"], vec![], "{seedProperty: 'seed', nodeLabels: 'Missing'}"),
+    ] {
+        let keep: BTreeSet<i64> = nodes
+            .iter()
+            .copied()
+            .filter(|n| want.is_empty() || labels[n].iter().any(|l| want.contains(&l.as_str())))
+            .collect();
+        let (sub, sub_rels) = induced(&nodes, &rels, &keep);
+        let got = per_node_int(db, &format!("CALL algo.wcc({cfg})"), "componentId");
+        assert_eq!(got, wcc_seeded_ref(&sub, &sub_rels, &types, &seeds), "{cfg}");
+        if want.is_empty() {
+            // Seeds 0, 1 and 2 join components, and others have no seed.
+            let ids: BTreeSet<i64> = got.values().copied().collect();
+            assert!(ids.contains(&0) && ids.iter().filter(|c| **c > 2).count() > 2, "{cfg}: {ids:?}");
+        }
+    }
+    // Without any seed, the ids are those without seedProperty.
+    assert_eq!(per_node_int(db, "CALL algo.wcc({seedProperty: 'noSuchKey'})", "componentId"), wcc_ref(&nodes, &rels, &[]));
+    // Written ids as seeds give the same ids again.
+    for types in ["'A'", "'B'"] {
+        let plain = per_node_int(db, &format!("CALL algo.wcc({{relationshipTypes: {types}}})"), "componentId");
+        rows(db, &format!("CALL algo.wcc.write({{relationshipTypes: {types}, writeProperty: 'wcc'}})"));
+        let cfg = format!("CALL algo.wcc({{relationshipTypes: {types}, seedProperty: 'wcc'}})");
+        assert_eq!(per_node_int(db, &cfg, "componentId"), plain, "{types}");
+    }
+    rows(db, "MATCH (n) REMOVE n.wcc");
 }
 
 /// `algo.k1coloring`: the reference colouring of the chosen types with the chosen seed, the
@@ -1098,6 +1180,9 @@ fn composes_errors_and_transactions() {
             [
                 "algo.bfs",
                 "algo.conductance",
+                "algo.hdbscan",
+                "algo.hdbscan.stats",
+                "algo.hdbscan.write",
                 "algo.k1coloring",
                 "algo.k1coloring.stats",
                 "algo.k1coloring.write",
@@ -1107,6 +1192,9 @@ fn composes_errors_and_transactions() {
                 "algo.kmeans",
                 "algo.kmeans.stats",
                 "algo.kmeans.write",
+                "algo.knn",
+                "algo.knn.stats",
+                "algo.knn.write",
                 "algo.labelPropagation",
                 "algo.labelPropagation.stats",
                 "algo.labelPropagation.write",
@@ -1126,6 +1214,9 @@ fn composes_errors_and_transactions() {
                 "algo.scc",
                 "algo.scc.stats",
                 "algo.scc.write",
+                "algo.sllpa",
+                "algo.sllpa.stats",
+                "algo.sllpa.write",
                 "algo.triangleCount",
                 "algo.triangleCount.stats",
                 "algo.triangleCount.write",
@@ -1138,7 +1229,10 @@ fn composes_errors_and_transactions() {
         )
     );
     for (q, msg) in [
-        ("CALL algo.wcc({colour: 1})", "unknown setting `colour` (known: nodeLabels, relationshipTypes, orientation, consecutiveIds)"),
+        (
+            "CALL algo.wcc({colour: 1})",
+            "unknown setting `colour` (known: nodeLabels, relationshipTypes, orientation, seedProperty, consecutiveIds)",
+        ),
         ("CALL algo.pageRank({orientation: 'SIDEWAYS'})", "orientation must be"),
         ("CALL algo.pageRank({dampingFactor: 1.5})", "dampingFactor"),
         ("CALL algo.bfs(1)", "sourceNode must be a node"),
@@ -2105,6 +2199,132 @@ fn kcore_is_the_same_on_any_number_of_threads() {
             assert!(kcore(&db, cfg) == want, "{cfg}: {threads} threads");
         }
     }
+}
+
+/// `algo.wcc` component ids by node name.
+fn wcc_by_name<S: GraphStore>(db: &Database<S>, cfg: &str) -> BTreeMap<String, i64> {
+    rows(db, &format!("CALL algo.wcc({cfg}) YIELD node, componentId RETURN node.name, componentId"))
+        .iter()
+        .map(|r| {
+            let ResultValue::String(name) = &r[0] else { panic!("{r:?}") };
+            (name.to_string(), int(&r[1]))
+        })
+        .collect()
+}
+
+/// `seedProperty`: written ids stay stable across changes, seeded components that join
+/// take the smallest seed, and a component without one gets an id above the largest seed.
+#[test]
+fn wcc_seed_property() {
+    let db = Database::in_memory();
+    rows(&db, "CREATE (:P {name: 'a'})-[:L]->(:P {name: 'b'}), (:P {name: 'c'})-[:L]->(:P {name: 'd'}), (:P {name: 'e'})");
+    rows(&db, "CREATE (:P {name: 'f'})-[:L]->(:P {name: 'g'})");
+    let id = ids_by_name(&db);
+    let named = |pairs: &[(&str, i64)]| pairs.iter().map(|(n, c)| (n.to_string(), *c)).collect::<BTreeMap<_, _>>();
+
+    // The write form stores the ids the stream form yields.
+    let r = rows(&db, "CALL algo.wcc.write({writeProperty: 'comp'}) YIELD componentCount, nodePropertiesWritten");
+    assert_eq!(r[0], [ResultValue::Int(4), ResultValue::Int(7)]);
+    let first = wcc_by_name(&db, "");
+    let written = rows(&db, "MATCH (n) RETURN n.name, n.comp ORDER BY n.name");
+    assert_eq!(written.iter().map(|r| int(&r[1])).collect::<Vec<_>>(), first.values().copied().collect::<Vec<_>>());
+    // Seeded with them, the same ids.
+    assert_eq!(wcc_by_name(&db, "{seedProperty: 'comp'}"), first);
+
+    // A new node, and an edge that joins e to c and d: the old ids stay, and h gets one
+    // above the largest seed (f's id).
+    rows(&db, "CREATE (:P {name: 'h'})");
+    rows(&db, "MATCH (d {name: 'd'}), (e {name: 'e'}) CREATE (d)-[:L]->(e)");
+    let id = {
+        let mut all = id;
+        all.extend(ids_by_name(&db));
+        all
+    };
+    let h = id["f"] + 1 + id["h"];
+    let want = named(&[
+        ("a", id["a"]),
+        ("b", id["a"]),
+        ("c", id["c"]),
+        ("d", id["c"]),
+        ("e", id["c"]),
+        ("f", id["f"]),
+        ("g", id["f"]),
+        ("h", h),
+    ]);
+    assert_eq!(wcc_by_name(&db, "{seedProperty: 'comp'}"), want);
+    // Written back and run again, every id stays.
+    let r = rows(&db, "CALL algo.wcc.write({seedProperty: 'comp', writeProperty: 'comp'}) YIELD componentCount, nodePropertiesWritten");
+    assert_eq!(r[0], [ResultValue::Int(4), ResultValue::Int(8)]);
+    assert_eq!(rows(&db, "MATCH (n {name: 'h'}) RETURN n.comp")[0][0], ResultValue::Int(h));
+    assert_eq!(wcc_by_name(&db, "{seedProperty: 'comp'}"), want);
+    // Without seeds, the ids are the smallest node ids again.
+    assert_eq!(wcc_by_name(&db, "")["h"], id["h"]);
+
+    // Two seeded components joined: both take the smaller seed.
+    rows(&db, "MATCH (b {name: 'b'}), (g {name: 'g'}) CREATE (b)-[:L]->(g)");
+    let got = wcc_by_name(&db, "{seedProperty: 'comp'}");
+    for n in ["a", "b", "f", "g"] {
+        assert_eq!(got[n], id["a"].min(id["f"]), "{n}");
+    }
+    let r = rows(&db, "CALL algo.wcc.stats({seedProperty: 'comp'}) YIELD componentCount");
+    assert_eq!(r[0][0], ResultValue::Int(3));
+
+    // Seeds of their own: the smallest in a component wins, whatever the node order.
+    rows(&db, "MATCH (n) SET n.s = CASE n.name WHEN 'a' THEN 70 WHEN 'g' THEN 30 WHEN 'd' THEN 500 WHEN 'e' THEN -4 END");
+    let got = wcc_by_name(&db, "{seedProperty: 's'}");
+    assert_eq!((got["a"], got["b"], got["f"], got["g"]), (30, 30, 30, 30));
+    assert_eq!((got["c"], got["d"], got["e"]), (500, 500, 500));
+    // h has no seed (null), so it gets the largest seed + 1 + its id.
+    assert_eq!(got["h"], 501 + id["h"]);
+    // The same seed in two components joins them, as if related.
+    rows(&db, "MATCH (h {name: 'h'}) SET h.s = 500");
+    let got = wcc_by_name(&db, "{seedProperty: 's'}");
+    assert_eq!((got["c"], got["h"]), (500, 500));
+    assert_eq!(rows(&db, "CALL algo.wcc.stats({seedProperty: 's'}) YIELD componentCount")[0][0], ResultValue::Int(2));
+
+    // nodeLabels: only the covered nodes' seeds count, the largest among them too.
+    rows(&db, "MATCH (n) WHERE n.name IN ['c', 'h'] SET n:Q");
+    rows(&db, "MATCH (n {name: 'h'}) SET n.s = null");
+    let got = wcc_by_name(&db, "{seedProperty: 's', nodeLabels: 'Q'}");
+    assert_eq!(got, named(&[("c", id["c"]), ("h", id["h"])]));
+    rows(&db, "MATCH (n {name: 'c'}) SET n.s = 9");
+    let got = wcc_by_name(&db, "{seedProperty: 's', nodeLabels: 'Q'}");
+    assert_eq!(got, named(&[("c", 9), ("h", 10 + id["h"])]));
+
+    // An unseeded component's id must fit in an integer; a seeded one may be the largest.
+    rows(&db, "MATCH (n {name: 'c'}), (d {name: 'd'}) SET n.s = 9223372036854775807, d.s = null");
+    let e = db.execute("CALL algo.wcc({seedProperty: 's'})").unwrap_err().to_string();
+    let over = i64::MAX as u128 + 1 + id["h"] as u128;
+    assert!(e.contains(&format!("algo.wcc: a component without a seed would get id {over}")), "{e}");
+    rows(&db, "MATCH (n {name: 'h'}) SET n.s = 1");
+    let got = wcc_by_name(&db, "{seedProperty: 's'}");
+    assert_eq!((got["c"], got["d"], got["e"], got["h"]), (i64::MAX, i64::MAX, i64::MAX, 1));
+
+    // A seed that is not an integer names the node and the property.
+    for (value, kind) in [("1.5", "FLOAT"), ("'x'", "STRING"), ("[1]", "LIST")] {
+        rows(&db, &format!("MATCH (n {{name: 'e'}}) SET n.s = {value}"));
+        for form in ["algo.wcc", "algo.wcc.stats"] {
+            let e = db.execute(&format!("CALL {form}({{seedProperty: 's'}})")).unwrap_err().to_string();
+            let want = format!("algo.wcc: a seed must be an integer, but `s` of node {} is {kind}", id["e"]);
+            assert!(e.contains(&want), "{form} {value}: {e}");
+        }
+    }
+    let e = db.execute("CALL algo.wcc.write({seedProperty: 's', writeProperty: 'out'})").unwrap_err().to_string();
+    assert!(e.contains("a seed must be an integer, but `s` of node"), "{e}");
+    assert_eq!(rows(&db, "MATCH (n) WHERE n.out IS NOT NULL RETURN count(*)")[0][0], ResultValue::Int(0));
+
+    // consecutiveIds is not for seeds; seedProperty must name a property.
+    for (q, msg) in [
+        ("CALL algo.wcc({seedProperty: 'comp', consecutiveIds: true})", "algo.wcc: `consecutiveIds` cannot be combined with `seedProperty`"),
+        ("CALL algo.wcc.stats({seedProperty: 'comp', consecutiveIds: true})", "cannot be combined with `seedProperty`"),
+        ("CALL algo.wcc({seedProperty: 1})", "algo.wcc: `seedProperty` must be a string, not INTEGER"),
+    ] {
+        let e = db.execute(q).unwrap_err().to_string();
+        assert!(e.contains(msg), "{q}: {e}");
+    }
+    // consecutiveIds false, or seedProperty null, is left out.
+    assert_eq!(wcc_by_name(&db, "{seedProperty: 'comp', consecutiveIds: false}"), wcc_by_name(&db, "{seedProperty: 'comp'}"));
+    assert_eq!(wcc_by_name(&db, "{seedProperty: null, consecutiveIds: true}").values().max(), Some(&2));
 }
 
 /// The components of `algo.scc(cfg)` on nodes with a `name`: each as its names, sorted,
@@ -5095,7 +5315,7 @@ fn kmeans_is_the_same_on_any_number_of_threads() {
 }
 
 /// With the `gpu` feature and a GPU: `algo.k1coloring`, `algo.kcore`,
-/// `algo.labelPropagation`, `algo.louvain`, `algo.leiden` and `algo.kmeans` give the same rows on the GPU backend as on
+/// `algo.labelPropagation`, `algo.louvain`, `algo.leiden`, `algo.kmeans` and `algo.knn` give the same rows on the GPU backend as on
 /// the CPU, bit for bit, over a graph with hubs, self-loops and parallel relationships.
 #[cfg(feature = "gpu")]
 #[test]
@@ -5154,6 +5374,10 @@ fn community_procedures_are_the_same_on_the_gpu() {
          YIELD node, communityId, distanceFromCentroid RETURN id(node), communityId, distanceFromCentroid",
         "CALL algo.kmeans({nodeProperty: 'v', k: 6, similarity: 'COSINE', initialSampler: 'kmeans++', computeSilhouette: true}) \
          YIELD node, communityId, distanceFromCentroid, silhouette RETURN id(node), communityId, distanceFromCentroid, silhouette",
+        "CALL algo.knn({nodeProperty: 'v', topK: 1, similarity: 'EUCLIDEAN'}) \
+         YIELD node1, node2, similarity WITH node1 AS node, node2, similarity RETURN id(node), id(node2), similarity",
+        "CALL algo.knn({nodeProperty: 'v', topK: 1}) \
+         YIELD node1, node2, similarity WITH node1 AS node, node2, similarity RETURN id(node), id(node2), similarity",
     ] {
         let q = format!("{q} ORDER BY id(node)");
         db.set_kernels(cpu.clone());
@@ -5165,4 +5389,394 @@ fn community_procedures_are_the_same_on_the_gpu() {
         assert!(gpu.gpu_runs() > before, "{q}: ran on the GPU");
     }
     assert_eq!(gpu.error(), None);
+}
+
+// ---------------------------------------------------------------------------------------
+// algo.sllpa
+// ---------------------------------------------------------------------------------------
+
+/// The state of stream `key` of a SplitMix64 at `state`: the number it gives after `key`
+/// others.
+fn stream_ref(state: u64, key: u64) -> u64 {
+    let mut s = state.wrapping_add(key.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    splitmix64(&mut s)
+}
+
+/// Speaker–listener label propagation over `g`, as `algo.sllpa` runs it:
+///
+/// * every node's memory holds its own index once;
+/// * in iteration `t` every node draws from SplitMix64 at
+///   `stream_ref(stream_ref(seed, t), node)`, and all read the memories as they were
+///   before it;
+/// * each node speaks to all its neighbours the label at which its counts, added by label,
+///   pass its first number modulo the memory's size;
+/// * each node remembers the label its neighbours' weight votes for most (self-loops and
+///   weights of 0 aside), a tie picked by its second number modulo the tied labels (by
+///   label); without votes, the label it spoke;
+/// * at the end a node keeps the labels of at least `strength` of its memory, or else its
+///   most frequent one (the smallest on a tie).
+///
+/// Returns per node index the labels kept, ascending.
+fn sllpa_ref(g: &RefGraph, iterations: u64, strength: f64, seed: u64) -> Vec<Vec<usize>> {
+    let n = g.rows.len();
+    let mut memory: Vec<BTreeMap<usize, u64>> = (0..n).map(|v| BTreeMap::from([(v, 1)])).collect();
+    for t in 0..iterations {
+        let mut states: Vec<u64> = (0..n).map(|v| stream_ref(stream_ref(seed, t), v as u64)).collect();
+        let spoken: Vec<usize> = (0..n)
+            .map(|v| {
+                let mut r = splitmix64(&mut states[v]) % (t + 1);
+                for (&l, &c) in &memory[v] {
+                    if r < c {
+                        return l;
+                    }
+                    r -= c;
+                }
+                unreachable!()
+            })
+            .collect();
+        for v in 0..n {
+            let mut sums: BTreeMap<usize, f64> = BTreeMap::new();
+            for &(u, w) in &g.rows[v] {
+                if u != v && w > 0.0 {
+                    *sums.entry(spoken[u]).or_default() += w;
+                }
+            }
+            let heard = if sums.is_empty() {
+                spoken[v]
+            } else {
+                let most = sums.values().copied().fold(0.0, f64::max);
+                let tied: Vec<usize> = sums.iter().filter(|(_, s)| **s == most).map(|(l, _)| *l).collect();
+                if tied.len() == 1 { tied[0] } else { tied[(splitmix64(&mut states[v]) % tied.len() as u64) as usize] }
+            };
+            // Memories change only after every node has spoken.
+            *memory[v].entry(heard).or_default() += 1;
+        }
+    }
+    let size = (iterations + 1) as f64;
+    memory
+        .iter()
+        .map(|m| {
+            let kept: Vec<usize> = m.iter().filter(|(_, c)| **c as f64 / size >= strength).map(|(l, _)| *l).collect();
+            if kept.is_empty() {
+                let most = m.values().max().unwrap();
+                vec![*m.iter().find(|(_, c)| *c == most).unwrap().0]
+            } else {
+                kept
+            }
+        })
+        .collect()
+}
+
+/// node id → community ids, ascending, for `kept` (per node index of `nodes`, its labels):
+/// a community is the nodes keeping a label, labels kept by the same nodes being one; its
+/// id is the node id of its smallest label, or with `consecutive` 0, 1, 2, … in that order.
+fn overlapping_ref(nodes: &[i64], kept: &[Vec<usize>], consecutive: bool) -> BTreeMap<i64, Vec<i64>> {
+    let mut members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (v, labels) in kept.iter().enumerate() {
+        for &l in labels {
+            members.entry(l).or_default().push(v);
+        }
+    }
+    let mut smallest: BTreeMap<&Vec<usize>, usize> = BTreeMap::new();
+    for (l, m) in &members {
+        smallest.entry(m).or_insert(*l);
+    }
+    let order: BTreeSet<usize> = smallest.values().copied().collect();
+    let order: Vec<usize> = order.into_iter().collect();
+    let id = |l: usize| {
+        let first = smallest[&members[&l]];
+        if consecutive { order.binary_search(&first).unwrap() as i64 } else { nodes[first] }
+    };
+    nodes
+        .iter()
+        .enumerate()
+        .map(|(v, n)| {
+            let ids: BTreeSet<i64> = kept[v].iter().map(|&l| id(l)).collect();
+            (*n, ids.into_iter().collect())
+        })
+        .collect()
+}
+
+/// node id → `communityIds`, from `algo.sllpa(cfg)`.
+fn sllpa<S: GraphStore>(db: &Database<S>, cfg: &str) -> BTreeMap<i64, Vec<i64>> {
+    per_node(db, &format!("CALL algo.sllpa({cfg})"), "communityIds")
+        .into_iter()
+        .map(|(n, v)| match v {
+            ResultValue::List(l) => (n, l.iter().map(int).collect()),
+            v => panic!("{v:?}"),
+        })
+        .collect()
+}
+
+/// `algo.sllpa(cfg)` against the reference over the nodes of `db` with labels in `labels`
+/// (empty = all) and the relationships of `types` weighing property `weight` (or 1).
+#[allow(clippy::too_many_arguments)]
+fn sllpa_checked<S: GraphStore>(
+    db: &Database<S>,
+    cfg: &str,
+    labels: &[&str],
+    types: &[&str],
+    weight: Option<&str>,
+    (iterations, strength, seed): (u64, f64, u64),
+    consecutive: bool,
+) -> BTreeMap<i64, Vec<i64>> {
+    let all = self::labels(db);
+    let keep: BTreeSet<i64> =
+        all.iter().filter(|(_, l)| labels.is_empty() || l.iter().any(|l| labels.contains(&l.as_str()))).map(|(n, _)| *n).collect();
+    let nodes: Vec<i64> = keep.iter().copied().collect();
+    let rels: Vec<_> =
+        weighted_edges(db, weight.unwrap_or("weight")).into_iter().filter(|r| keep.contains(&r.0) && keep.contains(&r.1)).collect();
+    let g = RefGraph::of(&nodes, &rels, types, weight.is_some());
+    let want = overlapping_ref(&nodes, &sllpa_ref(&g, iterations, strength, seed), consecutive);
+    let got = sllpa(db, cfg);
+    assert_eq!(got, want, "{cfg}");
+    got
+}
+
+/// `algo.sllpa` against the reference on the graph of `load`: weights whole, fractional, 0
+/// and missing; relationship types, labelled subgraphs, iterations, strengths and seeds.
+/// `orientation` changes nothing.
+fn check_sllpa<S: GraphStore>(db: &Database<S>) {
+    type Case<'a> = (Vec<&'a str>, Vec<&'a str>, Option<&'a str>, (u64, f64, u64), bool, &'a str);
+    let cases: [Case; 9] = [
+        (vec![], vec![], None, (20, 0.2, 0), false, ""),
+        (vec![], vec![], None, (20, 0.2, 0), false, "{orientation: 'REVERSE', maxIterations: 20}"),
+        (vec![], vec![], Some("count"), (20, 0.2, 0), false, "{relationshipWeightProperty: 'count'}"),
+        (
+            vec![],
+            vec![],
+            Some("strength"),
+            (10, 0.1, 3),
+            false,
+            "{relationshipWeightProperty: 'strength', maxIterations: 10, minAssociationStrength: 0.1, randomSeed: 3}",
+        ),
+        (vec![], vec!["A"], None, (5, 0.0, 0), true, "{relationshipTypes: 'A', maxIterations: 5, minAssociationStrength: 0, consecutiveIds: true}"),
+        (vec!["X"], vec![], None, (20, 1.0, u64::MAX), false, "{nodeLabels: 'X', minAssociationStrength: 1, randomSeed: -1}"),
+        (
+            vec!["X", "Y"],
+            vec!["B"],
+            Some("count"),
+            (1, 0.5, 0),
+            false,
+            "{nodeLabels: ['Y', 'X'], relationshipTypes: 'B', relationshipWeightProperty: 'count', maxIterations: 1, \
+             minAssociationStrength: 0.5}",
+        ),
+        (vec!["Missing"], vec![], None, (20, 0.2, 0), false, "{nodeLabels: 'Missing'}"),
+        (vec![], vec![], None, (30, 0.25, 11), true, "{maxIterations: 30, minAssociationStrength: 0.25, randomSeed: 11, consecutiveIds: true}"),
+    ];
+    for (labels, types, weight, settings, consecutive, cfg) in cases {
+        let got = sllpa_checked(db, cfg, &labels, &types, weight, settings, consecutive);
+        if labels.is_empty() && types.is_empty() && settings.1 > 0.0 && settings.1 < 0.5 {
+            let overlapping = got.values().filter(|c| c.len() > 1).count();
+            let communities: BTreeSet<i64> = got.values().flatten().copied().collect();
+            assert!(overlapping > 3 && communities.len() > 5, "{cfg}: {overlapping} overlapping, {} communities", communities.len());
+        }
+    }
+    // The random seed changes the result; 0 is the default.
+    assert_ne!(sllpa(db, ""), sllpa(db, "{randomSeed: 7}"));
+    assert_eq!(sllpa(db, ""), sllpa(db, "{randomSeed: 0}"));
+}
+
+/// Two 8-cliques sharing a node: `a0` … `a6`, `bridge`, `b0` … `b6`, in id order.
+fn shared_cliques() -> Database<MemoryGraph> {
+    let db = Database::in_memory();
+    rows(&db, "UNWIND range(0, 14) AS i CREATE (:V {i: i, name: CASE WHEN i < 7 THEN 'a' + i WHEN i = 7 THEN 'bridge' ELSE 'b' + (i - 8) END})");
+    rows(&db, "MATCH (a:V), (b:V) WHERE a.i < b.i AND (b.i <= 7 OR a.i >= 7) CREATE (a)-[:R]->(b)");
+    db
+}
+
+/// The node names of each community of `communities` (node id → community ids).
+fn named_overlapping<S: GraphStore>(db: &Database<S>, communities: &BTreeMap<i64, Vec<i64>>) -> Vec<Vec<String>> {
+    let back: BTreeMap<i64, String> = ids_by_name(db).into_iter().map(|(n, i)| (i, n)).collect();
+    let mut groups: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    for (n, ids) in communities {
+        for c in ids {
+            groups.entry(*c).or_default().push(back[n].clone());
+        }
+    }
+    let mut out: Vec<Vec<String>> = groups.into_values().map(|mut m| {
+        m.sort();
+        m
+    }).collect();
+    out.sort();
+    out
+}
+
+/// In two cliques sharing a node, the shared node is in both cliques' communities.
+///
+/// * With `randomSeed: 1` and the defaults, the communities are exactly the two cliques,
+///   the shared node in both.
+/// * Over seeds, how evenly the shared node splits its memory depends on how uniform each
+///   clique's memories became, so a run can leave it on one side. With 100 iterations and
+///   strength 0.1 it keeps both cliques' labels in 34 of the first 40 seeds; every run
+///   matches the reference.
+#[test]
+fn sllpa_puts_a_shared_node_in_both_cliques() {
+    let db = shared_cliques();
+    let want = groups(&["a0 a1 a2 a3 a4 a5 a6 bridge", "b0 b1 b2 b3 b4 b5 b6 bridge"]);
+    let got = sllpa_checked(&db, "{randomSeed: 1}", &[], &[], None, (20, 0.2, 1), false);
+    assert_eq!(named_overlapping(&db, &got), want);
+    // Each id is the node id a label started at, so a node of the graph.
+    assert!(got.values().flatten().all(|c| got.contains_key(c)), "{got:?}");
+    let bridge = ids_by_name(&db)["bridge"];
+    let consecutive = sllpa(&db, "{randomSeed: 1, consecutiveIds: true}");
+    assert_eq!(named_overlapping(&db, &consecutive), want);
+    assert_eq!(consecutive[&bridge], [0, 1]);
+    // With a strength above one half, every node keeps one community.
+    let got = sllpa(&db, "{randomSeed: 1, minAssociationStrength: 0.6}");
+    assert!(got.values().all(|c| c.len() == 1), "{got:?}");
+
+    let names = ids_by_name(&db);
+    let side = |prefix: char| -> Vec<i64> { names.iter().filter(|(n, _)| n.starts_with(prefix) && *n != "bridge").map(|(_, i)| *i).collect() };
+    let (a, b) = (side('a'), side('b'));
+    let mut both = 0;
+    for seed in 0..40u64 {
+        let cfg = format!("{{maxIterations: 100, minAssociationStrength: 0.1, randomSeed: {seed}}}");
+        let got = sllpa_checked(&db, &cfg, &[], &[], None, (100, 0.1, seed), false);
+        // A community of all of one clique and the bridge, and none of the other.
+        let of = |mine: &[i64], other: &[i64]| {
+            got[&mine[0]].iter().any(|c| {
+                mine.iter().all(|n| got[n].contains(c)) && got[&bridge].contains(c) && other.iter().all(|n| !got[n].contains(c))
+            })
+        };
+        if of(&a, &b) && of(&b, &a) {
+            both += 1;
+        }
+    }
+    assert_eq!(both, 34);
+}
+
+/// `minAssociationStrength` drops the labels below it: higher strengths keep fewer
+/// memberships, never more than 1 / strength per node and at least one; 1 keeps exactly one.
+#[test]
+fn sllpa_min_association_strength() {
+    let db = Database::in_memory();
+    load(&db);
+    let nodes = edges(&db).0.len();
+    let mut last = usize::MAX;
+    for strength in [0.0, 0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1.0] {
+        let cfg = format!("{{minAssociationStrength: {strength}}}");
+        let got = sllpa_checked(&db, &cfg, &[], &[], None, (20, strength, 0), false);
+        let memberships: usize = got.values().map(Vec::len).sum();
+        assert!(memberships <= last, "{cfg}: {memberships} memberships after {last}");
+        last = memberships;
+        for (n, c) in &got {
+            assert!(!c.is_empty(), "{cfg}: node {n}");
+            if strength > 0.0 {
+                assert!(c.len() as f64 <= 1.0 / strength, "{cfg}: node {n} in {c:?}");
+            }
+        }
+        if strength == 0.0 {
+            assert!(got.values().filter(|c| c.len() > 2).count() > 20, "{cfg}: every label heard is kept");
+        }
+    }
+    assert_eq!(last, nodes, "one community each at strength 1");
+}
+
+/// The configuration of `algo.sllpa` is checked.
+#[test]
+fn sllpa_settings() {
+    let db = shared_cliques();
+    for (cfg, msg) in [
+        ("{maxIterations: 0}", "algo.sllpa: `maxIterations` must be from 1 to 1000000, not 0"),
+        ("{maxIterations: 1000001}", "algo.sllpa: `maxIterations` must be from 1 to 1000000, not 1000001"),
+        ("{minAssociationStrength: -0.1}", "algo.sllpa: `minAssociationStrength` must be from 0 to 1, not -0.1"),
+        ("{minAssociationStrength: 1.5}", "algo.sllpa: `minAssociationStrength` must be from 0 to 1, not 1.5"),
+        ("{minAssociationStrength: 'high'}", "algo.sllpa: `minAssociationStrength` must be a number, not STRING"),
+        ("{randomSeed: 1.5}", "algo.sllpa: `randomSeed` must be an integer, not FLOAT"),
+        ("{seedProperty: 'seed'}", "algo.sllpa: unknown setting `seedProperty`"),
+    ] {
+        let e = db.execute(&format!("CALL algo.sllpa({cfg})")).unwrap_err();
+        assert!(matches!(e, Error::Semantic(_)) && e.to_string().contains(msg), "{cfg}: {e}");
+    }
+    rows(&db, "MATCH ()-[r]->() SET r.w = 1");
+    rows(&db, "MATCH (a {name: 'a0'})-[r]->(b {name: 'a1'}) SET r.w = -2");
+    let e = db.execute("CALL algo.sllpa({relationshipWeightProperty: 'w'})").unwrap_err();
+    assert!(matches!(e, Error::Type(_)) && e.to_string().contains("algo.sllpa: a relationship weight"), "{e}");
+    // Weights steer the votes: with a0 – a1 heavy, the run differs from the unweighted one.
+    rows(&db, "MATCH ()-[r]->() WHERE r.w < 0 SET r.w = 50");
+    let heavy = sllpa_checked(&db, "{relationshipWeightProperty: 'w'}", &[], &[], Some("w"), (20, 0.2, 0), false);
+    assert_eq!(heavy.len(), 15);
+    // Null is left out, and an empty graph yields nothing.
+    assert_eq!(sllpa(&db, "{maxIterations: null, minAssociationStrength: null}"), sllpa(&db, ""));
+    assert!(sllpa(&Database::in_memory(), "").is_empty());
+}
+
+/// `algo.sllpa` gives the same communities on any number of CPU threads and on every run,
+/// on a graph large enough for each iteration to be split over them.
+#[test]
+fn sllpa_is_the_same_on_any_number_of_threads() {
+    let mut g = MemoryGraph::new();
+    let mut state = 0x511a_u64;
+    let ids: Vec<NodeId> = (0..30_000).map(|_| g.create_node(&[], BTreeMap::new()).unwrap()).collect();
+    for k in 0..90_000 {
+        // Mostly inside blocks of 15 nodes, some across; some self-loops; weights whole and
+        // fractional, some missing.
+        let mut uniform = || splitmix64(&mut state) as usize % ids.len();
+        let a = uniform();
+        let b = match k % 20 {
+            0 => a,
+            1 | 2 => uniform(),
+            _ => a / 15 * 15 + uniform() % 15,
+        };
+        let w = match k % 4 {
+            0 => None,
+            1 => Some(graphbuff::Value::Int((k % 7) as i64)),
+            _ => Some(graphbuff::Value::Float((k % 13) as f64 / 3.0)),
+        };
+        let props: BTreeMap<String, graphbuff::Value> = w.map(|w| ("weight".to_string(), w)).into_iter().collect();
+        g.create_relationship(ids[a], ids[b], ["A", "B"][k % 2], props).unwrap();
+    }
+    let db = Database::with_store(g);
+    for (types, weight, cfg) in [
+        (vec![], None, "{maxIterations: 10}"),
+        (vec!["B"], Some("weight"), "{maxIterations: 10, relationshipTypes: 'B', relationshipWeightProperty: 'weight', randomSeed: 5}"),
+    ] {
+        let seed = if weight.is_some() { 5 } else { 0 };
+        db.set_kernels(Arc::new(CpuKernels::with_threads(1)));
+        let want = sllpa_checked(&db, cfg, &[], &types, weight, (10, 0.2, seed), false);
+        let overlapping = want.values().filter(|c| c.len() > 1).count();
+        assert!(overlapping > 1_000, "{cfg}: {overlapping} overlapping nodes");
+        for threads in [2, 3, 8, 8] {
+            db.set_kernels(Arc::new(CpuKernels::with_threads(threads)));
+            assert!(sllpa(&db, cfg) == want, "{cfg}: {threads} threads");
+        }
+    }
+}
+
+/// `algo.sllpa.write` stores the list of community ids, and `algo.sllpa.stats` counts the
+/// communities and memberships.
+#[test]
+fn sllpa_write_and_stats() {
+    let db = shared_cliques();
+    let r = rows(&db, "CALL algo.sllpa.write({writeProperty: 'communities', randomSeed: 1}) YIELD communityCount, ranIterations, \
+                        overlappingNodeCount, communityDistribution, nodePropertiesWritten \
+                        RETURN communityCount, ranIterations, overlappingNodeCount, communityDistribution.min, \
+                        communityDistribution.max, communityDistribution.mean, nodePropertiesWritten");
+    use ResultValue::{Float, Int};
+    assert_eq!(r, [[Int(2), Int(20), Int(1), Int(8), Int(8), Float(8.0), Int(15)]]);
+    let stream = sllpa(&db, "{randomSeed: 1}");
+    let written: BTreeMap<i64, Vec<i64>> = rows(&db, "MATCH (n) RETURN id(n), n.communities")
+        .iter()
+        .map(|r| match &r[1] {
+            ResultValue::List(l) => (int(&r[0]), l.iter().map(int).collect()),
+            v => panic!("{v:?}"),
+        })
+        .collect();
+    assert_eq!(written, stream);
+    // The written lists are usable from Cypher: the bridge is in both.
+    let both = rows(&db, "MATCH (n) WHERE size(n.communities) = 2 RETURN n.name");
+    assert_eq!(both, [[ResultValue::String("bridge".into())]]);
+    // Stats match, with consecutive ids too, and the write changes nothing they read.
+    let stats = rows(&db, "CALL algo.sllpa.stats({randomSeed: 1, consecutiveIds: true}) YIELD communityCount, overlappingNodeCount \
+                            RETURN communityCount, overlappingNodeCount");
+    assert_eq!(stats, [[Int(2), Int(1)]]);
+    // With nodeLabels, only the covered nodes are written.
+    rows(&db, "MATCH (n) WHERE n.name STARTS WITH 'a' SET n:A");
+    rows(&db, "MATCH (n) REMOVE n.communities");
+    let r = rows(&db, "CALL algo.sllpa.write({writeProperty: 'communities', nodeLabels: 'A', consecutiveIds: true}) \
+                        YIELD nodePropertiesWritten, communityCount RETURN nodePropertiesWritten, communityCount");
+    assert_eq!(r, [[Int(7), Int(1)]]);
+    let lists = rows(&db, "MATCH (n) RETURN n.name, n.communities ORDER BY n.name");
+    assert!(lists.iter().all(|r| matches!(&r[0], ResultValue::String(s) if s.starts_with('a')) == (r[1] != ResultValue::Null)), "{lists:?}");
 }

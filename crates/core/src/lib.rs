@@ -32,6 +32,7 @@ pub mod maintenance;
 mod memory;
 pub mod persistent;
 pub mod rng;
+pub mod sllpa;
 pub mod spatial;
 mod storage;
 mod store;
@@ -44,7 +45,7 @@ pub use csr::{Csr, CsrAdjacency};
 pub use error::{Error, Result};
 pub use kernels::{
     Aggregates, Bits, CmpOp, Column, CpuKernels, ExpandBatch, Hop, KMeansMetric, Kernels, Mask, Num, VectorRows,
-    VectorScores, color_classes, dot_f32, hop_degree, label_mask, layouts, vector_row_score,
+    VectorPairScores, VectorScores, color_classes, dot_f32, hop_degree, label_mask, layouts, vector_row_score,
 };
 pub use hybrid::{HybridGraph, HybridOptions, SyncPolicy};
 pub use maintenance::{BackupInfo, CheckReport};
@@ -61,5 +62,6 @@ pub use temporal::{Duration, Temporal, TemporalKind};
 pub use tz::Tz;
 pub use leiden::{LeidenSettings, Refinement, leiden};
 pub use louvain::{LocalMoving, Levels, LouvainSettings, Proposal, dense_communities, louvain, move_classes};
+pub use sllpa::{LabelMemory, SllpaSettings, sllpa};
 pub use undirected::{CommunityWeights, RelWeights, UndirectedGraph};
 pub use value::{NodeId, Path, RelId, Value, format_float, take_items, write_quoted};
