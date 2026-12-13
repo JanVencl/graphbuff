@@ -339,6 +339,49 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3
 }
 ";
 
+/// Vector scores of rows against rows: for queries `slice.first ..` (as many as `p.n`
+/// divided by the `p.skip_self` rows), the score of every row (`p.arg` values, column by
+/// column, as in VECTORS) against that query row, query by query. The same operations in
+/// the same order as VECTORS with that row as the query, so the same values.
+const VECTOR_PAIRS: &str = r"
+@group(0) @binding(1) var<storage, read> rows: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+
+struct Slice {
+    first: u32,
+    unused0: u32,
+    unused1: u32,
+    unused2: u32,
+}
+
+@group(0) @binding(3) var<uniform> slice: Slice;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let j = idx(wg, nwg, lid);
+    if (j >= p.n) {
+        return;
+    }
+    let n = p.skip_self;
+    let d = p.arg;
+    let q = slice.first + j / n;
+    let i = j % n;
+    var s = 0.0;
+    if (p.slot == 0u) {
+        for (var k = 0u; k < d; k = k + 1u) {
+            s = s + rows[k * n + i] * rows[k * n + q];
+        }
+    } else {
+        for (var k = 0u; k < d; k = k + 1u) {
+            let x = rows[k * n + i] - rows[k * n + q];
+            s = s + x * x;
+        }
+    }
+    out[j] = s;
+}
+";
+
 /// Distance-1 colouring (Jones–Plassmann) over an undirected view, in rounds of `color`
 /// then `release`. `keys` holds each node's priority, compared as a 128-bit number (higher
 /// first); `waiting[v]`, how many neighbours above `v` have not released it yet (`NONE`
@@ -819,6 +862,10 @@ pub(crate) fn kmeans() -> String {
 
 pub(crate) fn vectors() -> String {
     format!("{COMMON}{VECTORS}")
+}
+
+pub(crate) fn vector_pairs() -> String {
+    format!("{COMMON}{VECTOR_PAIRS}")
 }
 
 pub(crate) fn vector_patch() -> String {
