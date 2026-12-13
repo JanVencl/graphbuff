@@ -29,7 +29,8 @@
 //!   `algo.localClusteringCoefficient`, `algo.k1coloring`, `algo.kcore`, `algo.bfs`;
 //! * community detection: `algo.labelPropagation`, `algo.louvain`, `algo.leiden`;
 //!   overlapping: `algo.sllpa`;
-//! * node vectors: `algo.kmeans` (clusters), `algo.knn` (a k-nearest-neighbour graph);
+//! * node vectors: `algo.kmeans` (clusters), `algo.hdbscan` (density-based clusters),
+//!   `algo.knn` (a k-nearest-neighbour graph);
 //! * community quality: `algo.modularity`, `algo.conductance`;
 //! * the `.stats` and writing `.write` forms of every graph algorithm above but `algo.bfs`
 //!   and the community quality ones, such as `algo.wcc.stats` and `algo.wcc.write`;
@@ -79,6 +80,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+mod hdbscan;
 mod kmeans;
 mod knn;
 mod modes;
@@ -1791,6 +1793,23 @@ fn register_builtins(p: &mut Procedures) {
                 similarity ('EUCLIDEAN' or 'COSINE'), computeSilhouette (false), randomSeed (0), \
                 consecutiveIds (false).",
             run: kmeans::algo_kmeans,
+        },
+    );
+    modes::register(
+        p,
+        NodeAlgorithm {
+            name: "algo.hdbscan",
+            columns: &["label"],
+            summary: &["nodeCount", "numberOfClusters", "numberOfNoisePoints", "clusterDistribution"],
+            writes: "its label",
+            description: "HDBSCAN clusters of the nodes' vectors in nodeProperty (required; lists of numbers of one \
+                dimension): core distances to the samples-th nearest other node, a minimum spanning tree of the \
+                mutual-reachability distances, its single-linkage hierarchy condensed to clusters of at least \
+                minClusterSize nodes, and the clusters of most stability (excess of mass). label: the smallest \
+                node id in the cluster, or with consecutiveIds 0, 1, 2, … in that order; -1 for noise. \
+                Distance: Euclidean, or 1 - cosine. Config: nodeLabels, nodeProperty, minClusterSize (5), \
+                samples (10), similarity ('EUCLIDEAN' or 'COSINE'), consecutiveIds (false).",
+            run: hdbscan::algo_hdbscan,
         },
     );
     knn::register(p);

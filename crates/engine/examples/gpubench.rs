@@ -7,7 +7,8 @@
 //! * The default of one million people makes 13 million relationships.
 //! * The undirected kernels (colouring, core values, label propagation) run on the
 //!   undirected view of every type; k-means assignment on one random 16-dimensional
-//!   vector per person, with 32 centroids; k-NN on the first 20,000 of those vectors.
+//!   vector per person, with 32 centroids; k-NN on the first 20,000 of those vectors,
+//!   HDBSCAN on the first 5,000.
 //!
 //! ```text
 //! cargo run --release -p graphbuff --features gpu --example gpubench
@@ -126,6 +127,17 @@ fn main() -> Result<()> {
             Ok(format!("{:x}", hash(&bits)))
         })?;
     }
+    // HDBSCAN: k-NN core distances on the backend, the rest on the CPU.
+    let hdbscan_n = n.min(HDBSCAN_VECTORS);
+    let (mut vectors, _) = kmeans_input(hdbscan_n, KMeansMetric::Euclidean);
+    vectors.truncate(hdbscan_n * KMEANS_DIMS);
+    let rows = VectorRows::new(KMEANS_DIMS, vectors);
+    row(&format!("HDBSCAN, {hdbscan_n} vectors, samples 10"), &|k| {
+        let threads = std::thread::available_parallelism().map_or(1, |t| t.get());
+        let labels = graphbuff_ann::hdbscan::clusters(k, &rows, VectorSimilarity::Euclidean, 10, 5, threads, &|| Ok(()))?;
+        let ids: Vec<u32> = labels.iter().map(|l| l.unwrap_or(u32::MAX)).collect();
+        Ok(format!("{:x}", hash(&ids)))
+    })?;
 
     // Cypher, with the planner choosing kernels (its cost model is the same for both
     // backends); columns and export built by an untimed first run.
@@ -182,6 +194,8 @@ fn hash(values: &[u32]) -> u64 {
 const KMEANS_DIMS: usize = 16;
 /// The vectors of the k-NN rows, at most.
 const KNN_VECTORS: usize = 20_000;
+/// The vectors HDBSCAN clusters: its spanning tree is O(n²).
+const HDBSCAN_VECTORS: usize = 5_000;
 const KMEANS_K: usize = 32;
 
 /// `n` random vectors (unit length for cosine) and the first `KMEANS_K` of them as centroids.

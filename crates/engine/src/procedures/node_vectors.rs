@@ -1,5 +1,5 @@
-//! The node vectors of the vector algorithms (`algo.kmeans`, `algo.knn`), checked the same
-//! way for both.
+//! The node vectors of the vector algorithms (`algo.kmeans`, `algo.hdbscan`, `algo.knn`),
+//! checked the same way for all.
 //!
 //! * [`read`] gives the vectors of a subgraph's nodes in node-id order, as `f32` rows (unit
 //!   length for cosine).

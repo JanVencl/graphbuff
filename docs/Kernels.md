@@ -78,6 +78,7 @@ the call; a null value counts as left out.
 | `algo.louvain(config)` | `node, communityId, intermediateCommunityIds` | Louvain communities as an undirected weighted graph; `relationshipWeightProperty` (none: weight 1), `seedProperty` (none), `maxLevels` (10), `maxIterations` (10), `tolerance` (0.0001), `gamma` (1.0), `includeIntermediateCommunities` (false), `consecutiveIds` (false), below |
 | `algo.leiden(config)` | `node, communityId, intermediateCommunityIds` | Leiden communities, each connected, as an undirected weighted graph; the settings of `algo.louvain` with `theta` (0.01) and `randomSeed` (0), below |
 | `algo.kmeans(config)` | `node, communityId, distanceFromCentroid, silhouette` | k-means clusters of a vector property; `nodeProperty` (required), `k` (10), `maxIterations` (10), `deltaThreshold` (0.05), `numberOfRestarts` (1), `initialSampler` (`'uniform'`), `seedCentroids` (none), `similarity` (`'EUCLIDEAN'`), `computeSilhouette` (false), `randomSeed` (0), `consecutiveIds` (false); no relationships, below |
+| `algo.hdbscan(config)` | `node, label` | density-based clusters of a vector property, -1 for noise; `nodeProperty` (required), `minClusterSize` (5), `samples` (10), `similarity` (`'EUCLIDEAN'`), `consecutiveIds` (false); no relationships, below |
 | `algo.knn(config)` | `node1, node2, similarity` | the exact k-nearest-neighbour graph of a vector property; `nodeProperty` (required), `topK` (10), `similarityCutoff` (0), `similarity` (`'COSINE'`); no relationships, below |
 | `algo.modularity(config)` | `communityId, modularity` | each community's share of the modularity of the communities in `communityProperty` (required); `relationshipWeightProperty` (none: weight 1), below |
 | `algo.conductance(config)` | `community, conductance` | each community's conductance; `communityProperty` (required), `relationshipWeightProperty` (none: weight 1), below |
@@ -464,6 +465,64 @@ YIELD node1, node2, similarity
 RETURN node1.title, node2.title, similarity
 ```
 
+`algo.hdbscan` clusters the nodes by the density of the vectors in property
+`nodeProperty`, with HDBSCAN; nodes in no dense region are noise. It reads no
+relationships: `relationshipTypes` and `orientation` are unknown settings.
+
+* Vectors: as for `algo.kmeans`, from the property or a vector index that keeps them,
+  with the same checks and errors.
+* `similarity`: `'EUCLIDEAN'` (the default) or `'COSINE'`, in any case. The distance is
+  Euclidean, or `1 - cos` (from 0 to 2) between the unit vectors. The squared distance or
+  the dot product of the two 32-bit vectors is summed in 64-bit floats in dimension
+  order, so a pair has the same distance both ways, bit for bit.
+* Steps:
+  1. Core distance: the distance to the `samples`-th nearest other node (the node itself
+     not counted), or to the farthest with fewer other nodes. The neighbours are those of
+     `algo.knn` (`graphbuff_ann::knn::top_k`; equal similarities by node id), and the
+     distance to each is computed again from the vectors rather than from the similarity.
+  2. Mutual-reachability distance of two nodes: the largest of their core distances and
+     their distance. A minimum spanning tree of it, by Prim from the first node: each step
+     adds the nearest node outside the tree, the smallest node id on a tie.
+  3. The single-linkage hierarchy of the tree's edges, the edges of one distance merged at
+     once. It depends only on which nodes are connected below each distance, so not on
+     which spanning tree a tie chose.
+  4. The condensed tree, from the top, with `λ = 1 / distance` (infinite at 0, for equal
+     vectors): where a cluster splits into two or more parts of at least `minClusterSize`
+     nodes, each becomes a new cluster; smaller parts fall out of the cluster as noise of
+     it. A cluster's stability is `Σ (λ_p - λ_birth)` over its nodes, `λ_p` where node
+     `p` leaves it.
+  5. Excess of mass, from the leaves up: a cluster is chosen unless its children's chosen
+     clusters have a larger total stability (on a tie, the cluster). The root, every node,
+     can be chosen if there are at least `minClusterSize` nodes; then there is no noise.
+  6. A node's label is its chosen cluster: the one it fell out of, or an ancestor of it.
+     A node under no chosen cluster is noise.
+* `minClusterSize` is at least 2, `samples` at least 1. With fewer nodes than
+  `minClusterSize`, every node is noise. A larger `samples` smooths the density: small
+  groups merge with their neighbours, or become noise.
+* `label` is the smallest node id in the cluster, or with `consecutiveIds` 0, 1, 2, … in
+  that order; -1 for noise.
+* Cost: the k-NN and the spanning tree each compute `n²` distances of `d` dimensions on
+  every core; memory is O(n·samples). About 6 seconds for 20,000 16-dimensional vectors on
+  4 cores, growing with `n²`: up to tens of thousands of nodes. The call can be
+  cancelled or time out between phases and every 256 steps of the tree.
+* The result is the same on any number of threads. On the GPU backend the k-NN scores run
+  on the GPU as for `algo.knn`, with the CPU's result bit for bit; the rest runs on the CPU
+  ([GPU kernels](#gpu-kernels)).
+* Names and columns follow Neo4j GDS's `gds.hdbscan.stream`, with `node` for `nodeId`.
+  Unlike GDS: the spanning tree is an exact Prim over all pairs rather than Borůvka over a
+  k-d tree, so `leafSize` is not taken; `similarity` is taken (GDS is Euclidean only);
+  labels are the smallest node ids, or with `consecutiveIds` consecutive, rather than
+  numbers of the condensed tree; the root is chosen only with at least `minClusterSize`
+  nodes; and vectors are read from a vector index where one keeps them.
+
+In Rust, `graphbuff_ann::hdbscan::clusters` clusters `VectorRows` with any kernels.
+
+```cypher
+CALL algo.hdbscan({nodeLabels: 'Doc', nodeProperty: 'embedding', minClusterSize: 10, similarity: 'COSINE'})
+YIELD node, label WHERE label <> -1
+RETURN label, count(*) AS size ORDER BY size DESC
+```
+
 `algo.triangleCount` and `algo.localClusteringCoefficient` count on the simple undirected
 graph of the chosen nodes and types: direction is ignored (`orientation` is accepted and
 ignored), parallel relationships and the two directions between a pair count once, and
@@ -538,6 +597,7 @@ the stream and stats forms they are unknown settings.
 | `algo.louvain` | `communityCount, ranLevels, modularity, modularities, didConverge, communityDistribution` | `communityId`, or with `includeIntermediateCommunities` the list `intermediateCommunityIds` |
 | `algo.leiden` | `communityCount, ranLevels, modularity, modularities, nodeCount, didConverge, communityDistribution` | as `algo.louvain` |
 | `algo.kmeans` | `communityDistribution, centroids, averageDistanceToCentroid, averageSilhouette` | `communityId` |
+| `algo.hdbscan` | `nodeCount, numberOfClusters, numberOfNoisePoints, clusterDistribution` | `label`, -1 for noise |
 | `algo.knn` | `nodesCompared, nodePairsConsidered, similarityPairs, similarityDistribution` | a relationship per row, with its `similarity` |
 | `algo.k1coloring` | `nodeCount, colorCount, ranIterations, didConverge` | `color` |
 | `algo.kcore` | `degeneracy` | `coreValue` |
@@ -549,6 +609,9 @@ The columns:
 
 * `nodeCount`: the nodes the computation covered (those of `nodeLabels`).
 * `componentCount`, `communityCount`: the distinct ids among them.
+* `numberOfClusters`, `numberOfNoisePoints` (HDBSCAN): the clusters, and the nodes labelled
+  -1. `clusterDistribution` is the sizes of the clusters, as `communityDistribution`; noise
+  is not counted in it.
 * `componentDistribution`, `communityDistribution`: the sizes of the components or
   communities. `min`, `max`, `p50`, `p75`, `p90`, `p95`, `p99` and `p999` are integers;
   `mean`, the nodes per component, is a float. For `algo.sllpa` a node counts in each of
@@ -753,11 +816,12 @@ distances and k-NN similarities bit for bit).
 | Core values (`algo.kcore`) | until 1,024 sweeps, then the CPU |
 | Label propagation iterations | when the weights give exact sums (below); long rows vote on the CPU |
 | k-means assignment (each Lloyd iteration of `algo.kmeans`) | 16 centroids or more (Euclidean), 48 or more (cosine); near ties on the CPU |
-| k-NN scores (`algo.knn`), one vector against all at a time | always; candidates near the cut scored again on the CPU |
+| k-NN scores (`algo.knn`, and the core distances of `algo.hdbscan`), one vector against all at a time | always; candidates near the cut scored again on the CPU |
 
 Filters, aggregates, Top-N, expansions, strongly connected components, SLLPA, Louvain,
 Leiden, k-means++ seeding, centroid updates, `distanceFromCentroid`, silhouettes, the
-choice of k-NN neighbours, modularity and conductance stay on the CPU, as do kernels
+choice of k-NN neighbours, the HDBSCAN spanning tree, hierarchy and cluster choice,
+modularity and conductance stay on the CPU, as do kernels
 reading fewer than 262,144 relationships (`WgpuKernels::with_min_work`; entries of the
 undirected view for colouring, core values and label propagation, and vector values for
 k-means and k-NN) and any the device cannot hold;
