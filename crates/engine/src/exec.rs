@@ -19,6 +19,7 @@ use graphbuff_cypher::ast::{
 };
 
 use crate::aggregate::{Accumulator, AggSpec, extract_aggregates};
+use crate::compiled::{Compiled, Layout};
 use crate::context::{Env, Executor, Frame, Row, Scope};
 use crate::ops::{cypher_eq, order_cmp};
 use crate::plan::{Item, Operator, PartPlan, QueryPlan};
@@ -1267,11 +1268,8 @@ impl Executor<'_> {
     pub(crate) fn projection_items(&self, star: bool, items: &[Item], scope: &Scope) -> Result<(Vec<Item>, Scope)> {
         let mut all: Vec<Item> = Vec::new();
         if star {
-            // `*` lists the variables in alphabetical order.
-            let mut names = scope.names().to_vec();
-            names.sort();
-            for name in &names {
-                all.push((name.clone(), Expr::Var(name.clone())));
+            for name in star_names(scope) {
+                all.push((name.clone(), Expr::Var(name)));
             }
         }
         all.extend(items.iter().cloned());
@@ -1327,9 +1325,9 @@ impl Executor<'_> {
     /// the source row, with the projected aliases shadowing its variables.
     pub(crate) fn sort_keys(&self, spec: &SortSpec<'_>, scope: &Scope, src: &Scope, row: &[Value]) -> Result<Vec<Value>> {
         let star = scope.len() - spec.items; // `*` columns come before the explicit items
+        let layout = Layout::Projected { scope, src };
         let mut out = Vec::with_capacity(spec.keys.len());
-        let mut env = None;
-        for (s, from) in spec.keys.iter().zip(&spec.from) {
+        for from in &spec.from {
             match from {
                 SortFrom::Item(i) => out.push(row[star + i].clone()),
                 SortFrom::Aggregate => {
@@ -1337,10 +1335,7 @@ impl Executor<'_> {
                         "ORDER BY can only use aggregates that also appear in the projection".into(),
                     ));
                 }
-                SortFrom::Eval => {
-                    let env = env.get_or_insert_with(|| Env::projected(scope, src, row));
-                    out.push(self.eval(&s.expr, env)?);
-                }
+                SortFrom::Eval(c) => out.push(self.eval_compiled(c, layout, row)?),
             }
         }
         Ok(out)
@@ -1442,31 +1437,39 @@ pub(crate) fn initial_bound(old_len: usize, new_len: usize) -> Vec<bool> {
     b
 }
 
+/// The variables `*` projects: those of `scope`, in alphabetical order.
+pub(crate) fn star_names(scope: &Scope) -> Vec<String> {
+    let mut names = scope.names().to_vec();
+    names.sort();
+    names
+}
+
 /// Where each `ORDER BY` key of a projection comes from, decided once per plan step.
 pub(crate) struct SortSpec<'a> {
     pub keys: &'a [SortItem],
     /// The number of explicit projection items.
     items: usize,
-    from: Vec<SortFrom>,
+    from: Vec<SortFrom<'a>>,
 }
 
-enum SortFrom {
+enum SortFrom<'a> {
     /// The value of projection item `i`.
     Item(usize),
     /// An aggregate that is not a projection item: an error.
     Aggregate,
     /// Evaluated over the projected row.
-    Eval,
+    Eval(Compiled<'a>),
 }
 
 impl<'a> SortSpec<'a> {
-    pub fn new(keys: &'a [SortItem], items: &[Item]) -> SortSpec<'a> {
+    /// `layout`: the projected rows the keys are computed on.
+    pub fn new(keys: &'a [SortItem], items: &[Item], layout: Layout<'_>) -> SortSpec<'a> {
         let from = keys
             .iter()
             .map(|s| match items.iter().position(|(_, e)| *e == s.expr) {
                 Some(i) => SortFrom::Item(i),
                 None if s.expr.contains_aggregate() => SortFrom::Aggregate,
-                None => SortFrom::Eval,
+                None => SortFrom::Eval(Compiled::new(&s.expr, layout)),
             })
             .collect();
         SortSpec {
@@ -1477,7 +1480,6 @@ impl<'a> SortSpec<'a> {
     }
 }
 
-/// Compares two rows' `ORDER BY` key values (from [`Executor::sort_keys`]).
 pub(crate) fn compare_sort_keys(keys: &[SortItem], a: &[Value], b: &[Value]) -> std::cmp::Ordering {
     for (i, s) in keys.iter().enumerate() {
         let o = order_cmp(&a[i], &b[i]);

@@ -35,6 +35,7 @@ mod accel;
 mod aggregate;
 mod batched;
 mod catalog;
+mod compiled;
 mod context;
 mod dbms;
 mod embed;
