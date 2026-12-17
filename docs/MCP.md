@@ -13,6 +13,13 @@ In `settings.toml` ([Configuration](Configuration.md)):
 bind = "127.0.0.1:7476"
 ```
 
+Or set env `GRAPHBUFF_MCP_BIND`, which overrides `mcp.bind`. In Docker, publish the port too:
+
+```sh
+docker run --rm -p 127.0.0.1:7475:7475 -p 127.0.0.1:7476:7476 \
+       -e GRAPHBUFF_MCP_BIND=0.0.0.0:7476 -e GRAPHBUFF_ADMIN_PASSWORD=change-me ghcr.io/janvencl/graphbuff
+```
+
 Restart the server; it says where the endpoint is:
 
 ```text

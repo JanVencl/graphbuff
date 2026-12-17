@@ -32,14 +32,11 @@ docker run --rm -p 127.0.0.1:7475:7475 -p 127.0.0.1:7687:7687 \
 
 ## Connect Claude Code or Cursor (MCP)
 
-MCP is off until you give it an address. With Docker: save
-[packaging/docker/settings.toml](packaging/docker/settings.toml), remove the `#` in front
-of `bind = "0.0.0.0:7476"` under `[mcp]`, then start the server with the file and port:
+MCP is off until you give it an address. With Docker, `GRAPHBUFF_MCP_BIND` turns it on:
 
 ```bash
-docker run -d --rm --name graphbuff -p 127.0.0.1:7475:7475 -p 127.0.0.1:7687:7687 -p 127.0.0.1:7476:7476 \
-       -v "$PWD/settings.toml:/etc/graphbuff/settings.toml:ro" \
-       -e GRAPHBUFF_ADMIN_PASSWORD=change-me ghcr.io/janvencl/graphbuff
+docker run -d --rm --name graphbuff -p 127.0.0.1:7475:7475 -p 127.0.0.1:7476:7476 \
+       -e GRAPHBUFF_MCP_BIND=0.0.0.0:7476 -e GRAPHBUFF_ADMIN_PASSWORD=change-me ghcr.io/janvencl/graphbuff
 docker exec -it graphbuff graphbuff-cli -u admin "CREATE TOKEN claude ACCESS WRITE"   # prints gbt_…
 claude mcp add --transport http graphbuff http://127.0.0.1:7476/mcp \
        --header "Authorization: Bearer gbt_…"

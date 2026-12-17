@@ -7,6 +7,9 @@ the same notes.
 
 ### Added
 
+- Env `GRAPHBUFF_MCP_BIND` overrides `mcp.bind`, so a container turns on the MCP endpoint
+  without a config file of its own: `docker run -e GRAPHBUFF_MCP_BIND=0.0.0.0:7476 -p
+  127.0.0.1:7476:7476 …`. Empty, it leaves the file's setting. See [MCP](docs/MCP.md).
 - `server.max_request_mb` (default 16) sets the largest HTTP request body or Bolt message
   (a query with its parameters). A larger one is refused with 413 over HTTP and
   `a message is larger than … bytes` over Bolt, as before at 16 MiB.

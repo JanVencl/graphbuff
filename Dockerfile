@@ -15,7 +15,8 @@
 # (default: admin) with the password in GRAPHBUFF_ADMIN_PASSWORD, or in the file named by
 # GRAPHBUFF_ADMIN_PASSWORD_FILE (a Docker secret: /run/secrets/NAME). Without them it asks
 # when run with `-it`, and otherwise stops. `-e GRAPHBUFF_TOKEN=...` adds a token that
-# logs in as an administrator.
+# logs in as an administrator. `-e GRAPHBUFF_MCP_BIND=0.0.0.0:7476` (with `-p ...:7476`)
+# turns on the MCP endpoint for AI agents.
 #
 # Offline, while no server uses the volume (the image has no shell, so name the binary):
 #

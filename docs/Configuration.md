@@ -26,8 +26,9 @@ line, or remove the `#` in front of one, and restart the server. Relative paths 
 relative to the file's folder, so the shipped `data = "../data"` puts the data folder next
 to the program. A misspelt section or setting, or a value of the wrong kind, stops the
 server with the file and line. The only settings outside the file are secrets for
-containers: env `GRAPHBUFF_TOKEN` overrides `security.token`, and the first
-administrator's `GRAPHBUFF_ADMIN_*` (see [Users and TLS](Users.md)).
+containers: env `GRAPHBUFF_TOKEN` overrides `security.token`, env `GRAPHBUFF_MCP_BIND`
+overrides `mcp.bind` (when not empty; see [MCP](MCP.md)), and the first administrator's
+`GRAPHBUFF_ADMIN_*` (see [Users and TLS](Users.md)).
 
 ```toml
 [server]
