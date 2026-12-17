@@ -945,6 +945,7 @@ fn top_n_equals_the_leading_rows_of_a_full_sort() {
         "MATCH (n:N) RETURN n.a AS a, count(*) AS c ORDER BY c DESC, a",
         "MATCH (n:N) WITH n.b AS b, n ORDER BY n.a LIMIT 50 RETURN b, n.i AS i",
         "UNWIND range(1, 2000) AS x RETURN x % 3 AS m ORDER BY m",
+        "MATCH (n:N) RETURN n.i AS i ORDER BY CASE WHEN n.i % 5 = 0 THEN null ELSE n.b END DESC, n.a",
     ];
     for q in queries {
         for (skip, limit) in [(0, 0), (0, 1), (0, 10), (5, 7), (0, 600), (100, 1500), (2990, 50)] {
@@ -1889,6 +1890,12 @@ fn reduce_expression() {
             ("reduce(s = 0, x IN null | s + x)", "null"),
             // Nested, and shadowing an outer name.
             ("reduce(s = 0, x IN [[1, 2], [3]] | s + reduce(t = 0, x IN x | t + x))", "6"),
+            // The accumulator seen from a nested comprehension, item by item.
+            ("reduce(s = 0, x IN [1, 2, 3] | s + size([y IN range(1, x) WHERE y <> s | y]))", "4"),
+            ("[x IN [1, null, 3] WHERE x IS NOT NULL]", "[1, 3]"),
+            ("[x IN [1, 2] | [y IN [x, x * 10] WHERE y > 1]]", "[[10], [2, 20]]"),
+            ("single(x IN [1, 2, 3] WHERE x = 2)", "true"),
+            ("any(x IN [null, 1] WHERE x = 2)", "null"),
         ],
     );
     // Outer variables are visible; works inside aggregation.

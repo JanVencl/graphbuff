@@ -15,7 +15,7 @@ use crate::plan::QueryPlan;
 use crate::ops::{add, arith, cypher_cmp, cypher_eq};
 
 /// Three-valued boolean: `None` is null.
-fn to_tri(v: Value, ctx: &str) -> Result<Option<bool>> {
+pub(crate) fn to_tri(v: Value, ctx: &str) -> Result<Option<bool>> {
     match v {
         Value::Null => Ok(None),
         Value::Bool(b) => Ok(Some(b)),
@@ -42,7 +42,7 @@ fn slice_bound(len: usize, i: i64) -> usize {
 }
 
 /// `NOT v`, `-v` and `+v`.
-fn eval_unary(op: UnaryOp, v: Value) -> Result<Value> {
+pub(crate) fn eval_unary(op: UnaryOp, v: Value) -> Result<Value> {
     match op {
         UnaryOp::Not => Ok(from_tri(to_tri(v, "NOT")?.map(|b| !b))),
         UnaryOp::Neg => match v {
@@ -122,7 +122,7 @@ impl Executor<'_> {
             .subshapes
             .borrow()
             .get(&source)
-            .filter(|s| s.outer.id() == env.scope.id() && s.locals.iter().eq(env.locals.iter().map(|(n, _)| n)))
+            .filter(|s| s.outer.id() == env.scope.id() && s.locals.iter().eq(env.locals.iter().map(|(n, _)| *n)))
             .map(start);
         let (sub, row) = match known {
             Some(found) => found,
@@ -153,10 +153,10 @@ impl Executor<'_> {
         env: &Env,
     ) -> Result<SubShape> {
         let mut names: Vec<String> = Vec::new();
-        let visible = env.scope.names().iter().chain(env.locals.iter().map(|(n, _)| n));
+        let visible = env.scope.names().iter().map(String::as_str).chain(env.locals.iter().map(|(n, _)| *n));
         for n in visible {
-            if !n.starts_with('\u{0}') && !names.contains(n) {
-                names.push(n.clone());
+            if !n.starts_with('\u{0}') && !names.iter().any(|m| m == n) {
+                names.push(n.to_string());
             }
         }
         let key = (source, names);
@@ -176,14 +176,14 @@ impl Executor<'_> {
             .scope
             .names()
             .iter()
-            .map(|n| match env.locals.iter().rposition(|(l, _)| l == n) {
+            .map(|n| match env.locals.iter().rposition(|(l, _)| *l == n) {
                 Some(i) => (true, Some(i)),
                 None => (false, env.scope.get(n)),
             })
             .collect();
         Ok(SubShape {
             outer: env.scope.clone(),
-            locals: env.locals.iter().map(|(n, _)| n.clone()).collect(),
+            locals: env.locals.iter().map(|(n, _)| n.to_string()).collect(),
             from,
             sub,
         })
@@ -249,12 +249,15 @@ impl Executor<'_> {
                 let Some(items) = self.list_operand(list, env, "reduce()")? else {
                     return Ok(Value::Null);
                 };
-                let mut value = self.eval(init, env)?;
+                let init = self.eval(init, env)?;
+                let with_acc = env.with_local(acc, init);
+                let mut child = with_acc.with_local(var, Value::Null);
                 for item in items {
-                    let child = env.with_local(acc, value).with_local(var, item);
-                    value = self.eval(expr, &child)?;
+                    child.set_last(0, item);
+                    let value = self.eval(expr, &child)?;
+                    child.set_last(1, value);
                 }
-                Ok(value)
+                Ok(child.locals.swap_remove(child.locals.len() - 2).1)
             }
             Expr::Quantified { kind, var, list, pred } => self.eval_quantified(*kind, var, list, pred, env),
             Expr::PatternPredicate(part) => Ok(Value::Bool(self.eval_pattern_predicate(part, env)?)),
@@ -404,8 +407,9 @@ impl Executor<'_> {
             return Ok(Value::Null);
         };
         let mut out = Vec::with_capacity(items.len());
+        let mut child = env.with_local(var, Value::Null);
         for item in items {
-            let child = env.with_local(var, item.clone());
+            child.set_last(0, item);
             if let Some(f) = filter
                 && !self.eval_predicate(f, &child)?
             {
@@ -413,7 +417,7 @@ impl Executor<'_> {
             }
             out.push(match map {
                 Some(m) => self.eval(m, &child)?,
-                None => item,
+                None => std::mem::take(&mut child.locals.last_mut().expect("the item").1),
             });
         }
         Ok(Value::list(out))
@@ -425,14 +429,17 @@ impl Executor<'_> {
             return Ok(Value::Null);
         };
         let (mut trues, mut nulls) = (0usize, 0usize);
-        for item in &items {
-            match to_tri(self.eval(pred, &env.with_local(var, item.clone()))?, "quantifier")? {
+        let total = items.len();
+        let mut child = env.with_local(var, Value::Null);
+        for item in items {
+            child.set_last(0, item);
+            match to_tri(self.eval(pred, &child)?, "quantifier")? {
                 Some(true) => trues += 1,
                 None => nulls += 1,
                 Some(false) => {}
             }
         }
-        let falses = items.len() - trues - nulls;
+        let falses = total - trues - nulls;
         Ok(match kind {
             Quantifier::All if falses > 0 => Value::Bool(false),
             Quantifier::All if nulls > 0 => Value::Null,
@@ -450,44 +457,60 @@ impl Executor<'_> {
     }
 
     fn eval_binary(&self, op: BinaryOp, l: &Expr, r: &Expr, env: &Env) -> Result<Value> {
+        self.binary(op, || self.eval(l, env), || self.eval(r, env))
+    }
+
+    /// `l op r`, with `AND`, `OR` and `XOR` in three-valued logic (`AND` and `OR`
+    /// evaluate `r` only when `l` does not decide).
+    pub(crate) fn binary(
+        &self,
+        op: BinaryOp,
+        l: impl FnOnce() -> Result<Value>,
+        r: impl FnOnce() -> Result<Value>,
+    ) -> Result<Value> {
         match op {
             BinaryOp::And => {
-                let a = to_tri(self.eval(l, env)?, "AND")?;
+                let a = to_tri(l()?, "AND")?;
                 if a == Some(false) {
                     return Ok(Value::Bool(false));
                 }
-                let b = to_tri(self.eval(r, env)?, "AND")?;
-                return Ok(match (a, b) {
+                let b = to_tri(r()?, "AND")?;
+                Ok(match (a, b) {
                     (_, Some(false)) => Value::Bool(false),
                     (Some(true), Some(true)) => Value::Bool(true),
                     _ => Value::Null,
-                });
+                })
             }
             BinaryOp::Or => {
-                let a = to_tri(self.eval(l, env)?, "OR")?;
+                let a = to_tri(l()?, "OR")?;
                 if a == Some(true) {
                     return Ok(Value::Bool(true));
                 }
-                let b = to_tri(self.eval(r, env)?, "OR")?;
-                return Ok(match (a, b) {
+                let b = to_tri(r()?, "OR")?;
+                Ok(match (a, b) {
                     (_, Some(true)) => Value::Bool(true),
                     (Some(false), Some(false)) => Value::Bool(false),
                     _ => Value::Null,
-                });
+                })
             }
             BinaryOp::Xor => {
-                let a = to_tri(self.eval(l, env)?, "XOR")?;
-                let b = to_tri(self.eval(r, env)?, "XOR")?;
-                return Ok(match (a, b) {
+                let a = to_tri(l()?, "XOR")?;
+                let b = to_tri(r()?, "XOR")?;
+                Ok(match (a, b) {
                     (Some(x), Some(y)) => Value::Bool(x != y),
                     _ => Value::Null,
-                });
+                })
             }
-            _ => {}
+            _ => {
+                let a = l()?;
+                let b = r()?;
+                self.binary_values(op, a, b)
+            }
         }
+    }
 
-        let a = self.eval(l, env)?;
-        let b = self.eval(r, env)?;
+    /// `a op b` for an operator that is not `AND`, `OR` or `XOR`.
+    fn binary_values(&self, op: BinaryOp, a: Value, b: Value) -> Result<Value> {
         match op {
             BinaryOp::Eq => Ok(from_tri(cypher_eq(&a, &b))),
             BinaryOp::Neq => Ok(from_tri(cypher_eq(&a, &b).map(|x| !x))),

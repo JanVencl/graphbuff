@@ -95,7 +95,8 @@ pub(crate) struct Env<'a> {
     pub scope: &'a Scope,
     pub row: &'a [Value],
     /// Locals shadow scope variables (list comprehension variables, projected aliases).
-    pub locals: Vec<(String, Value)>,
+    /// The last of a name wins.
+    pub locals: Vec<(&'a str, Value)>,
     /// Values of computed aggregates, referenced by `Expr::AggregateRef`.
     pub aggs: Option<&'a [Value]>,
 }
@@ -111,21 +112,39 @@ impl<'a> Env<'a> {
     }
 
     pub fn lookup(&self, name: &str) -> Option<&Value> {
-        if let Some((_, v)) = self.locals.iter().rev().find(|(n, _)| n == name) {
+        if let Some((_, v)) = self.locals.iter().rev().find(|(n, _)| *n == name) {
             return Some(v);
         }
         self.scope.get(name).and_then(|i| self.row.get(i))
     }
 
-    pub fn with_local(&self, name: &str, value: Value) -> Env<'a> {
-        let mut locals = self.locals.clone();
-        locals.push((name.to_string(), value));
+    /// This environment with one more local. In a loop over items, make it once and
+    /// change the value with [`Env::set_last`].
+    pub fn with_local<'b>(&'b self, name: &'b str, value: Value) -> Env<'b> {
+        let mut locals = Vec::with_capacity(self.locals.len() + 1);
+        locals.extend(self.locals.iter().cloned());
+        locals.push((name, value));
         Env {
             scope: self.scope,
             row: self.row,
             locals,
             aggs: self.aggs,
         }
+    }
+
+    /// Replaces the value of the local `back` places from the end (0: the last one).
+    pub fn set_last(&mut self, back: usize, value: Value) {
+        let i = self.locals.len() - 1 - back;
+        self.locals[i].1 = value;
+    }
+
+    /// An environment over `src` and the source part of a projected row (`row[k..]`, with
+    /// `k = scope.len()`), where the projected values (`row[..k]`) shadow its variables.
+    pub fn projected(scope: &'a Scope, src: &'a Scope, row: &'a [Value]) -> Env<'a> {
+        let k = scope.len();
+        let mut env = Env::new(src, &row[k..]);
+        env.locals = scope.names().iter().map(String::as_str).zip(row[..k].iter().cloned()).collect();
+        env
     }
 }
 

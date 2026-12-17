@@ -78,7 +78,14 @@ impl<'a> Stream<'a> for PathStream<'a> {
 /// A row filter; asks its input for `max` rows at a time until one passes.
 pub(super) struct FilterStream<'a> {
     pub(super) input: BoxStream<'a>,
-    pub(super) predicate: &'a Expr,
+    pub(super) predicate: Compiled<'a>,
+}
+
+impl<'a> FilterStream<'a> {
+    pub(super) fn new(input: BoxStream<'a>, predicate: &'a Expr) -> FilterStream<'a> {
+        let predicate = Compiled::new(predicate, Layout::of(input.scope(), input.hidden()));
+        FilterStream { input, predicate }
+    }
 }
 
 impl<'a> Stream<'a> for FilterStream<'a> {
@@ -95,22 +102,12 @@ impl<'a> Stream<'a> for FilterStream<'a> {
             let Some(batch) = self.input.next(ex, max)? else {
                 return Ok(None);
             };
-            let scope = self.input.scope();
-            let hidden = self.input.hidden();
+            // Between a projection and its `Select`, the projected values shadow the
+            // source row's variables.
+            let layout = Layout::of(self.input.scope(), self.input.hidden());
             let mut out = Vec::new();
             for row in batch {
-                let keep = match hidden {
-                    // Between a projection and its `Select`: the projected values
-                    // shadow the source row's variables.
-                    Some(src) => {
-                        let k = scope.len();
-                        let mut env = Env::new(src, &row[k..]);
-                        env.locals = scope.names().iter().cloned().zip(row[..k].iter().cloned()).collect();
-                        ex.eval_predicate(self.predicate, &env)?
-                    }
-                    None => ex.eval_predicate(self.predicate, &Env::new(scope, &row))?,
-                };
-                if keep {
+                if ex.compiled_predicate(&self.predicate, layout, &row)? {
                     out.push(row);
                 }
             }
@@ -124,7 +121,8 @@ impl<'a> Stream<'a> for FilterStream<'a> {
 /// Projected values followed by the source row (hidden until `Select`).
 pub(super) struct ProjectStream<'a> {
     pub(super) input: BoxStream<'a>,
-    pub(super) all: Vec<Item>,
+    /// The `*` columns, then the items, over rows of `hidden`.
+    pub(super) all: Vec<Compiled<'a>>,
     pub(super) scope: Scope,
     pub(super) hidden: Scope,
 }
@@ -144,13 +142,11 @@ impl<'a> Stream<'a> for ProjectStream<'a> {
         };
         let mut out = Vec::with_capacity(batch.len());
         for row in batch {
-            let mut vals = {
-                let env = Env::new(&self.hidden, &row);
-                self.all
-                    .iter()
-                    .map(|(_, e)| ex.eval(e, &env))
-                    .collect::<Result<Row>>()?
-            };
+            let layout = Layout::Plain(&self.hidden);
+            let mut vals = Vec::with_capacity(self.all.len() + row.len());
+            for c in &self.all {
+                vals.push(ex.eval_compiled(c, layout, &row)?);
+            }
             vals.extend(row);
             out.push(vals);
         }

@@ -19,6 +19,7 @@ use graphbuff_cypher::ast::{
 };
 
 use crate::aggregate::{Accumulator, AggSpec, extract_aggregates};
+use crate::compiled::{Compiled, Layout};
 use crate::context::{Env, Executor, Frame, Row, Scope};
 use crate::ops::{cypher_eq, order_cmp};
 use crate::plan::{Item, Operator, PartPlan, QueryPlan};
@@ -1267,11 +1268,8 @@ impl Executor<'_> {
     pub(crate) fn projection_items(&self, star: bool, items: &[Item], scope: &Scope) -> Result<(Vec<Item>, Scope)> {
         let mut all: Vec<Item> = Vec::new();
         if star {
-            // `*` lists the variables in alphabetical order.
-            let mut names = scope.names().to_vec();
-            names.sort();
-            for name in &names {
-                all.push((name.clone(), Expr::Var(name.clone())));
+            for name in star_names(scope) {
+                all.push((name.clone(), Expr::Var(name)));
             }
         }
         all.extend(items.iter().cloned());
@@ -1325,35 +1323,20 @@ impl Executor<'_> {
     /// The `ORDER BY` key values of one projected row (`scope` columns, then the source
     /// row in `src`). A key equal to a projection item reuses its value; other keys see
     /// the source row, with the projected aliases shadowing its variables.
-    pub(crate) fn sort_keys(
-        &self,
-        keys: &[SortItem],
-        items: &[Item],
-        scope: &Scope,
-        src: &Scope,
-        row: &[Value],
-    ) -> Result<Vec<Value>> {
-        let k = scope.len();
-        let star = k - items.len(); // `*` columns come before the explicit items
-        let mut out = Vec::with_capacity(keys.len());
-        for s in keys {
-            if let Some(i) = items.iter().position(|(_, e)| *e == s.expr) {
-                out.push(row[star + i].clone());
-                continue;
+    pub(crate) fn sort_keys(&self, spec: &SortSpec<'_>, scope: &Scope, src: &Scope, row: &[Value]) -> Result<Vec<Value>> {
+        let star = scope.len() - spec.items; // `*` columns come before the explicit items
+        let layout = Layout::Projected { scope, src };
+        let mut out = Vec::with_capacity(spec.keys.len());
+        for from in &spec.from {
+            match from {
+                SortFrom::Item(i) => out.push(row[star + i].clone()),
+                SortFrom::Aggregate => {
+                    return Err(Error::Semantic(
+                        "ORDER BY can only use aggregates that also appear in the projection".into(),
+                    ));
+                }
+                SortFrom::Eval(c) => out.push(self.eval_compiled(c, layout, row)?),
             }
-            if s.expr.contains_aggregate() {
-                return Err(Error::Semantic(
-                    "ORDER BY can only use aggregates that also appear in the projection".into(),
-                ));
-            }
-            let mut env = Env::new(src, &row[k..]);
-            env.locals = scope
-                .names()
-                .iter()
-                .cloned()
-                .zip(row[..k].iter().cloned())
-                .collect();
-            out.push(self.eval(&s.expr, &env)?);
         }
         Ok(out)
     }
@@ -1454,7 +1437,49 @@ pub(crate) fn initial_bound(old_len: usize, new_len: usize) -> Vec<bool> {
     b
 }
 
-/// Compares two rows' `ORDER BY` key values (from [`Executor::sort_keys`]).
+/// The variables `*` projects: those of `scope`, in alphabetical order.
+pub(crate) fn star_names(scope: &Scope) -> Vec<String> {
+    let mut names = scope.names().to_vec();
+    names.sort();
+    names
+}
+
+/// Where each `ORDER BY` key of a projection comes from, decided once per plan step.
+pub(crate) struct SortSpec<'a> {
+    pub keys: &'a [SortItem],
+    /// The number of explicit projection items.
+    items: usize,
+    from: Vec<SortFrom<'a>>,
+}
+
+enum SortFrom<'a> {
+    /// The value of projection item `i`.
+    Item(usize),
+    /// An aggregate that is not a projection item: an error.
+    Aggregate,
+    /// Evaluated over the projected row.
+    Eval(Compiled<'a>),
+}
+
+impl<'a> SortSpec<'a> {
+    /// `layout`: the projected rows the keys are computed on.
+    pub fn new(keys: &'a [SortItem], items: &[Item], layout: Layout<'_>) -> SortSpec<'a> {
+        let from = keys
+            .iter()
+            .map(|s| match items.iter().position(|(_, e)| *e == s.expr) {
+                Some(i) => SortFrom::Item(i),
+                None if s.expr.contains_aggregate() => SortFrom::Aggregate,
+                None => SortFrom::Eval(Compiled::new(&s.expr, layout)),
+            })
+            .collect();
+        SortSpec {
+            keys,
+            items: items.len(),
+            from,
+        }
+    }
+}
+
 pub(crate) fn compare_sort_keys(keys: &[SortItem], a: &[Value], b: &[Value]) -> std::cmp::Ordering {
     for (i, s) in keys.iter().enumerate() {
         let o = order_cmp(&a[i], &b[i]);

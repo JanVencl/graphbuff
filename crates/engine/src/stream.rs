@@ -19,15 +19,16 @@ use graphbuff_core::clock::Instant;
 use graphbuff_core::{
     Adjacency, Direction, Error, IndexEntity, NodeId, Path, RelId, Result, Scan, Value, ValueRange,
 };
-use graphbuff_cypher::ast::{Expr, NodePattern, RelPattern, SortItem, VarLength};
+use graphbuff_cypher::ast::{Expr, NodePattern, RelPattern, VarLength};
 
 use crate::context::{Env, Executor, Frame, Row, Scope};
 use crate::exec::Grouping;
-use crate::exec::compare_sort_keys;
+use crate::compiled::{Compiled, Layout};
+use crate::exec::{SortSpec, compare_sort_keys, star_names};
 use crate::seek::SeekKind;
 use crate::text_index::TextMatch;
 use crate::ops::cypher_eq;
-use crate::plan::{CompositeSeek, Item, MatchPlan, Operator, SeekSource, Start, Step, profile_key};
+use crate::plan::{CompositeSeek, MatchPlan, Operator, SeekSource, Start, Step, profile_key};
 
 mod basic;
 mod blocking;
@@ -154,8 +155,20 @@ fn build_op<'a>(ex: &'a Executor<'_>, op: &'a Operator, base: Frame) -> Result<B
         }
         O::Project { input, star, items } => {
             let input = build(ex, input, base)?;
-            let (all, scope) = ex.projection_items(*star, items, input.scope())?;
             let hidden = input.scope().clone();
+            let mut all = Vec::new();
+            let mut names = Vec::new();
+            if *star {
+                for name in star_names(&hidden) {
+                    all.push(Compiled::Slot(hidden.get(&name).expect("a variable of the scope")));
+                    names.push(name);
+                }
+            }
+            for (alias, e) in items {
+                all.push(Compiled::new(e, Layout::Plain(&hidden)));
+                names.push(alias.clone());
+            }
+            let scope = Scope::from_names(names)?;
             Box::new(ProjectStream {
                 input,
                 all,
@@ -172,11 +185,11 @@ fn build_op<'a>(ex: &'a Executor<'_>, op: &'a Operator, base: Frame) -> Result<B
         O::Sort { input, keys, items } => {
             let input = build(ex, input, base)?;
             let (scope, hidden) = (input.scope().clone(), input.hidden().cloned());
+            let src = hidden.clone().unwrap_or_default();
             let sorting = Sorting {
-                keys,
-                items,
+                spec: SortSpec::new(keys, items, Layout::Projected { scope: &scope, src: &src }),
                 scope: scope.clone(),
-                src: hidden.clone().unwrap_or_default(),
+                src,
                 keyed: Vec::new(),
             };
             Box::new(Blocking::new(input, scope, hidden, sorting))
@@ -190,10 +203,10 @@ fn build_op<'a>(ex: &'a Executor<'_>, op: &'a Operator, base: Frame) -> Result<B
         } => {
             let input = build(ex, input, base)?;
             let (scope, hidden) = (input.scope().clone(), input.hidden().cloned());
+            let src = hidden.clone().unwrap_or_default();
             Box::new(TopStream {
+                spec: SortSpec::new(keys, items, Layout::Projected { scope: &scope, src: &src }),
                 input: Some(input),
-                keys,
-                items,
                 skip: skip.as_ref(),
                 limit,
                 scope,
@@ -225,10 +238,7 @@ fn build_op<'a>(ex: &'a Executor<'_>, op: &'a Operator, base: Frame) -> Result<B
                 f: move |row: &mut Row| row.truncate(k),
             })
         }
-        O::Filter { input, predicate } => Box::new(FilterStream {
-            input: build(ex, input, base)?,
-            predicate,
-        }),
+        O::Filter { input, predicate } => Box::new(FilterStream::new(build(ex, input, base)?, predicate)),
         O::LoadCsv {
             input,
             headers,
