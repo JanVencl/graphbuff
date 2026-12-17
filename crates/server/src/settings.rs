@@ -245,8 +245,8 @@ pub const TEMPLATE: &str = r#"# graphbuff-server configuration (TOML).
 #
 # Change a setting by editing its line (remove the leading `#` to set one that is
 # commented out), then restart the server. Relative paths are relative to the folder of
-# this file. Env GRAPHBUFF_TOKEN overrides `security.token`; `graphbuff-server --config
-# FILE` (or env GRAPHBUFF_CONFIG) reads another file.
+# this file. Env GRAPHBUFF_TOKEN overrides `security.token` and env GRAPHBUFF_MCP_BIND
+# `mcp.bind`; `graphbuff-server --config FILE` (or env GRAPHBUFF_CONFIG) reads another file.
 
 [server]
 # HTTP address. 127.0.0.1 accepts this machine only; 0.0.0.0 every machine (then also
@@ -795,10 +795,14 @@ impl Config {
     }
 
     /// Applies the environment: GRAPHBUFF_TOKEN sets the token (a secret, kept out of the
-    /// file in containers).
+    /// file in containers); GRAPHBUFF_MCP_BIND sets `mcp.bind`, so a container can turn the
+    /// MCP endpoint on without a config file of its own.
     pub fn apply_env(&mut self) {
         if let Some(t) = std::env::var("GRAPHBUFF_TOKEN").ok().filter(|t| !t.is_empty()) {
             self.token = Some(t);
+        }
+        if let Some(b) = std::env::var("GRAPHBUFF_MCP_BIND").ok().filter(|b| !b.is_empty()) {
+            self.mcp_bind = Some(b);
         }
     }
 

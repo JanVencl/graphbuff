@@ -48,7 +48,7 @@ Settings:
   (mode, data folder, fsync, import and backup folders), [security] (token, TLS),
   [queries] (timeouts, GPU), [logs], [embedding] (text embedding models, in a build
   with the `embed` feature). Relative paths are relative to the file's folder.
-  Env GRAPHBUFF_TOKEN overrides security.token.
+  Env GRAPHBUFF_TOKEN overrides security.token, env GRAPHBUFF_MCP_BIND mcp.bind.
 
   Without storage.data, databases are kept in:
     Linux    $XDG_DATA_HOME/graphbuff (~/.local/share/graphbuff),

@@ -16,7 +16,7 @@ fn demo_movies_is_loaded_at_startup() {
     let mut child = Command::new(BIN)
         .arg("--config")
         .arg(config)
-        .env_remove("GRAPHBUFF_TOKEN")
+        .env_remove("GRAPHBUFF_TOKEN").env_remove("GRAPHBUFF_MCP_BIND")
         .env_remove("GRAPHBUFF_CONFIG")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

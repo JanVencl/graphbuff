@@ -73,7 +73,7 @@ fn stop_request_checkpoints_and_exits_zero() {
     ]));
     let mut cmd = Command::new(BIN);
     cmd.arg("--config").arg(&config);
-    cmd.env_remove("GRAPHBUFF_TOKEN").env_remove("GRAPHBUFF_CONFIG");
+    cmd.env_remove("GRAPHBUFF_TOKEN").env_remove("GRAPHBUFF_MCP_BIND").env_remove("GRAPHBUFF_CONFIG");
     let mut child = spawn(&mut cmd);
     let mut out = BufReader::new(child.stdout.take().unwrap());
     let mut listening = String::new();
@@ -118,7 +118,7 @@ fn stop_request_checkpoints_and_exits_zero() {
     // The data is there on the next start.
     let mut cmd = Command::new(BIN);
     cmd.arg("--config").arg(&config);
-    cmd.env_remove("GRAPHBUFF_TOKEN").env_remove("GRAPHBUFF_CONFIG");
+    cmd.env_remove("GRAPHBUFF_TOKEN").env_remove("GRAPHBUFF_MCP_BIND").env_remove("GRAPHBUFF_CONFIG");
     let mut child = spawn(&mut cmd);
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();

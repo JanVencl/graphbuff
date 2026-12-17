@@ -24,7 +24,7 @@ fn temp_dir(name: &str) -> PathBuf {
 /// Variables that would change where the server looks for its config file or what it
 /// does: none of the caller's.
 fn clean(cmd: &mut Command) -> &mut Command {
-    for key in ["GRAPHBUFF_TOKEN", "GRAPHBUFF_CONFIG", "GRAPHBUFF_ADMIN_USER", "GRAPHBUFF_ADMIN_PASSWORD_FILE"] {
+    for key in ["GRAPHBUFF_TOKEN", "GRAPHBUFF_MCP_BIND", "GRAPHBUFF_CONFIG", "GRAPHBUFF_ADMIN_USER", "GRAPHBUFF_ADMIN_PASSWORD_FILE"] {
         cmd.env_remove(key);
     }
     cmd.env("GRAPHBUFF_ADMIN_PASSWORD", "admin-password")
@@ -141,6 +141,33 @@ fn data_and_logs_go_to_the_data_folder() {
     stop(child);
     result.unwrap();
     let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn graphbuff_mcp_bind_turns_the_mcp_endpoint_on() {
+    let dir = temp_dir("mcp-env");
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("settings.toml");
+    std::fs::write(&config, "[server]\nbind = \"127.0.0.1:0\"\nbolt = \"\"\n\n[storage]\nmode = \"memory\"\n").unwrap();
+    let first_line = |env: Option<&str>| {
+        let mut cmd = Command::new(BIN);
+        clean(cmd.arg("--config").arg(&config));
+        if let Some(bind) = env {
+            cmd.env("GRAPHBUFF_MCP_BIND", bind);
+        }
+        let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        stop(child);
+        line
+    };
+    let off = first_line(None);
+    assert!(!off.contains("MCP on"), "{off}");
+    let on = first_line(Some("127.0.0.1:0"));
+    assert!(on.contains(", MCP on http://127.0.0.1:"), "{on}");
+    let empty = first_line(Some(""));
+    assert!(!empty.contains("MCP on"), "an empty GRAPHBUFF_MCP_BIND leaves the file's setting: {empty}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
