@@ -46,17 +46,16 @@ Cursor and other JSON-configured clients, Claude Desktop and the agent tools: [M
 
 ## Status
 
-GraphBuff is pre-1.0 (v0.7) and built by one person. Each release lists its changes,
+GraphBuff is pre-1.0 (v0.7.1) and built by one person. Each release lists its changes,
 breaking ones included, in [CHANGELOG.md](CHANGELOG.md). GPU kernels need a release built with
 the GPU: macOS, Windows or a Linux `-gpu` archive ([Install](./docs/Install.md)); the Docker
 image runs on the CPU.
 
-If GraphBuff is useful to you, **a ⭐ helps others find it**. Questions and ideas are
-welcome in [Discussions](https://github.com/JanVencl/graphbuff/discussions).
+Questions and ideas are welcome in [Discussions](https://github.com/JanVencl/graphbuff/discussions).
 
 ## Supported features
 * **Cypher** queries ([supported Cypher](./docs/Cypher.md))
-* **Bolt** ([Neo4j drivers](./docs/Bolt.md))
+* **Bolt** ([Drivers](./docs/Bolt.md))
 * **HTTP/JSON** ([REST API](./docs/HTTP.md))
 * **MCP** for AI agents such as Claude and Cursor ([details](./docs/MCP.md))
 * **user accounts** and **TLS** ([details](./docs/Users.md))
