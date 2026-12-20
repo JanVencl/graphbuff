@@ -18,6 +18,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_graphbuff-server");
 /// Every variable the server reads, so the caller's environment does not leak in.
 const VARS: &[&str] = &[
     "GRAPHBUFF_TOKEN",
+    "GRAPHBUFF_MCP_BIND",
     "GRAPHBUFF_ADMIN_USER",
     "GRAPHBUFF_ADMIN_PASSWORD",
     "GRAPHBUFF_ADMIN_PASSWORD_FILE",

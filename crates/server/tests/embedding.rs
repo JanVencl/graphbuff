@@ -18,7 +18,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_graphbuff-server");
 
 fn start(config: &Path) -> (Child, String) {
     let mut cmd = Command::new(BIN);
-    for key in ["GRAPHBUFF_TOKEN", "GRAPHBUFF_CONFIG", "GRAPHBUFF_ADMIN_USER", "GRAPHBUFF_ADMIN_PASSWORD_FILE"] {
+    for key in ["GRAPHBUFF_TOKEN", "GRAPHBUFF_MCP_BIND", "GRAPHBUFF_CONFIG", "GRAPHBUFF_ADMIN_USER", "GRAPHBUFF_ADMIN_PASSWORD_FILE"] {
         cmd.env_remove(key);
     }
     let mut child = cmd

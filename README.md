@@ -8,14 +8,54 @@
 [![Website](https://img.shields.io/badge/web-graphbuff.com-informational)](https://graphbuff.com)
 # GraphBuff
 
-## Graph database engine written in Rust and queried with **Cypher**.
+**An open-source graph database in Rust, built for AI agents.** Query it with Cypher,
+search by meaning with local embedding models, and let Claude Code or Cursor use your
+graphs over MCP.
 
-* High-performance, Low-memory footprint database.
-* Query and store graphs with millions of nodes and billions of relationships
+**[▶ Try it in your browser](https://graphbuff.com/playground)**: the engine compiled to
+WebAssembly, nothing to install.
+
+```bash
+docker run --rm -p 127.0.0.1:7475:7475 -p 127.0.0.1:7687:7687 \
+       -e GRAPHBUFF_ADMIN_PASSWORD=change-me ghcr.io/janvencl/graphbuff
+```
+
+## Why GraphBuff
+
+* **Made for agents.** A built-in MCP endpoint gives Claude Code, Cursor and your own
+  agents your graph, with per-agent API tokens that read only unless you allow writes.
+* **Embeddings in Cypher.** `vector.embed` runs local models inside the database, so
+  semantic search needs no API key and no separate vector store.
+* **Fits your stack.** Cypher over Bolt works with existing Neo4j drivers; one binary or
+  one Docker image; graph algorithms on any GPU through wgpu (Vulkan, Metal, Direct3D 12),
+  no CUDA.
+
+## Connect Claude Code or Cursor (MCP)
+
+MCP is off until you give it an address. With Docker, `GRAPHBUFF_MCP_BIND` turns it on:
+
+```bash
+docker run -d --rm --name graphbuff -p 127.0.0.1:7475:7475 -p 127.0.0.1:7476:7476 \
+       -e GRAPHBUFF_MCP_BIND=0.0.0.0:7476 -e GRAPHBUFF_ADMIN_PASSWORD=change-me ghcr.io/janvencl/graphbuff
+docker exec -it graphbuff graphbuff-cli -u admin "CREATE TOKEN claude ACCESS WRITE"   # prints gbt_…
+claude mcp add --transport http graphbuff http://127.0.0.1:7476/mcp \
+       --header "Authorization: Bearer gbt_…"
+```
+
+Cursor and other JSON-configured clients, Claude Desktop and the agent tools: [MCP](./docs/MCP.md).
+
+## Status
+
+GraphBuff is pre-1.0 (v0.7.1) and built by one person. Each release lists its changes,
+breaking ones included, in [CHANGELOG.md](CHANGELOG.md). GPU kernels need a release built with
+the GPU: macOS, Windows or a Linux `-gpu` archive ([Install](./docs/Install.md)); the Docker
+image runs on the CPU.
+
+Questions and ideas are welcome in [Discussions](https://github.com/JanVencl/graphbuff/discussions).
 
 ## Supported features
 * **Cypher** queries ([supported Cypher](./docs/Cypher.md))
-* **Bolt** ([Neo4j drivers](./docs/Bolt.md))
+* **Bolt** ([Drivers](./docs/Bolt.md))
 * **HTTP/JSON** ([REST API](./docs/HTTP.md))
 * **MCP** for AI agents such as Claude and Cursor ([details](./docs/MCP.md))
 * **user accounts** and **TLS** ([details](./docs/Users.md))
@@ -28,12 +68,9 @@
 * [More features](./docs/Features.md)
 
 ## Quick start
-```bash
-docker run --rm -p 127.0.0.1:7475:7475 -p 127.0.0.1:7687:7687 \
-       -e GRAPHBUFF_ADMIN_PASSWORD=change-me ghcr.io/janvencl/graphbuff
-```
-Starts HTTP/JSON server on `http://127.0.0.1:7475` and Bolt server on `bolt://127.0.0.1:7687`.
-Login with `admin` and the password `change-me`;
+
+The `docker run` at the top starts the HTTP/JSON server on `http://127.0.0.1:7475` and the
+Bolt server on `bolt://127.0.0.1:7687`. Log in as `admin` with the password `change-me`:
 
 ```bash
 curl -s -u admin:change-me http://127.0.0.1:7475/query -H 'Content-Type: application/json' \

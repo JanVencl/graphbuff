@@ -87,7 +87,8 @@ docker start graphbuff
 ```
 
 `-e GRAPHBUFF_TOKEN=s3cret` adds a token that logs in as an administrator, besides the
-accounts. Who can reach the ports is decided by `-p`: `-p 127.0.0.1:7475:7475` publishes a port to this machine
+accounts. `-e GRAPHBUFF_MCP_BIND=0.0.0.0:7476 -p 127.0.0.1:7476:7476` turns on the
+[MCP](MCP.md) endpoint for AI agents. Who can reach the ports is decided by `-p`: `-p 127.0.0.1:7475:7475` publishes a port to this machine
 only. A bind mount for `/data` (`-v ./data:/data`) must be writable by the container's user,
 uid 65532 (`sudo chown 65532 ./data` on Linux).
 
