@@ -3,9 +3,10 @@
 //! [`WgpuKernels`] implements [`Kernels`].
 //!
 //! * On the GPU: walk counts ([`Kernels::propagate`]), [`Kernels::bfs`], [`Kernels::wcc`],
-//!   [`Kernels::triangles`], [`Kernels::k1_coloring`], [`Kernels::k_core`], on devices with
-//!   64-bit floats [`Kernels::page_rank`], and in part [`Kernels::label_propagation_step`],
-//!   [`Kernels::louvain_local_moving`] and [`Kernels::kmeans_assign`] (below).
+//!   [`Kernels::triangles`], [`Kernels::k1_coloring`], [`Kernels::k_core`],
+//!   [`Kernels::scc`], on devices with 64-bit floats [`Kernels::page_rank`], and in part
+//!   [`Kernels::label_propagation_step`], [`Kernels::louvain_local_moving`] and
+//!   [`Kernels::kmeans_assign`] (below).
 //! * Results equal the CPU's exactly: integer work is order-independent, and PageRank sums
 //!   each node's shares in the CPU's order with additions only (divisions and damping stay
 //!   on the CPU).
@@ -23,8 +24,10 @@
 //!   [`KMEANS_MIN_CENTROIDS`] stay on the CPU.
 //! * k-core: by h-index iteration; after [`KCORE_SWEEPS`] sweeps without convergence the
 //!   CPU's peeling runs instead.
+//! * Strongly connected components: by forward–backward colouring with trimming; after
+//!   [`SCC_SWEEPS`] sweeps the CPU finds the components of the nodes left.
 //! * On [`CpuKernels`]: expand, filter, select, aggregates and Top-N (one pass over host
-//!   data, where the copy would cost as much as the pass), [`Kernels::scc`],
+//!   data, where the copy would cost as much as the pass),
 //!   [`Kernels::aggregate_communities`], [`Kernels::leiden_refinement`], [`Kernels::sllpa_listen`], kernels below
 //!   [`WgpuKernels::with_min_work`] relationships (entries of an undirected view, values of
 //!   k-means vectors), and anything the device cannot hold.
@@ -42,7 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use graphbuff_core::{
-    Aggregates, CmpOp, Column, CpuKernels, Csr, Direction, Error, ExpandBatch, Hop, KMeansMetric, Kernels,
+    Aggregates, Bits, CmpOp, Column, CpuKernels, Csr, Direction, Error, ExpandBatch, Hop, KMeansMetric, Kernels,
     LabelMemory, LeidenSettings, LocalMoving, LouvainSettings, Mask, Proposal, Refinement, Result, UndirectedGraph,
     Value, VectorPairScores, VectorRows, VectorScores, VectorSimilarity, hop_degree,
     kernels::tie_key,
@@ -88,6 +91,10 @@ pub const LP_NARROW: usize = 64;
 /// h-index sweeps of [`Kernels::k_core`] on the GPU before the CPU's peeling takes over.
 pub const KCORE_SWEEPS: u32 = 1024;
 
+/// Sweeps of [`Kernels::scc`] on the GPU (trimming, forward or backward colouring) before
+/// the CPU finds the components of the nodes left.
+pub const SCC_SWEEPS: u32 = 1024;
+
 /// Buffers kept for reuse between kernel calls.
 const POOLED: usize = 16;
 
@@ -125,6 +132,14 @@ struct Gpu {
     bfs: wgpu::ComputePipeline,
     wcc_hook: wgpu::ComputePipeline,
     wcc_jump: wgpu::ComputePipeline,
+    scc_trim_mark: wgpu::ComputePipeline,
+    scc_trim: wgpu::ComputePipeline,
+    scc_init: wgpu::ComputePipeline,
+    scc_forward: wgpu::ComputePipeline,
+    scc_forward_jump: wgpu::ComputePipeline,
+    scc_backward: wgpu::ComputePipeline,
+    scc_backward_jump: wgpu::ComputePipeline,
+    scc_assign: wgpu::ComputePipeline,
     triangles: wgpu::ComputePipeline,
     /// `None` without 64-bit float support.
     page_rank: Option<wgpu::ComputePipeline>,
@@ -450,6 +465,14 @@ impl Kernels for WgpuKernels {
     }
 
     fn scc(&self, csr: &Csr, types: &[u32], dir: Direction) -> Vec<u32> {
+        if dir == Direction::Both {
+            return self.wcc(csr, types);
+        }
+        if self.on_gpu(pull_work(csr, Direction::Both, types))
+            && let Some(r) = self.ran(self.gpu.scc(csr, types, &self.cpu))
+        {
+            return r;
+        }
         self.cpu.scc(csr, types, dir)
     }
 
@@ -1011,6 +1034,14 @@ impl Gpu {
             bfs: pipeline(shaders::bfs(), "main"),
             wcc_hook: pipeline(shaders::wcc(), "hook"),
             wcc_jump: pipeline(shaders::wcc(), "jump"),
+            scc_trim_mark: pipeline(shaders::scc(), "trim_mark"),
+            scc_trim: pipeline(shaders::scc(), "trim"),
+            scc_init: pipeline(shaders::scc(), "init"),
+            scc_forward: pipeline(shaders::scc(), "forward"),
+            scc_forward_jump: pipeline(shaders::scc(), "forward_jump"),
+            scc_backward: pipeline(shaders::scc(), "backward"),
+            scc_backward_jump: pipeline(shaders::scc(), "backward_jump"),
+            scc_assign: pipeline(shaders::scc(), "assign"),
             triangles: pipeline(shaders::triangles(), "main"),
             page_rank: f64.then(|| pipeline(shaders::page_rank(), "main")),
             vectors: pipeline(shaders::vectors(), "main"),
@@ -1537,6 +1568,120 @@ impl Gpu {
         }
         let out = self.finish(self.encoder(), &[(&labels, n as u64 * 4)])?;
         Some(out[0].get())
+    }
+
+    /// Strongly connected components by forward–backward colouring with trimming (see the
+    /// shader), [`BATCH`] sweeps per submission. Components are the same in both
+    /// directions, so this reads both layouts of every type whatever the direction. After
+    /// [`SCC_SWEEPS`] sweeps, `cpu` finds the components of the nodes left, in the subgraph
+    /// they induce: every component found so far is whole, so the others lie inside it.
+    fn scc(&self, csr: &Csr, types: &[u32], cpu: &CpuKernels) -> Option<Vec<u32>> {
+        const NONE: u32 = u32::MAX;
+        let n = csr.node_count();
+        if n == 0 {
+            return Some(Vec::new());
+        }
+        let layouts = |out: bool| types.iter().map(|&t| self.layout(csr, t, out)).collect::<Option<Vec<_>>>();
+        let (outs, ins) = (layouts(true)?, layouts(false)?);
+        let comp = self.input("components", bytes(&vec![NONE; n]))?;
+        let color = self.zeroed("colours", n as u64 * 4)?;
+        let back = self.zeroed("back colours", n as u64 * 4)?;
+        let has = self.zeroed("trim bits", n as u64 * 4)?;
+        let counts = self.zeroed("counts", u64::from(BATCH) * 4)?;
+        let state = [(3, &comp), (4, &color), (5, &back), (6, &has), (7, &counts)];
+        let mut sweeps = 0;
+        // Records `k` sweeps of `sweep` (given its slot) and returns each one's count.
+        let run = |sweeps: &mut u32, k: u32, sweep: &dyn Fn(&mut wgpu::CommandEncoder, u32)| {
+            let mut enc = self.encoder();
+            enc.clear_buffer(&counts, 0, None);
+            for b in 0..k {
+                sweep(&mut enc, b);
+            }
+            *sweeps += k;
+            let out = self.finish(enc, &[(&counts, u64::from(k) * 4)])?;
+            Some(out[0].get::<u32>())
+        };
+        // One dispatch, with the bindings of `state` it uses (an entry point's automatic
+        // layout has only those) and the rows of `layout`.
+        let pass = |enc: &mut wgpu::CommandEncoder, pipeline, uses: &[u32], arg, slot, layout: Option<&Arc<Layout>>| {
+            let params = self.params(n as u32, arg, false, slot);
+            let mut bufs: Vec<(u32, &wgpu::Buffer)> = state.iter().filter(|(b, _)| uses.contains(b)).copied().collect();
+            if let Some(l) = layout {
+                bufs.extend([(1, &l.offsets), (2, &l.targets)]);
+            }
+            self.dispatch_bound(enc, pipeline, &params, &bufs, n as u32);
+        };
+        let mut left = n;
+        'rounds: while left > 0 && sweeps < SCC_SWEEPS {
+            // Trim until a sweep finds no node without a predecessor or a successor.
+            loop {
+                let found = run(&mut sweeps, BATCH, &|enc, b| {
+                    for l in &ins {
+                        pass(enc, &self.scc_trim_mark, &[3, 6], 1, b, Some(l));
+                    }
+                    for l in &outs {
+                        pass(enc, &self.scc_trim_mark, &[3, 6], 2, b, Some(l));
+                    }
+                    pass(enc, &self.scc_trim, &[3, 6, 7], 0, b, None);
+                })?;
+                left -= found.iter().map(|&c| c as usize).sum::<usize>();
+                if left == 0 || found.contains(&0) {
+                    break;
+                }
+                if sweeps >= SCC_SWEEPS {
+                    break 'rounds;
+                }
+            }
+            if left == 0 {
+                break;
+            }
+            // Colour forward from the smallest node reaching each node, then backward.
+            let mut first = true;
+            let phases = [
+                (&ins, &self.scc_forward, [3, 4, 7].as_slice(), &self.scc_forward_jump, [3, 4, 7].as_slice()),
+                (&outs, &self.scc_backward, &[3, 4, 5, 7], &self.scc_backward_jump, &[3, 5, 7]),
+            ];
+            for (lists, step, step_uses, jump, jump_uses) in phases {
+                loop {
+                    let start = std::mem::take(&mut first);
+                    let changed = run(&mut sweeps, BATCH, &|enc, b| {
+                        if start && b == 0 {
+                            pass(enc, &self.scc_init, &[4, 5], 0, 0, None);
+                        }
+                        for l in lists {
+                            pass(enc, step, step_uses, 0, b, Some(l));
+                        }
+                        pass(enc, jump, jump_uses, 0, b, None);
+                    })?;
+                    if changed.contains(&0) {
+                        break;
+                    }
+                    if sweeps >= SCC_SWEEPS {
+                        break 'rounds;
+                    }
+                }
+            }
+            let found = run(&mut sweeps, 1, &|enc, _| pass(enc, &self.scc_assign, &[3, 4, 5, 7], 0, 0, None))?;
+            left -= found[0] as usize;
+        }
+        let out = self.finish(self.encoder(), &[(&comp, n as u64 * 4)])?;
+        let mut comp_host: Vec<u32> = out[0].get();
+        drop(out);
+        self.recycle([comp, color, back, has, counts]);
+        if left > 0 {
+            let mut keep = Bits::new(n);
+            for (j, &c) in comp_host.iter().enumerate() {
+                keep.set(j as u32, c == NONE);
+            }
+            let kept: Vec<u32> = keep.iter().collect();
+            let sub = csr.induced(&keep);
+            let names = csr.types();
+            let sub_types: Vec<u32> = types.iter().filter_map(|&t| sub.type_id(&names[t as usize])).collect();
+            for (s, c) in cpu.scc(&sub, &sub_types, Direction::Outgoing).into_iter().enumerate() {
+                comp_host[kept[s] as usize] = kept[c as usize];
+            }
+        }
+        Some(comp_host)
     }
 
     fn triangles(&self, n: usize, offsets: &[usize], targets: &[u32]) -> Option<Vec<u64>> {

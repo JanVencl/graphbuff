@@ -8,7 +8,7 @@ use graphbuff_core::{
     RelWeights, UndirectedGraph, Value, VectorRows, VectorSimilarity, color_classes, dense_communities, leiden, louvain,
     move_classes,
 };
-use graphbuff_gpu::{DEFAULT_MIN_WORK, KCORE_SWEEPS, LP_NARROW, LP_ROW, WgpuKernels};
+use graphbuff_gpu::{DEFAULT_MIN_WORK, KCORE_SWEEPS, LP_NARROW, LP_ROW, SCC_SWEEPS, WgpuKernels};
 
 fn gpu() -> Option<WgpuKernels> {
     match WgpuKernels::new() {
@@ -553,6 +553,135 @@ fn k_core_of_a_long_path_matches_the_cpu() {
         }
     }
     assert_eq!(gpu.error(), None);
+}
+
+/// A graph of `nodes` nodes and the relationships `rels` (from, to, type), with the nodes
+/// created in a random order, so that indexes do not follow the relationships.
+fn directed(seed: u64, nodes: usize, rels: &[(usize, usize, &str)]) -> Csr {
+    let mut rng = Rng(seed);
+    let mut g = MemoryGraph::new();
+    let mut ids: Vec<NodeId> = (0..nodes).map(|_| g.create_node(&[], BTreeMap::new()).unwrap()).collect();
+    for i in (1..nodes).rev() {
+        ids.swap(i, rng.below(i as u64 + 1) as usize);
+    }
+    for &(a, b, ty) in rels {
+        g.create_relationship(ids[a], ids[b], ty, BTreeMap::new()).unwrap();
+    }
+    Csr::build(&g).unwrap()
+}
+
+/// `nodes` nodes in blocks of `block`: mostly forward inside a block, some back, some
+/// to random nodes, so that there are components of many sizes; self-loops and parallel
+/// relationships of two types.
+fn blocks(seed: u64, nodes: usize, rels: usize, block: usize) -> Csr {
+    let mut rng = Rng(seed);
+    let mut list = Vec::with_capacity(rels + rels / 15);
+    for k in 0..rels {
+        let a = rng.below(nodes as u64) as usize;
+        let b = match k % 20 {
+            0 => a,
+            1 => rng.below(nodes as u64) as usize,
+            2..=5 => a / block * block + rng.below(block as u64) as usize,
+            _ => a + 1 + rng.below(3) as usize,
+        }
+        .min(nodes - 1);
+        let ty = ["A", "B"][k % 2];
+        list.push((a, b, ty));
+        if k % 15 == 0 {
+            list.push((a, b, ty));
+        }
+    }
+    directed(seed, nodes, &list)
+}
+
+/// `scc` on both backends, for every set of types and direction: the GPU's run on it.
+fn compare_scc(cpu: &CpuKernels, gpu: &WgpuKernels, csr: &Csr, what: &str) {
+    for types in type_sets(csr) {
+        for dir in DIRS {
+            let before = gpu.gpu_runs();
+            assert_eq!(cpu.scc(csr, &types, dir), gpu.scc(csr, &types, dir), "{what}: {dir:?} {types:?}");
+            assert_eq!(gpu.gpu_runs(), before + 1, "{what}: {dir:?} {types:?} ran on the GPU");
+        }
+    }
+}
+
+#[test]
+fn scc_matches_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let cpu = CpuKernels::new();
+    for (seed, nodes, rels, block) in [(1, 2, 3, 2), (2, 40, 80, 5), (3, 3_000, 4_500, 30), (4, 50_000, 120_000, 200)] {
+        compare_scc(&cpu, &gpu, &blocks(seed, nodes, rels, block), &format!("blocks of {block} in {nodes}"));
+    }
+    for (seed, nodes, rels) in [(5, 2_000, 9_000), (6, 70_000, 400_000)] {
+        compare_scc(&cpu, &gpu, &graph(seed, nodes, rels), &format!("{nodes} nodes"));
+    }
+    assert_eq!(gpu.error(), None);
+}
+
+/// The empty graph, nodes without relationships, self-loops, parallel relationships, one
+/// big cycle, many singletons and two cycles joined one way.
+#[test]
+fn scc_edge_cases_match_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let cpu = CpuKernels::new();
+    let n = 5_000;
+    let cycle: Vec<_> = (0..n).map(|i| (i, (i + 1) % n, "R")).collect();
+    // A DAG: every node points at some later ones.
+    let dag: Vec<_> = (0..n).flat_map(|i| [(i, (i * 7 + 1).min(n - 1), "R"), (i, (i + 3).min(n - 1), "S")]).collect();
+    // Self-loops on every node, parallel pairs, a two-way pair, a node on its own.
+    let loops = [(0, 0, "R"), (0, 0, "R"), (1, 1, "S"), (2, 3, "R"), (2, 3, "R"), (3, 4, "R"), (4, 3, "S")];
+    // Two cycles of 1,000 with one relationship between them, a type each, the last one
+    // the other way round.
+    let mut joined: Vec<_> = (0..1_000).map(|i| (i, (i + 1) % 1_000, "A")).collect();
+    joined.extend((0..1_000).map(|i| (1_000 + (i + 1) % 1_000, 1_000 + i, "B")));
+    joined.push((5, 1_500, "C"));
+    let cases = [
+        ("the empty graph", directed(1, 0, &[])),
+        ("one node", directed(2, 1, &[])),
+        ("nodes without relationships", directed(3, 300, &[])),
+        ("self-loops and parallel relationships", directed(4, 6, &loops)),
+        ("one cycle", directed(5, n, &cycle)),
+        ("a DAG", directed(6, n, &dag)),
+        ("two cycles", directed(7, 2_000, &joined)),
+    ];
+    for (what, csr) in &cases {
+        compare_scc(&cpu, &gpu, csr, what);
+    }
+    // The cycle is one component, the DAG a component per node.
+    let all = cases[4].1.type_ids(&[]);
+    assert!(gpu.scc(&cases[4].1, &all, Direction::Outgoing).iter().all(|&c| c == 0));
+    let all = cases[5].1.type_ids(&[]);
+    assert_eq!(gpu.scc(&cases[5].1, &all, Direction::Incoming), (0..n as u32).collect::<Vec<_>>());
+    assert_eq!(gpu.error(), None);
+}
+
+/// A path is trimmed about one node per sweep from each end; past [`SCC_SWEEPS`] sweeps
+/// the CPU finds the components of the nodes left. With a relationship back to the start
+/// it is one component, found in a few sweeps.
+#[test]
+fn scc_of_a_long_path_matches_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let cpu = CpuKernels::new();
+    for len in [200, 4 * SCC_SWEEPS as usize, 200_000] {
+        let mut rels: Vec<_> = (1..len).map(|i| (i - 1, i, "P")).collect();
+        rels.push((len - 1, 0, "C"));
+        compare_scc(&cpu, &gpu, &directed(len as u64, len, &rels), &format!("a path of {len}"));
+    }
+    assert_eq!(gpu.error(), None);
+}
+
+/// The GPU's result, and the CPU's part of it after [`SCC_SWEEPS`], on 1, 2 and 8 threads.
+#[test]
+fn scc_is_the_same_on_any_number_of_threads() {
+    let cpu = CpuKernels::with_threads(1);
+    let path: Vec<_> = (1..5 * SCC_SWEEPS as usize).map(|i| (i - 1, i, "P")).collect();
+    let cases = [blocks(11, 20_000, 40_000, 50), directed(12, 5 * SCC_SWEEPS as usize, &path)];
+    for threads in [1, 2, 8] {
+        let Some(gpu) = gpu_with(threads) else { return };
+        for csr in &cases {
+            compare_scc(&cpu, &gpu, csr, &format!("{threads} threads"));
+        }
+    }
 }
 
 /// Three steps of label propagation from `start`, on both backends, with seeds whose

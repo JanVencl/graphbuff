@@ -2375,6 +2375,7 @@ fn named_components(ids: &BTreeMap<String, i64>, groups: &[&[&str]], consecutive
 #[test]
 fn scc_of_the_gds_example() {
     let db = Database::in_memory();
+    gpu_backend(&db);
     rows(
         &db,
         "CREATE (alice:User {name: 'Alice'}), (bridget:User {name: 'Bridget'}), \
@@ -2443,6 +2444,7 @@ fn scc_known_answers() {
     for (what, statements, want) in cases {
         for loops in [false, true] {
             let db = Database::in_memory();
+            gpu_backend(&db);
             for s in &statements {
                 rows(&db, s);
             }
@@ -2471,6 +2473,7 @@ fn scc_known_answers() {
 #[test]
 fn scc_edge_cases() {
     let db = Database::in_memory();
+    gpu_backend(&db);
     // L: a → b → c → a, the first twice, with b ⇄ d two ways; e → a. M: c → e, which joins
     // e to the cycle, and f → g twice, g ⇄ h. g is a Q.
     rows(
@@ -2541,6 +2544,7 @@ fn scc_of_a_long_path() {
     g.create_relationship(ids[N - 1], ids[0], "C", BTreeMap::new()).unwrap();
     g.commit().unwrap();
     let db = Database::with_store(g);
+    gpu_backend(&db);
     let q = |cfg: &str| {
         let q = format!(
             "CALL algo.scc({cfg}) YIELD componentId RETURN count(*), count(DISTINCT componentId), max(componentId)"
@@ -5314,7 +5318,7 @@ fn kmeans_is_the_same_on_any_number_of_threads() {
     }
 }
 
-/// With the `gpu` feature and a GPU: `algo.k1coloring`, `algo.kcore`,
+/// With the `gpu` feature and a GPU: `algo.scc`, `algo.k1coloring`, `algo.kcore`,
 /// `algo.labelPropagation`, `algo.louvain`, `algo.leiden`, `algo.kmeans` and `algo.knn` give the same rows on the GPU backend as on
 /// the CPU, bit for bit, over a graph with hubs, self-loops and parallel relationships.
 #[cfg(feature = "gpu")]
@@ -5352,6 +5356,8 @@ fn community_procedures_are_the_same_on_the_gpu() {
     let db = Database::with_store(g);
     let cpu = Arc::new(CpuKernels::new());
     for q in [
+        "CALL algo.scc() YIELD node, componentId RETURN id(node), componentId",
+        "CALL algo.scc({relationshipTypes: 'A', orientation: 'REVERSE'}) YIELD node, componentId RETURN id(node), componentId",
         "CALL algo.k1coloring({randomSeed: 5}) YIELD node, color RETURN id(node), color",
         "CALL algo.kcore({relationshipTypes: 'A'}) YIELD node, coreValue RETURN id(node), coreValue",
         "CALL algo.labelPropagation() YIELD node, communityId RETURN id(node), communityId",

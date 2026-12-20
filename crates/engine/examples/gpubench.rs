@@ -91,6 +91,7 @@ fn main() -> Result<()> {
         Ok(format!("{:?}", d.iter().filter(|&&x| x != u32::MAX).max()))
     })?;
     row("WCC", &|k| Ok(format!("{:?}", k.wcc(&csr, &all).iter().sum::<u32>())))?;
+    row("SCC", &|k| Ok(format!("{:x}", hash(&k.scc(&csr, &all, Direction::Outgoing)))))?;
     row("PageRank, 20 iterations", &|k| {
         let (s, it, _) = k.page_rank(&csr, &all, Direction::Outgoing, 0.85, 20, 0.0);
         Ok(format!("{it} {:x}", s.iter().fold(0u64, |h, x| h.rotate_left(5) ^ x.to_bits())))
