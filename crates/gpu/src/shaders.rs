@@ -208,6 +208,168 @@ fn jump(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3
 }
 ";
 
+/// Strongly connected components by forward–backward colouring, over the nodes whose
+/// `comp` is still `NONE` (left). A round is: trim, colour forward, colour backward, assign.
+///
+/// * `trim_mark` sets bit `arg` of `has[j]` if row `j` of one layout has an entry other than
+///   `j` that is left (bit 1 over the incoming layouts, bit 2 over the outgoing ones).
+///   `trim` then makes each left node without both bits a component of its own, and
+///   clears `has`.
+/// * `init` starts `color` and `back` at the node's own index.
+/// * `forward` (incoming layouts) and `forward_jump`: `color[j]` becomes the smallest left
+///   node that reaches `j`. Each value is a left node reaching `j`, so jumping to
+///   `color[color[j]]` keeps that true.
+/// * `backward` (outgoing layouts) and `backward_jump`: `back[j]` becomes the smallest node
+///   of `j`'s colour that `j` reaches through nodes of that colour.
+/// * `assign`: a node with `back[j] == color[j]` reaches the smallest node of its colour,
+///   which reaches it, so it is in that node's component, and that node is the smallest
+///   one there.
+///
+/// Every pass flags or counts its changes in `counts[slot]`.
+const SCC: &str = r"
+@group(0) @binding(1) var<storage, read> offsets: array<u32>;
+@group(0) @binding(2) var<storage, read> targets: array<u32>;
+@group(0) @binding(3) var<storage, read_write> comp: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read_write> color: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read_write> back: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> has: array<u32>;
+@group(0) @binding(7) var<storage, read_write> counts: array<atomic<u32>>;
+
+const NONE: u32 = 0xffffffffu;
+
+fn left(i: u32) -> bool {
+    return atomicLoad(&comp[i]) == NONE;
+}
+
+@compute @workgroup_size(256)
+fn trim_mark(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let j = idx(wg, nwg, lid);
+    if (j >= p.n || (has[j] & p.arg) != 0u || !left(j)) {
+        return;
+    }
+    let end = offsets[j + 1u];
+    for (var k = offsets[j]; k < end; k = k + 1u) {
+        let i = targets[k];
+        if (i != j && left(i)) {
+            has[j] = has[j] | p.arg;
+            return;
+        }
+    }
+}
+
+@compute @workgroup_size(256)
+fn trim(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let j = idx(wg, nwg, lid);
+    if (j >= p.n) {
+        return;
+    }
+    let h = has[j];
+    has[j] = 0u;
+    if (h != 3u && left(j)) {
+        atomicStore(&comp[j], j);
+        atomicAdd(&counts[p.slot], 1u);
+    }
+}
+
+@compute @workgroup_size(256)
+fn init(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let j = idx(wg, nwg, lid);
+    if (j >= p.n) {
+        return;
+    }
+    atomicStore(&color[j], j);
+    atomicStore(&back[j], j);
+}
+
+@compute @workgroup_size(256)
+fn forward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let j = idx(wg, nwg, lid);
+    if (j >= p.n || !left(j)) {
+        return;
+    }
+    let end = offsets[j + 1u];
+    for (var k = offsets[j]; k < end; k = k + 1u) {
+        let i = targets[k];
+        if (left(i)) {
+            let l = atomicLoad(&color[i]);
+            if (l < atomicLoad(&color[j])) {
+                atomicMin(&color[j], l);
+                atomicStore(&counts[p.slot], 1u);
+            }
+        }
+    }
+}
+
+@compute @workgroup_size(256)
+fn forward_jump(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let j = idx(wg, nwg, lid);
+    if (j >= p.n || !left(j)) {
+        return;
+    }
+    let l = atomicLoad(&color[j]);
+    let ll = atomicLoad(&color[l]);
+    if (ll < l) {
+        atomicMin(&color[j], ll);
+        atomicStore(&counts[p.slot], 1u);
+    }
+}
+
+@compute @workgroup_size(256)
+fn backward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let j = idx(wg, nwg, lid);
+    if (j >= p.n || !left(j)) {
+        return;
+    }
+    let c = atomicLoad(&color[j]);
+    let end = offsets[j + 1u];
+    for (var k = offsets[j]; k < end; k = k + 1u) {
+        let i = targets[k];
+        if (left(i) && atomicLoad(&color[i]) == c) {
+            let b = atomicLoad(&back[i]);
+            if (b < atomicLoad(&back[j])) {
+                atomicMin(&back[j], b);
+                atomicStore(&counts[p.slot], 1u);
+            }
+        }
+    }
+}
+
+@compute @workgroup_size(256)
+fn backward_jump(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let j = idx(wg, nwg, lid);
+    if (j >= p.n || !left(j)) {
+        return;
+    }
+    let b = atomicLoad(&back[j]);
+    let bb = atomicLoad(&back[b]);
+    if (bb < b) {
+        atomicMin(&back[j], bb);
+        atomicStore(&counts[p.slot], 1u);
+    }
+}
+
+@compute @workgroup_size(256)
+fn assign(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let j = idx(wg, nwg, lid);
+    if (j >= p.n || !left(j)) {
+        return;
+    }
+    let c = atomicLoad(&color[j]);
+    if (atomicLoad(&back[j]) == c) {
+        atomicStore(&comp[j], c);
+        atomicAdd(&counts[p.slot], 1u);
+    }
+}
+";
+
 /// Triangles over oriented neighbour lists (each undirected edge at its lower-ranked
 /// end): for nodes `arg .. arg + n`, every entry `v` of row `u` intersects the rows of `u`
 /// and `v`; each common entry is a triangle, counted at its three nodes. A count that
@@ -1166,6 +1328,10 @@ pub(crate) fn wcc() -> String {
     format!("{COMMON}{WCC}")
 }
 
+pub(crate) fn scc() -> String {
+    format!("{COMMON}{SCC}")
+}
+
 pub(crate) fn triangles() -> String {
     format!("{COMMON}{TRIANGLES}")
 }
@@ -1186,6 +1352,7 @@ mod tests {
             ("mask", super::mask()),
             ("bfs", super::bfs()),
             ("wcc", super::wcc()),
+            ("scc", super::scc()),
             ("triangles", super::triangles()),
             ("page_rank", super::page_rank()),
             ("vectors", super::vectors()),

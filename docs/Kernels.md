@@ -144,8 +144,9 @@ CALL algo.wcc.write({seedProperty: 'component', writeProperty: 'component'});
   `'UNDIRECTED'` gives the weakly connected components, the same as `algo.wcc`.
 * Tarjan's algorithm with an explicit stack, linear in nodes and relationships; a path of
   millions of nodes does not overflow the thread's stack. The partition is unique and the
-  ids follow from it, so the result does not depend on the number of threads; it runs on
-  the CPU with the GPU backend too.
+  ids follow from it, so the result does not depend on the number of threads. The GPU
+  backend finds the components by forward–backward colouring
+  ([GPU kernels](#gpu-kernels)), with the same result.
 * Names and columns follow Neo4j GDS's `gds.scc.stream`, with `node` for `nodeId`; GDS
   numbers its components another way.
 
@@ -833,12 +834,13 @@ distances and k-NN similarities bit for bit).
 | PageRank | on devices with 64-bit floats |
 | Colouring (`algo.k1coloring`, and the colour classes of label propagation) | always |
 | Core values (`algo.kcore`) | until 1,024 sweeps, then the CPU |
+| Strongly connected components (`algo.scc`) | until 1,024 sweeps, then the CPU for the nodes left |
 | Label propagation iterations | when the weights give exact sums (below); long rows vote on the CPU |
 | Louvain and Leiden local moving (each colour's picks) | when the weights give exact sums (below); long rows and close gains on the CPU |
 | k-means assignment (each Lloyd iteration of `algo.kmeans`) | 16 centroids or more (Euclidean), 48 or more (cosine); near ties on the CPU |
 | k-NN scores (`algo.knn`, and the core distances of `algo.hdbscan`), batches of vectors against all, the next batch scored while the CPU picks the neighbours of one | always; candidates near the cut scored again on the CPU |
 
-Filters, aggregates, Top-N, expansions, strongly connected components, SLLPA, Louvain's
+Filters, aggregates, Top-N, expansions, SLLPA, Louvain's
 and Leiden's moves and aggregation, Leiden's refinement, k-means++ seeding, centroid
 updates, `distanceFromCentroid`, silhouettes, the choice of k-NN neighbours, the HDBSCAN
 spanning tree, hierarchy and cluster choice, modularity and conductance stay on the CPU,
@@ -862,6 +864,23 @@ after a device error the backend runs everything on the CPU.
   Sweeps update in place and visit only nodes whose neighbours changed. A path converges
   about one node per sweep, so after 1,024 sweeps without convergence the CPU's peeling
   runs instead.
+* **Strongly connected components**: forward–backward colouring with trimming, in
+  rounds, over the nodes not yet in a component. Both directions give the same
+  components, so every direction reads both layouts; `UNDIRECTED` runs the GPU's weakly
+  connected components. A round:
+  * Trim: a node with no predecessor or no successor among the nodes left (itself aside)
+    is a component of its own; repeated until a sweep finds none.
+  * Colour forward: each node takes the smallest node that reaches it, by minimum-label
+    propagation with pointer jumping.
+  * Colour backward: each node takes the smallest node of its colour that it reaches
+    through nodes of that colour, the same way.
+  * A node whose two colours are equal is in the component of that node, the smallest
+    one there. So the ids are the CPU's.
+
+  Each round finishes at least the component of the smallest node left. A path takes
+  about a round, or a trim sweep, per node, so after 1,024 sweeps the CPU's Tarjan runs on
+  the subgraph of the nodes left. The components found so far are whole, so the rest lie
+  inside that subgraph.
 * **Label propagation**: one dispatch per colour class; each node's vote depends only on
   the labels before its class. Ties are ranked with the CPU's 32-bit hash. The CPU adds each label's weights in `f64`, the GPU in
   whole numbers. So a call runs on the GPU only when every weight is a whole multiple of

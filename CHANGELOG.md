@@ -71,8 +71,11 @@ the same notes.
   `orientation` `NATURAL` (default) and `REVERSE` give the same components, `UNDIRECTED`
   the weakly connected ones. Takes `nodeLabels` and `relationshipTypes`. In Rust:
   `Kernels::scc`, Tarjan's algorithm with an explicit stack (no recursion, so long paths
-  do not overflow the stack), on the CPU with the GPU backend too. See
-  [Graph algorithms](docs/Kernels.md#graph-algorithms).
+  do not overflow the stack). The GPU backend uses forward–backward colouring with
+  trimming, with the same result; after 1,024 sweeps (`SCC_SWEEPS`, a long path) the CPU
+  finds the components of the nodes left. See
+  [Graph algorithms](docs/Kernels.md#graph-algorithms) and
+  [GPU kernels](docs/Kernels.md#gpu-kernels).
 - `algo.labelPropagation` (`node, communityId`): communities by label propagation over
   the undirected graph, weighted by `relationshipWeightProperty` or not. Every node starts
   with a label of its own, or with `seedProperty` one per seed value. The graph is
