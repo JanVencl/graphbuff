@@ -292,6 +292,9 @@ impl<P: PageRead> Rd<'_, P> {
         if values.len() != properties.len() {
             return Err(Error::Runtime("an index seek needs one value per property".into()));
         }
+        if !values.iter().all(is_indexed) {
+            return Ok(None);
+        }
         if values.iter().any(Value::is_null) {
             return Ok(Some(Vec::new()));
         }

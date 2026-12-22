@@ -409,11 +409,12 @@ pub(super) fn index_value_key(values: &[&Value]) -> (Vec<u8>, bool) {
     }
 }
 
-/// The entry key of an entity with `props` in `ix`, or `None` if it lacks a property.
+/// The entry key of an entity with `props` in `ix`, or `None` if it lacks a property or
+/// has a value indexes skip.
 pub(super) fn ix_entry(ix: &IndexMeta, props: &Props, id: u64) -> Option<Vec<u8>> {
     let mut values = Vec::with_capacity(ix.keys.len());
     for k in &ix.keys {
-        values.push(props.get(k)?);
+        values.push(props.get(k).filter(|v| is_indexed(v))?);
     }
     let (mut k, _) = index_value_key(&values);
     k.extend_from_slice(&id.to_be_bytes());

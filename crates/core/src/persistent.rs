@@ -87,7 +87,7 @@ use pager::{DataFile, MAX_LOGGED_PAGES, PAGE_SIZE, PageKey, PageRead, Pager, WAL
 
 use crate::codec::{Decoder, Encoder, Records, crc32};
 use crate::hybrid::SyncPolicy;
-use crate::memory::{Interner, Token, check_storable, index_key, missing_node, missing_rel};
+use crate::memory::{Interner, Token, check_storable, index_key, is_indexed, missing_node, missing_rel};
 use crate::store::{
     Adjacency, ConstraintDef, Direction, Expansion, GraphStore, IndexDef, IndexEntity, IndexStats, Scan,
     Snapshot, ValueRange,

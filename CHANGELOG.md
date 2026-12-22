@@ -7,6 +7,12 @@ the same notes.
 
 ### Added
 
+- Time series as values: `Value::Series` holds a `Series` (points in time order with named
+  float columns, made with `SeriesBuilder`), so far only passed from Rust as a query
+  parameter. It can be stored with `SET n.p = $s` and read back (`ResultValue::Series`),
+  compared with `=`, sorted, and checked by constraints; `valueType` gives
+  `SERIES NOT NULL`. Property indexes skip series, so a search for one scans. HTTP and Bolt
+  return its times and columns. See [Cypher support](docs/Cypher.md).
 - Env `GRAPHBUFF_MCP_BIND` overrides `mcp.bind`, so a container turns on the MCP endpoint
   without a config file of its own: `docker run -e GRAPHBUFF_MCP_BIND=0.0.0.0:7476 -p
   127.0.0.1:7476:7476 …`. Empty, it leaves the file's setting. See [MCP](docs/MCP.md).

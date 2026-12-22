@@ -233,13 +233,20 @@ pub(super) fn seek_ids(
             }
         };
         let mut ids = Vec::new();
+        let mut answered = true;
         for v in &values {
             let keys = std::slice::from_ref(&src.key);
-        ids.extend(
-            store
-                .schema_index_seek(entity, &src.label, keys, std::slice::from_ref(v))?
-                .unwrap_or_default(),
-        );
+            match store.schema_index_seek(entity, &src.label, keys, std::slice::from_ref(v))? {
+                Some(found) => ids.extend(found),
+                // The index cannot tell (a series): the filter decides.
+                None => {
+                    answered = false;
+                    break;
+                }
+            }
+        }
+        if !answered {
+            continue;
         }
         if values.len() > 1 {
             ids.sort_unstable();

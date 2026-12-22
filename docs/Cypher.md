@@ -195,6 +195,12 @@ feature are in [`integration-tests/tck`](../integration-tests/tck/README.md).
   coordinate system, sized to the points, is kept in memory for the last commit and updated
   with each commit's changes; inside a transaction, and in queries that write, the query
   scans the label instead
+* **Time series:** a series (`valueType` gives `SERIES NOT NULL`) is points in time order with
+  named columns of floats. So far one can only be made in Rust (`SeriesBuilder`) and passed as a
+  query parameter. It can be stored as a property (not in lists) and read back. Two series are
+  equal if their columns, time zone and points are, gaps included; they do not compare with `<`
+  (null), and `ORDER BY` sorts them after points and before temporal values. Indexes skip them:
+  a search for a series, and a uniqueness check of one, scans the label or relationship type
 * **Text embeddings:** `vector.embed(text, model?, options?)` returns the embedding of a text
   by a local model, in a server with models installed ([Text embeddings](Embeddings.md)).
   bge-m3 also gives lexical weights and a vector per token, `vector.embedSparse` and

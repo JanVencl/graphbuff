@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
-use graphbuff_core::{GraphStore, NodeId, Point, RelId, Result, Temporal, Value, format_float, write_quoted};
+use graphbuff_core::{GraphStore, NodeId, Point, RelId, Result, Series, Temporal, Value, format_float, write_quoted};
 
 /// A node with its labels and properties, captured when the query finished.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +48,8 @@ pub enum ResultValue {
     Temporal(Temporal),
     /// A point; shown as `point({x: …, y: …, crs: …})`.
     Point(Point),
+    /// A time series, shared with the query's value; shown as a summary.
+    Series(std::sync::Arc<Series>),
 }
 
 impl ResultValue {
@@ -78,6 +80,7 @@ impl ResultValue {
             Value::Rel(id) => ResultValue::Relationship(rel_data(id, store)?),
             Value::Temporal(t) => ResultValue::Temporal(t),
             Value::Point(p) => ResultValue::Point(p),
+            Value::Series(s) => ResultValue::Series(s),
             Value::Path(p) => ResultValue::Path(PathData {
                 nodes: p
                     .nodes
@@ -136,6 +139,13 @@ impl ResultValue {
     pub fn as_point(&self) -> Option<&Point> {
         match self {
             ResultValue::Point(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub fn as_series(&self) -> Option<&std::sync::Arc<Series>> {
+        match self {
+            ResultValue::Series(s) => Some(s),
             _ => None,
         }
     }
@@ -259,6 +269,7 @@ impl fmt::Display for ResultValue {
             ResultValue::Path(p) => write!(f, "{p}"),
             ResultValue::Temporal(t) => write!(f, "{t}"),
             ResultValue::Point(p) => write!(f, "{p}"),
+            ResultValue::Series(s) => write!(f, "{s}"),
         }
     }
 }

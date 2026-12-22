@@ -86,13 +86,32 @@ fn invalid_temporals_are_refused() {
 }
 
 #[test]
+fn series_are_maps() {
+    let mut b = graphbuff::SeriesBuilder::new(["v"]).unwrap().zone(graphbuff::Tz::find("Europe/Prague"));
+    b.push(0, &[1.5]).unwrap();
+    b.push(1, &[f64::NAN]).unwrap();
+    let enc = Encoder { element_ids: true, utc: true };
+    let PackValue::Map(m) = enc.value(&Value::from(b.finish().unwrap())) else { panic!() };
+    let fields: BTreeMap<String, PackValue> = m.into_iter().collect();
+    let time = |nanos| enc.temporal(&Temporal::from_epoch_nanos(nanos).unwrap());
+    let columns = [("v".to_string(), PackValue::List(vec![PackValue::Float(1.5), PackValue::Null]))];
+    assert_eq!(fields["times"], PackValue::List(vec![time(0), time(1)]));
+    assert_eq!(fields["columns"], PackValue::Map(columns.into_iter().collect()));
+    assert_eq!(fields["zone"], PackValue::str("Europe/Prague"));
+}
+
+#[test]
 fn records_are_written_as_their_values_encode() {
     let db = graphbuff::Database::in_memory();
     let long: String = "é".repeat(40_000);
-    let params = BTreeMap::from([("long".to_string(), Value::string(long))]);
+    let mut b = graphbuff::SeriesBuilder::new(["v"]).unwrap();
+    b.push(0, &[1.5]).unwrap();
+    b.push(1, &[f64::NAN]).unwrap();
+    let series = Value::from(b.finish().unwrap());
+    let params = BTreeMap::from([("long".to_string(), Value::string(long)), ("series".to_string(), series)]);
     db.execute_with_params(
         "CREATE (a:A:B {name: 'x', n: -129, big: 2^40, f: 1.5, l: range(1, 20), s: $long,
-                 d: date('2020-01-02'), p: point({x: 1, y: 2}), m: [70000, -5000000000]})
+                 d: date('2020-01-02'), p: point({x: 1, y: 2}), m: [70000, -5000000000], ts: $series})
                 -[:R {w: 2, at: datetime('2021-03-04T05:06:07+02:00')}]->(:C)",
         &params,
     )
@@ -106,6 +125,7 @@ fn records_are_written_as_their_values_encode() {
         "RETURN date('2020-01-02'), localtime('12:00'), time('12:00+01:00'), localdatetime('2020-01-02T03:04'),
                 datetime('2020-01-02T03:04[Europe/Stockholm]'), duration('P1Y2DT3S'),
                 point({x: 1, y: 2}), point({x: 1, y: 2, z: 3}), point({latitude: 1, longitude: 2})",
+        "RETURN $series, [$series]",
         "MATCH p = (a)-[r]->(b)<-[r2]-(a) RETURN p",
         "MATCH (a)-[r]->(b) MATCH p = (b)<-[r]-(a) RETURN p",
     ];

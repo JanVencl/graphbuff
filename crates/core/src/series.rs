@@ -8,6 +8,7 @@
 //!   cloning or slicing one copies few points. A slice may leave short chunks anywhere in
 //!   a series; how points are split into chunks never shows in equality or hashing.
 
+use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
@@ -224,6 +225,23 @@ impl Hash for Series {
                 canonical_float_bits(v).hash(state);
             }
         }
+    }
+}
+
+/// A summary, not the points: `series(open, close: 250 points, <first time> to <last time>)`.
+impl fmt::Display for Series {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let points = if self.len() == 1 { "point" } else { "points" };
+        write!(f, "series({}: {} {points}", self.names.join(", "), self.len())?;
+        if let (Some(first), Some(last)) = (self.first_time(), self.last_time()) {
+            // Every `i64` of nanoseconds is a date-time.
+            let time = |t: i64| Temporal::from_epoch_nanos(t.into()).map_err(|_| fmt::Error);
+            write!(f, ", {}", time(first)?)?;
+            if last != first {
+                write!(f, " to {}", time(last)?)?;
+            }
+        }
+        write!(f, ")")
     }
 }
 
@@ -545,6 +563,19 @@ mod tests {
         let zoned = |name| SeriesBuilder::new(["v"]).unwrap().zone(Tz::find(name)).finish().unwrap();
         assert_eq!(zoned("Europe/Prague").zone(), Tz::find("Europe/Prague"));
         assert_ne!(zoned("Europe/Prague"), zoned("America/New_York"));
+    }
+
+    #[test]
+    fn display_is_a_summary() {
+        assert_eq!(ramp(0).to_string(), "series(v: 0 points)");
+        assert_eq!(ramp(1).to_string(), "series(v: 1 point, 1970-01-01T00:00Z)");
+        let mut b = SeriesBuilder::new(["open", "close"]).unwrap();
+        b.push(i64::MIN, &[1.0, 2.0]).unwrap();
+        b.push(i64::MAX, &[1.0, 2.0]).unwrap();
+        assert_eq!(
+            b.finish().unwrap().to_string(),
+            "series(open, close: 2 points, 1677-09-21T00:12:43.145224192Z to 2262-04-11T23:47:16.854775807Z)"
+        );
     }
 
     #[test]

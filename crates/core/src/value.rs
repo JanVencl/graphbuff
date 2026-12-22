@@ -3,6 +3,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use crate::series::Series;
 use crate::spatial::Point;
 use crate::temporal::Temporal;
 
@@ -40,7 +41,7 @@ pub struct Path {
 /// Equality and hashing here are *structural* (used for grouping and `DISTINCT`);
 /// Cypher's three-valued `=` operator is implemented by the engine.
 ///
-/// Strings, lists and maps are shared: cloning a value costs at most one reference
+/// Strings, lists, maps and series are shared: cloning a value costs at most one reference
 /// count, however large it is. Build them with [`Value::string`], [`Value::list`] and
 /// [`Value::map`] (or `From`); change one in place with [`Value::list_mut`] or
 /// [`Value::map_mut`], which copy it first if it is shared.
@@ -61,6 +62,8 @@ pub enum Value {
     Temporal(Temporal),
     /// A 2D or 3D point.
     Point(Point),
+    /// A time series.
+    Series(Arc<Series>),
 }
 
 /// The items of a shared list as a `Vec`: moved out if nothing else holds the list,
@@ -156,11 +159,12 @@ impl Value {
             Value::Path(_) => "PATH",
             Value::Temporal(t) => t.type_name(),
             Value::Point(_) => "POINT",
+            Value::Series(_) => "SERIES",
         }
     }
 
     /// Whether this value may be stored as a property: scalars (temporal values
-    /// included), or lists of scalars. `Null` is accepted too — storing null means
+    /// included), series, or lists of scalars. `Null` is accepted too — storing null means
     /// "remove the property".
     pub fn is_storable_property(&self) -> bool {
         match self {
@@ -170,7 +174,8 @@ impl Value {
             | Value::Float(_)
             | Value::String(_)
             | Value::Temporal(_)
-            | Value::Point(_) => true,
+            | Value::Point(_)
+            | Value::Series(_) => true,
             Value::List(items) => items.iter().all(|v| {
                 matches!(
                     v,
@@ -239,6 +244,7 @@ impl PartialEq for Value {
             (Path(a), Path(b)) => a == b,
             (Temporal(a), Temporal(b)) => a == b,
             (Point(a), Point(b)) => a == b,
+            (Series(a), Series(b)) => a == b,
             _ => false,
         }
     }
@@ -262,6 +268,7 @@ impl Hash for Value {
             Value::Path(p) => p.hash(state),
             Value::Temporal(t) => t.hash(state),
             Value::Point(p) => p.hash(state),
+            Value::Series(s) => s.hash(state),
         }
     }
 }
@@ -340,6 +347,7 @@ impl fmt::Display for Value {
             }
             Value::Temporal(t) => write!(f, "{t}"),
             Value::Point(p) => write!(f, "{p}"),
+            Value::Series(s) => write!(f, "{s}"),
         }
     }
 }
@@ -415,6 +423,16 @@ impl From<Point> for Value {
         Value::Point(v)
     }
 }
+impl From<Series> for Value {
+    fn from(v: Series) -> Self {
+        Value::Series(Arc::new(v))
+    }
+}
+impl From<Arc<Series>> for Value {
+    fn from(v: Arc<Series>) -> Self {
+        Value::Series(v)
+    }
+}
 impl From<RelId> for Value {
     fn from(v: RelId) -> Self {
         Value::Rel(v)
@@ -439,6 +457,26 @@ mod tests {
         assert!(!Value::map(BTreeMap::new()).is_storable_property());
         assert!(!Value::list(vec![Value::list(vec![])]).is_storable_property());
         assert!(!Value::Node(NodeId(0)).is_storable_property());
+        assert!(series(1.0).is_storable_property());
+        assert!(!Value::list(vec![series(1.0)]).is_storable_property());
+    }
+
+    /// A series of one point.
+    fn series(v: f64) -> Value {
+        let mut b = crate::SeriesBuilder::new(["v"]).unwrap();
+        b.push(0, &[v]).unwrap();
+        b.finish().unwrap().into()
+    }
+
+    #[test]
+    fn series_compare_by_content() {
+        assert_eq!(series(1.0), series(1.0));
+        assert_ne!(series(1.0), series(2.0));
+        assert_ne!(series(1.0), Value::Float(1.0));
+        let distinct: std::collections::HashSet<Value> = [series(1.0), series(1.0), series(f64::NAN)].into();
+        assert_eq!(distinct.len(), 2);
+        assert_eq!(series(1.0).type_name(), "SERIES");
+        assert_eq!(series(1.0).to_string(), "series(v: 1 point, 1970-01-01T00:00Z)");
     }
 
     #[test]

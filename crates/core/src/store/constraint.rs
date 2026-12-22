@@ -85,7 +85,8 @@ impl PropertyType {
         PropertyType(self.0 | other.0)
     }
 
-    /// The bit of a scalar value's type, or `None` if it has none (null, maps, entities).
+    /// The bit of a scalar value's type, or `None` if it has none (null, maps, entities,
+    /// series).
     fn bit(v: &Value) -> Option<u32> {
         use crate::temporal::Temporal;
         Some(match v {

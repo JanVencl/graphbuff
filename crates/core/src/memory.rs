@@ -336,21 +336,30 @@ impl PropIndex {
         self.def.entity == IndexEntity::Node
     }
 
-    /// The entry key of an entity with `props`: the normalized value (one property) or a
-    /// list of them (composite); `None` if a property is missing.
-    fn key_of(&self, props: &Props) -> Option<Value> {
+    /// The entry of an entity with `props`: its key is the normalized value (one
+    /// property) or a list of them (composite); `None` if a property is missing.
+    fn entry_of(&self, props: &Props) -> Option<IndexEntry> {
+        let key = |v| if is_indexed(v) { Some(index_key(v)) } else { None };
         if let [k] = self.keys[..] {
-            return props.get(&k).map(index_key);
+            return Some(key(props.get(&k)?).map_or(IndexEntry::Skipped, IndexEntry::Key));
         }
         let mut values = Vec::with_capacity(self.keys.len());
         for k in &self.keys {
-            values.push(index_key(props.get(k)?));
+            values.push(props.get(k)?);
         }
-        Some(Value::list(values))
+        let keys: Option<Vec<Value>> = values.into_iter().map(key).collect();
+        Some(keys.map_or(IndexEntry::Skipped, |k| IndexEntry::Key(Value::list(k))))
     }
 }
 
-/// The entry key of a seek for `values`, normalized as [`PropIndex::key_of`] does; `None`
+/// What a property index holds for an entity that has all of its properties.
+enum IndexEntry {
+    Key(Value),
+    /// A value is of a kind indexes skip ([`is_indexed`]).
+    Skipped,
+}
+
+/// The entry key of a seek for `values`, normalized as [`PropIndex::entry_of`] does; `None`
 /// if one is null (nothing matches).
 fn seek_key(values: &[Value]) -> Option<Value> {
     if values.iter().any(Value::is_null) {
@@ -465,6 +474,9 @@ pub(crate) struct IndexEntries {
     count: usize,
     /// Distinct values.
     distinct: usize,
+    /// The entities with all of the properties that have no entry because of a value
+    /// indexes skip.
+    skipped: PSet<u64>,
 }
 
 fn value_hash(v: &Value) -> u64 {
@@ -475,6 +487,24 @@ fn value_hash(v: &Value) -> u64 {
 }
 
 impl IndexEntries {
+    fn add(&mut self, entry: IndexEntry, id: u64) {
+        match entry {
+            IndexEntry::Key(v) => self.insert(v, id),
+            IndexEntry::Skipped => {
+                self.skipped.insert(id);
+            }
+        }
+    }
+
+    fn take(&mut self, entry: &IndexEntry, id: u64) {
+        match entry {
+            IndexEntry::Key(v) => self.remove(v, id),
+            IndexEntry::Skipped => {
+                self.skipped.remove(&id);
+            }
+        }
+    }
+
     /// `v` is already normalized (`index_key`).
     pub(crate) fn insert(&mut self, v: Value, id: u64) {
         if let Some(k) = ord_key(&v) {
@@ -542,7 +572,7 @@ impl IndexEntries {
         };
         IndexOrder {
             ids,
-            skipped: self.count - self.ordered.len(),
+            skipped: self.count - self.ordered.len() + self.skipped.len(),
         }
     }
 
@@ -622,6 +652,13 @@ impl IndexEntries {
         ids.dedup();
         ids
     }
+}
+
+/// Whether property indexes hold values of `v`'s kind. They skip series, whose keys would
+/// repeat all of their points: an entity with one has no entry, and a seek for one cannot
+/// be answered from the index.
+pub(crate) fn is_indexed(v: &Value) -> bool {
+    !matches!(v, Value::Series(_))
 }
 
 /// Normalizes a value so that Cypher-equal values share an index entry (`1` and `1.0`).
@@ -755,16 +792,16 @@ impl MemoryGraph {
         };
         if ix.is_node() {
             for &id in self.label_index.get(&label).into_iter().flat_map(|s| s.iter()) {
-                if let Some(v) = self.node(id).and_then(|n| ix.key_of(&n.props)) {
-                    ix.entries.insert(v, id.0);
+                if let Some(e) = self.node(id).and_then(|n| ix.entry_of(&n.props)) {
+                    ix.entries.add(e, id.0);
                 }
             }
         } else {
             for (i, r) in self.rels.iter().enumerate() {
                 if let Some(r) = r.as_ref().filter(|r| r.rel_type == label)
-                    && let Some(v) = ix.key_of(&r.props)
+                    && let Some(e) = ix.entry_of(&r.props)
                 {
-                    ix.entries.insert(v, i as u64);
+                    ix.entries.add(e, i as u64);
                 }
             }
         }
@@ -844,8 +881,8 @@ impl MemoryGraph {
             {
                 continue;
             }
-            if let Some(v) = ix.key_of(&node.props) {
-                changes.push((i, v));
+            if let Some(e) = ix.entry_of(&node.props) {
+                changes.push((i, e));
             }
         }
         self.apply_index_changes(changes, id.0, insert);
@@ -863,20 +900,20 @@ impl MemoryGraph {
             if ix.is_node() || ix.label != rel.rel_type || key.is_some_and(|k| !ix.keys.contains(&k)) {
                 continue;
             }
-            if let Some(v) = ix.key_of(&rel.props) {
-                changes.push((i, v));
+            if let Some(e) = ix.entry_of(&rel.props) {
+                changes.push((i, e));
             }
         }
         self.apply_index_changes(changes, id.0, insert);
     }
 
-    fn apply_index_changes(&mut self, changes: Vec<(usize, Value)>, id: u64, insert: bool) {
-        for (i, v) in changes {
+    fn apply_index_changes(&mut self, changes: Vec<(usize, IndexEntry)>, id: u64, insert: bool) {
+        for (i, e) in changes {
             let entries = &mut self.indexes[i].entries;
             if insert {
-                entries.insert(v, id);
+                entries.add(e, id);
             } else {
-                entries.remove(&v, id);
+                entries.take(&e, id);
             }
         }
     }
@@ -1308,6 +1345,9 @@ impl GraphStore for MemoryGraph {
         };
         if values.len() != properties.len() {
             return Err(Error::Runtime("an index seek needs one value per property".into()));
+        }
+        if !values.iter().all(is_indexed) {
+            return Ok(None);
         }
         Ok(Some(match seek_key(values) {
             Some(k) => ix.entries.get(&k),

@@ -106,6 +106,7 @@ fn value_type(v: &Value) -> String {
             Value::Rel(_) => "RELATIONSHIP".into(),
             Value::Path(_) => "PATH".into(),
             Value::Point(_) => "POINT".into(),
+            Value::Series(_) => "SERIES".into(),
             Value::Temporal(t) => match t.kind() {
                 K::Date => "DATE",
                 K::LocalTime => "LOCAL TIME",

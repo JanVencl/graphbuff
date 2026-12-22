@@ -203,6 +203,8 @@ pub trait GraphStore {
     // every one of its properties. Single-property indexes answer equality and range
     // seeks; composite indexes answer equality seeks on all of their properties. Seeks
     // return entity ids as `u64` (a `NodeId` or `RelId` by the index's entity).
+    //
+    // Indexes skip series: an entity with one in an indexed property has no entry.
 
     /// Creates an index and fills it from existing data. Fails if an index with the same
     /// name, or on the same entity, label or type and properties, exists
@@ -239,8 +241,8 @@ pub trait GraphStore {
     }
 
     /// Entities whose properties equal `values` (Cypher equality, one value per property),
-    /// in ascending id order, or `None` if there is no index on exactly these properties.
-    /// A null value matches nothing.
+    /// in ascending id order, or `None` if there is no index on exactly these properties
+    /// or one of `values` is a series, which indexes skip. A null value matches nothing.
     fn schema_index_seek(
         &self,
         entity: IndexEntity,
@@ -274,7 +276,8 @@ pub trait GraphStore {
     /// Numbers come in order of their `f64` approximation ([`f64::total_cmp`]), so values
     /// that approximate alike (large integers, an integer and an equal float) may come in
     /// any order among themselves; strings come in byte order. Entries with equal values
-    /// come in any order. [`IndexOrder::skipped`] counts the entries not yielded.
+    /// come in any order. [`IndexOrder::skipped`] counts the entries not yielded, and the
+    /// entities that have a value the index skips.
     fn schema_index_ordered(
         &self,
         entity: IndexEntity,
@@ -669,7 +672,7 @@ impl ValueRange {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IndexStats {
     /// Indexed entities (labelled nodes, or relationships of the type, that have every
-    /// indexed property).
+    /// indexed property, none of them a series).
     pub entries: usize,
     /// Distinct indexed values or value combinations (`1` and `1.0` count once).
     pub distinct: usize,
