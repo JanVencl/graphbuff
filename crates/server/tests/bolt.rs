@@ -38,7 +38,10 @@ const V44: [u8; 4] = [0, 0, 4, 4];
 const NONE: [u8; 4] = [0; 4];
 
 fn start(config: ServerConfig) -> Server {
-    let mgr = Arc::new(DatabaseManager::in_memory());
+    start_on(Arc::new(DatabaseManager::in_memory()), config)
+}
+
+fn start_on(mgr: Arc<DatabaseManager>, config: ServerConfig) -> Server {
     Server::start(
         mgr,
         ServerConfig {
@@ -1182,4 +1185,97 @@ fn manifest_handshake() {
     tcp.write_all(&[0, 0, 5, 5, 0]).unwrap();
     let mut b = Bolt { s: tcp, version: [0, 0, 5, 5] };
     assert!(b.closed());
+}
+
+/// A manager whose default database holds `(:N {id, p})-[:R {p}]->(:N {id: 9})` per series, with
+/// ids from 0 up. Cypher cannot make a series, so they are passed in as parameters.
+fn with_series(series: Vec<graphbuff::Series>) -> Arc<DatabaseManager> {
+    let mgr = Arc::new(DatabaseManager::in_memory());
+    let db = mgr.database(&mgr.default_database()).unwrap();
+    for (id, s) in series.into_iter().enumerate() {
+        let params = BTreeMap::from([
+            ("id".to_string(), (id as i64).into()),
+            ("s".to_string(), s.into()),
+        ]);
+        db.execute_with_params(
+            "CREATE (:N {id: $id, p: $s})-[:R {p: $s}]->(:N {id: 9})",
+            &params,
+        )
+        .unwrap();
+    }
+    mgr
+}
+
+/// `points` minutes of the columns `open` (0.0, 1.0, …) and `close` (all gaps).
+fn series(points: usize, zone: Option<&str>) -> graphbuff::Series {
+    let mut b = graphbuff::SeriesBuilder::new(["open", "close"])
+        .unwrap()
+        .zone(zone.and_then(graphbuff::Tz::find));
+    for i in 0..points {
+        b.push(i as i64 * 60_000_000_000, &[i as f64, f64::NAN])
+            .unwrap();
+    }
+    b.finish().unwrap()
+}
+
+/// A client reads a series as a map of date-times and lists of floats, every point of it,
+/// wherever the series is.
+#[test]
+fn series_arrive_whole() {
+    let zone = "Europe/Prague";
+    let lens = [3000, 1, 0];
+    let server = start_on(
+        with_series(vec![
+            series(lens[0], Some(zone)),
+            series(lens[1], None),
+            series(lens[2], None),
+        ]),
+        ServerConfig::default(),
+    );
+    let mut c = Bolt::open(server.bolt_addr().unwrap());
+    let rows = c.query("MATCH (n:N)-[r:R]->() RETURN n.p, [n.p], n, r ORDER BY n.id");
+    assert_eq!(rows.len(), 3);
+    for (i, (row, len)) in rows.iter().zip(lens).enumerate() {
+        let PackValue::Map(m) = &row[0] else {
+            panic!("{:?}", row[0])
+        };
+        let zone = (i == 0).then(|| s(zone));
+        assert_eq!(m.get("zone"), zone.as_ref());
+        assert_eq!(m.len(), 2 + usize::from(i == 0));
+        let PackValue::List(times) = get(m, "times") else {
+            panic!()
+        };
+        assert_eq!(times.len(), len);
+        for (k, t) in times.iter().enumerate() {
+            // A DateTime of Bolt 5: UTC seconds, nanoseconds and offset.
+            assert_eq!(
+                tag(t),
+                (
+                    b'I',
+                    &[
+                        PackValue::Int(k as i64 * 60),
+                        PackValue::Int(0),
+                        PackValue::Int(0)
+                    ][..]
+                )
+            );
+        }
+        let open = PackValue::List((0..len).map(|k| PackValue::Float(k as f64)).collect());
+        assert_eq!(
+            get(m, "columns"),
+            &map(&[
+                ("open", open),
+                ("close", PackValue::List(vec![PackValue::Null; len]))
+            ])
+        );
+
+        assert_eq!(row[1], PackValue::List(vec![row[0].clone()]));
+        let (_, node) = tag(&row[2]);
+        assert_eq!(
+            node[2],
+            map(&[("id", PackValue::Int(i as i64)), ("p", row[0].clone())])
+        );
+        let (_, rel) = tag(&row[3]);
+        assert_eq!(rel[4], map(&[("p", row[0].clone())]));
+    }
 }

@@ -216,12 +216,17 @@ fn one_line(s: &str) -> String {
     s.replace('\r', "\\r").replace('\n', "\\n").replace('\t', "\\t")
 }
 
-/// A value for plain and CSV output: strings as they are, everything else as Cypher.
+/// A value for plain and CSV output: strings as they are, everything else as Cypher, and
+/// series whole.
 pub fn text(v: &Json) -> String {
     match v {
         Json::String(s) => s.clone(),
         Json::Null => String::new(),
-        other => cypher(other),
+        other => {
+            let mut s = String::new();
+            write_cypher(&mut s, other, Series::Whole);
+            s
+        }
     }
 }
 
@@ -238,14 +243,24 @@ fn csv(s: &str) -> String {
 }
 
 /// A value written the way Cypher writes it: `"text"`, `[1, 2]`, `{a: 1}`,
-/// `(:Person {name: "Ann"})`, `[:KNOWS]`, `(:A)-[:R]->(:B)`.
+/// `(:Person {name: "Ann"})`, `[:KNOWS]`, `(:A)-[:R]->(:B)`. A time series is a summary
+/// ([`Series::Summary`]).
 pub fn cypher(v: &Json) -> String {
     let mut s = String::new();
-    write_cypher(&mut s, v);
+    write_cypher(&mut s, v, Series::Summary);
     s
 }
 
-fn write_cypher(out: &mut String, v: &Json) {
+/// How to write a time series.
+#[derive(Clone, Copy)]
+enum Series {
+    /// `series(close: 250 points, <first time> to <last time>, <zone>)`: for people.
+    Summary,
+    /// As a map with all its times and columns: for programs.
+    Whole,
+}
+
+fn write_cypher(out: &mut String, v: &Json, series: Series) {
     match v {
         Json::Null => out.push_str("null"),
         Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -264,25 +279,81 @@ fn write_cypher(out: &mut String, v: &Json) {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                write_cypher(out, x);
+                write_cypher(out, x, series);
             }
             out.push(']');
         }
         Json::Object(m) => match m.get("$type") {
-            Some(Json::String(t)) if t == "node" => write_node(out, m),
+            Some(Json::String(t)) if t == "node" => write_node(out, m, series),
             Some(Json::String(t)) if t == "relationship" => {
                 out.push('[');
-                write_rel_inner(out, m);
+                write_rel_inner(out, m, series);
                 out.push(']');
             }
-            Some(Json::String(t)) if t == "path" => write_path(out, m),
+            Some(Json::String(t)) if t == "path" => write_path(out, m, series),
             Some(Json::String(t)) if t == "point" => write_point(out, m),
-            _ => write_map(out, m),
+            Some(Json::String(t)) if t == "series" && matches!(series, Series::Summary) => {
+                match series_summary(m) {
+                    Some(s) => out.push_str(&s),
+                    None => write_map(out, m, series),
+                }
+            }
+            _ => write_map(out, m, series),
         },
     }
 }
 
-fn write_map(out: &mut String, m: &BTreeMap<String, Json>) {
+/// The summary of the series `m`; `None` if `m` is a map of the user that is no series: one
+/// with other fields, or without a value per time and column.
+fn series_summary(m: &BTreeMap<String, Json>) -> Option<String> {
+    let (Some(Json::Array(times)), Some(Json::Object(columns))) =
+        (m.get("times"), m.get("columns"))
+    else {
+        return None;
+    };
+    let zone = match m.get("zone") {
+        None => None,
+        Some(Json::String(z)) => Some(z),
+        Some(_) => return None,
+    };
+    if m.len() != 3 + usize::from(zone.is_some())
+        || columns.is_empty()
+        || !columns
+            .values()
+            .all(|c| matches!(c, Json::Array(c) if c.len() == times.len()))
+        || !times.iter().all(|t| matches!(t, Json::String(_)))
+    {
+        return None;
+    }
+    let mut out = String::from("series(");
+    for (i, name) in columns.keys().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write_name(&mut out, name);
+    }
+    let _ = write!(
+        out,
+        ": {} {}",
+        times.len(),
+        if times.len() == 1 { "point" } else { "points" }
+    );
+    if let Some(Json::String(first)) = times.first() {
+        let _ = write!(out, ", {first}");
+    }
+    if times.len() > 1
+        && let Some(Json::String(last)) = times.last()
+    {
+        let _ = write!(out, " to {last}");
+    }
+    if let Some(z) = zone {
+        let _ = write!(out, ", {z}");
+    }
+    out.push(')');
+    Some(out)
+}
+
+fn write_map(out: &mut String, m: &BTreeMap<String, Json>, series: Series) {
     out.push('{');
     for (i, (k, v)) in m.iter().enumerate() {
         if i > 0 {
@@ -290,7 +361,7 @@ fn write_map(out: &mut String, m: &BTreeMap<String, Json>) {
         }
         write_name(out, k);
         out.push_str(": ");
-        write_cypher(out, v);
+        write_cypher(out, v, series);
     }
     out.push('}');
 }
@@ -306,16 +377,16 @@ fn write_name(out: &mut String, name: &str) {
     }
 }
 
-fn write_props(out: &mut String, m: &BTreeMap<String, Json>) {
+fn write_props(out: &mut String, m: &BTreeMap<String, Json>, series: Series) {
     if let Some(Json::Object(p)) = m.get("properties")
         && !p.is_empty()
     {
         out.push(' ');
-        write_map(out, p);
+        write_map(out, p, series);
     }
 }
 
-fn write_node(out: &mut String, m: &BTreeMap<String, Json>) {
+fn write_node(out: &mut String, m: &BTreeMap<String, Json>, series: Series) {
     out.push('(');
     if let Some(Json::Array(labels)) = m.get("labels") {
         for l in labels {
@@ -327,7 +398,7 @@ fn write_node(out: &mut String, m: &BTreeMap<String, Json>) {
         }
     }
     let before = out.len();
-    write_props(out, m);
+    write_props(out, m, series);
     // `( {a: 1})` reads oddly: drop the space when there is no label.
     if out.as_bytes().get(before.wrapping_sub(1)) == Some(&b'(') && out.len() > before {
         out.remove(before);
@@ -335,15 +406,15 @@ fn write_node(out: &mut String, m: &BTreeMap<String, Json>) {
     out.push(')');
 }
 
-fn write_rel_inner(out: &mut String, m: &BTreeMap<String, Json>) {
+fn write_rel_inner(out: &mut String, m: &BTreeMap<String, Json>, series: Series) {
     if let Some(Json::String(t)) = m.get("type") {
         out.push(':');
         write_name(out, t);
     }
-    write_props(out, m);
+    write_props(out, m, series);
 }
 
-fn write_path(out: &mut String, m: &BTreeMap<String, Json>) {
+fn write_path(out: &mut String, m: &BTreeMap<String, Json>, series: Series) {
     let empty = Vec::new();
     let list = |k: &str| match m.get(k) {
         Some(Json::Array(a)) => a,
@@ -360,10 +431,10 @@ fn write_path(out: &mut String, m: &BTreeMap<String, Json>) {
         {
             let forward = id(rel, "start") == id(&nodes[i - 1], "id");
             out.push_str(if forward { "-[" } else { "<-[" });
-            write_rel_inner(out, r);
+            write_rel_inner(out, r, series);
             out.push_str(if forward { "]->" } else { "]-" });
         }
-        write_cypher(out, node);
+        write_cypher(out, node, series);
     }
 }
 
@@ -379,7 +450,7 @@ fn write_point(out: &mut String, m: &BTreeMap<String, Json>) {
             }
             first = false;
             let _ = write!(out, "{k}: ");
-            write_cypher(out, v);
+            write_cypher(out, v, Series::Whole);
         }
     }
     out.push_str("})");
@@ -415,6 +486,73 @@ mod tests {
             c(r#"{"$type":"point","crs":"cartesian","srid":7203,"x":1.0,"y":2.0}"#),
             "point({srid: 7203, x: 1.0, y: 2.0})"
         );
+    }
+
+    #[test]
+    fn series_are_summaries_for_people() {
+        let long = |zone: &str| {
+            let times = vec![r#""2024-01-02T00:00Z""#; 3000].join(",");
+            let values = vec!["1.5"; 3000].join(",");
+            format!(
+                r#"{{"$type":"series",{zone}"times":[{times}],"columns":{{"open":[{values}],"a b":[{values}]}}}}"#
+            )
+        };
+        let summary = "series(`a b`, open: 3000 points, 2024-01-02T00:00Z to 2024-01-02T00:00Z)";
+        assert_eq!(c(&long("")), summary);
+        assert_eq!(
+            c(&long(r#""zone":"Europe/Prague","#)),
+            "series(`a b`, open: 3000 points, 2024-01-02T00:00Z to 2024-01-02T00:00Z, Europe/Prague)"
+        );
+        assert_eq!(
+            c(r#"{"$type":"series","times":[],"columns":{"v":[]}}"#),
+            "series(v: 0 points)"
+        );
+        assert_eq!(
+            c(r#"{"$type":"series","times":["1970-01-01T00:00Z"],"columns":{"v":[null]}}"#),
+            "series(v: 1 point, 1970-01-01T00:00Z)"
+        );
+        let node = format!(
+            r#"{{"$type":"node","id":0,"labels":["N"],"properties":{{"p":{}}}}}"#,
+            long("")
+        );
+        assert_eq!(c(&node), format!("(:N {{p: {summary}}})"));
+        let rel = format!(
+            r#"{{"$type":"relationship","id":0,"type":"R","start":0,"end":0,"properties":{{"p":{}}}}}"#,
+            long("")
+        );
+        assert_eq!(c(&rel), format!("[:R {{p: {summary}}}]"));
+        let path = format!(r#"{{"$type":"path","nodes":[{node},{node}],"relationships":[{rel}]}}"#);
+        assert_eq!(c(&path).matches(summary).count(), 3);
+        assert_eq!(
+            c(&format!(r#"{{"a":[1,{}]}}"#, long(""))),
+            format!("{{a: [1, {summary}]}}")
+        );
+    }
+
+    #[test]
+    fn series_are_whole_for_programs() {
+        let s = r#"{"$type":"series","zone":"Europe/Prague","times":["1970-01-01T00:00Z"],"columns":{"v":[1.5],"w":[null]}}"#;
+        let whole = r#"{`$type`: "series", columns: {v: [1.5], w: [null]}, times: ["1970-01-01T00:00Z"], zone: "Europe/Prague"}"#;
+        assert_eq!(text(&parse(s).unwrap()), whole);
+        let node = format!(r#"{{"$type":"node","id":0,"labels":[],"properties":{{"p":{s}}}}}"#);
+        assert_eq!(
+            text(&parse(&format!("[{node}]")).unwrap()),
+            format!("[({{p: {whole}}})]")
+        );
+    }
+
+    #[test]
+    fn maps_that_only_look_like_series_are_maps() {
+        for m in [
+            r#"{"$type":"series"}"#,
+            r#"{"$type":"series","times":[],"columns":{}}"#,
+            r#"{"$type":"series","times":["t"],"columns":{"v":[]}}"#,
+            r#"{"$type":"series","times":[1],"columns":{"v":[1]}}"#,
+            r#"{"$type":"series","times":[],"columns":{"v":[]},"zone":1}"#,
+            r#"{"$type":"series","times":[],"columns":{"v":[]},"name":"mine"}"#,
+        ] {
+            assert!(c(m).starts_with("{`$type`: \"series\""), "{}", c(m));
+        }
     }
 
     #[test]

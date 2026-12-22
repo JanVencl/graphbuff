@@ -1,7 +1,11 @@
 //! Query results for a model: compact JSON text, capped in rows and bytes, with long
-//! vectors and strings shortened.
+//! vectors, strings and time series shortened.
 
-use graphbuff::{Error, PlanDescription, QueryStats, ResultValue, RowSink};
+use std::collections::BTreeMap;
+
+use graphbuff::{
+    Error, PlanDescription, QueryStats, ResultValue, RowSink, Series, Temporal, Value,
+};
 
 use crate::json::{self, Json};
 
@@ -9,6 +13,8 @@ use super::rpc::{encode, string};
 
 /// Lists of more numbers than this are shown as `"<vector N>"`.
 const MAX_NUMBERS: usize = 16;
+/// Series of more values than this (points times columns) are shown as a summary.
+const MAX_SERIES_VALUES: usize = 16;
 /// Strings longer than this (in bytes) are cut.
 const MAX_STRING: usize = 4096;
 
@@ -107,9 +113,10 @@ impl RowSink for Capped {
         Ok(())
     }
 
-    fn row(&mut self, row: Vec<ResultValue>) -> graphbuff::Result<()> {
+    fn row(&mut self, mut row: Vec<ResultValue>) -> graphbuff::Result<()> {
         self.total += 1;
         if !self.truncated {
+            row.iter_mut().for_each(summarize);
             let mut text = String::new();
             json::write_row(&mut text, &row);
             let value = compact(json::parse(&text).unwrap_or(Json::Null));
@@ -127,6 +134,79 @@ impl RowSink for Capped {
         }
         Ok(())
     }
+}
+
+/// Replaces every long series in `v` by its [`summary`]. Done on the values, not on their
+/// JSON: a long series is never written out, and a map that looks like one is left alone.
+fn summarize(v: &mut ResultValue) {
+    // Series are stored as properties, but never in a list or map there.
+    let properties = |m: &mut BTreeMap<String, Value>| {
+        for v in m.values_mut() {
+            if let Value::Series(s) = v
+                && is_long(s)
+            {
+                *v = summary(s, Value::string, Value::Int, Value::list, Value::map);
+            }
+        }
+    };
+    match v {
+        ResultValue::Series(s) if is_long(s) => {
+            *v = summary(
+                s,
+                |s| ResultValue::String(s.into()),
+                ResultValue::Int,
+                ResultValue::List,
+                ResultValue::Map,
+            );
+        }
+        ResultValue::List(items) => items.iter_mut().for_each(summarize),
+        ResultValue::Map(m) => m.values_mut().for_each(summarize),
+        ResultValue::Node(n) => properties(&mut n.properties),
+        ResultValue::Relationship(r) => properties(&mut r.properties),
+        ResultValue::Path(p) => {
+            p.nodes
+                .iter_mut()
+                .for_each(|n| properties(&mut n.properties));
+            p.relationships
+                .iter_mut()
+                .for_each(|r| properties(&mut r.properties));
+        }
+        _ => {}
+    }
+}
+
+fn is_long(s: &Series) -> bool {
+    s.len() * s.names().len() > MAX_SERIES_VALUES
+}
+
+/// `{"$type":"series","points":N,"first":TIME,"last":TIME,"columns":[NAME…]}`, with `"zone"`
+/// if the series has one. The last arguments make a value of either type: a [`Value`] or a
+/// [`ResultValue`].
+fn summary<V>(
+    s: &Series,
+    string: impl Fn(String) -> V,
+    int: impl Fn(i64) -> V,
+    list: impl Fn(Vec<V>) -> V,
+    map: impl Fn(BTreeMap<String, V>) -> V,
+) -> V {
+    let mut m = BTreeMap::from([
+        ("$type".to_string(), string("series".into())),
+        ("points".to_string(), int(s.len() as i64)),
+        (
+            "columns".to_string(),
+            list(s.names().iter().map(|n| string(n.to_string())).collect()),
+        ),
+    ]);
+    for (key, time) in [("first", s.first_time()), ("last", s.last_time())] {
+        // Every `i64` of nanoseconds is a date-time.
+        if let Some(t) = time.and_then(|t| Temporal::from_epoch_nanos(t.into()).ok()) {
+            m.insert(key.to_string(), string(t.to_string()));
+        }
+    }
+    if let Some(z) = s.zone() {
+        m.insert("zone".to_string(), string(z.name().to_string()));
+    }
+    map(m)
 }
 
 /// `v` with long number lists replaced by `"<vector N>"` and long strings cut.
@@ -180,7 +260,109 @@ pub(crate) fn error_text(e: &Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    use graphbuff::{NodeData, NodeId, PathData, RelData, RelId, SeriesBuilder, Tz};
+
     use super::*;
+
+    /// `points` minutes of `columns` columns.
+    fn series(points: usize, columns: &[&str], zone: Option<&str>) -> Series {
+        let mut b = SeriesBuilder::new(columns.iter().copied())
+            .unwrap()
+            .zone(zone.and_then(Tz::find));
+        for i in 0..points {
+            b.push(i as i64 * 60_000_000_000, &vec![i as f64; columns.len()])
+                .unwrap();
+        }
+        b.finish().unwrap()
+    }
+
+    /// The rows of the text for the model, given one row of `v`.
+    fn shown(v: ResultValue) -> String {
+        let mut c = Capped::new(10, 1 << 20, true);
+        c.feed(&["v".into()], vec![vec![v]]);
+        let text = c.render(None, None, Vec::new());
+        let rows = text
+            .strip_prefix(r#"{"columns":["v"],"rows":[["#)
+            .and_then(|t| t.strip_suffix("]]}"));
+        rows.unwrap_or_else(|| panic!("{text}")).to_string()
+    }
+
+    #[test]
+    fn long_series_are_summaries_and_short_ones_whole() {
+        let show = |s: Series| shown(ResultValue::Series(s.into()));
+        assert_eq!(
+            show(series(0, &["v"], None)),
+            r#"{"$type":"series","columns":{"v":[]},"times":[]}"#
+        );
+        assert_eq!(
+            show(series(1, &["v"], Some("Europe/Prague"))),
+            r#"{"$type":"series","columns":{"v":[0.0]},"times":["1970-01-01T00:00Z"],"zone":"Europe/Prague"}"#
+        );
+        // 16 values, in one column or two, are the most shown.
+        assert!(show(series(16, &["v"], None)).contains("times"));
+        assert!(show(series(8, &["b", "a"], None)).contains("times"));
+        assert_eq!(
+            show(series(17, &["v"], None)),
+            r#"{"$type":"series","columns":["v"],"first":"1970-01-01T00:00Z","last":"1970-01-01T00:16Z","points":17}"#
+        );
+        // The columns in the order of the series.
+        assert_eq!(
+            show(series(100_000, &["open", "close"], Some("Europe/Prague"))),
+            r#"{"$type":"series","columns":["open","close"],"first":"1970-01-01T00:00Z","last":"1970-03-11T10:39Z","points":100000,"zone":"Europe/Prague"}"#
+        );
+    }
+
+    #[test]
+    fn long_series_are_summaries_at_any_depth() {
+        let s = std::sync::Arc::new(series(5000, &["v"], None));
+        let summary = shown(ResultValue::Series(s.clone()));
+        let properties = BTreeMap::from([("p".to_string(), Value::Series(s.clone()))]);
+        let node = NodeData {
+            id: NodeId(1),
+            labels: vec![],
+            properties: properties.clone(),
+        };
+        let rel = RelData {
+            id: RelId(1),
+            rel_type: "R".into(),
+            start: NodeId(1),
+            end: NodeId(1),
+            properties,
+        };
+        let path = PathData {
+            nodes: vec![node.clone(), node.clone()],
+            relationships: vec![rel.clone()],
+        };
+        let deep = ResultValue::Map(BTreeMap::from([(
+            "a".into(),
+            ResultValue::List(vec![ResultValue::Series(s)]),
+        )]));
+        for (v, times) in [
+            (ResultValue::List(vec![deep.clone(), deep]), 2),
+            (ResultValue::Node(node), 1),
+            (ResultValue::Relationship(rel), 1),
+            (ResultValue::Path(path), 3),
+        ] {
+            let text = shown(v);
+            assert_eq!(text.matches(&summary).count(), times, "{text}");
+            assert!(!text.contains("times") && text.len() < 1000, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_map_that_looks_like_a_series_is_left_alone() {
+        let list = |v: ResultValue| ResultValue::List(vec![v; 20]);
+        let map = ResultValue::Map(BTreeMap::from([
+            ("$type".to_string(), ResultValue::String("series".into())),
+            ("times".to_string(), list(ResultValue::String("t".into()))),
+            ("columns".to_string(), ResultValue::Map(BTreeMap::new())),
+        ]));
+        let times = vec![r#""t""#; 20].join(",");
+        assert_eq!(
+            shown(map),
+            format!(r#"{{"$type":"series","columns":{{}},"times":[{times}]}}"#)
+        );
+    }
 
     #[test]
     fn caps_and_compaction() {

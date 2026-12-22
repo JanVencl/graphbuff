@@ -20,8 +20,12 @@ fn users() -> Arc<Users> {
 }
 
 fn start(users: Arc<Users>, mcp: McpConfig) -> Server {
+    start_on(Arc::new(DatabaseManager::in_memory()), users, mcp)
+}
+
+fn start_on(mgr: Arc<DatabaseManager>, users: Arc<Users>, mcp: McpConfig) -> Server {
     Server::start(
-        Arc::new(DatabaseManager::in_memory()),
+        mgr,
         ServerConfig {
             bind: "127.0.0.1:0".into(),
             token: Some("tok".into()),
@@ -836,4 +840,112 @@ fn memory_without_models() {
     let r = obj_of(&call(addr, &rita, "recall", r#"{"query":"rust"}"#).0);
     assert_eq!(r["found"], Json::String("words".into()));
     assert!(format!("{:?}", r["entities"]).contains("likes Rust"));
+}
+
+/// A manager whose default database holds `(:N {id, p})-[:R {p}]->(:N {id: 9})` per series, with
+/// ids from 0 up. Cypher cannot make a series, so they are passed in as parameters.
+fn with_series(series: Vec<graphbuff::Series>) -> Arc<DatabaseManager> {
+    let mgr = Arc::new(DatabaseManager::in_memory());
+    let db = mgr.database(&mgr.default_database()).unwrap();
+    for (id, s) in series.into_iter().enumerate() {
+        let params = BTreeMap::from([
+            ("id".to_string(), (id as i64).into()),
+            ("s".to_string(), s.into()),
+        ]);
+        db.execute_with_params(
+            "CREATE (:N {id: $id, p: $s})-[:R {p: $s}]->(:N {id: 9})",
+            &params,
+        )
+        .unwrap();
+    }
+    mgr
+}
+
+/// `points` minutes of the columns `open` (0.0, 1.0, …) and `close` (all gaps).
+fn series(points: usize, zone: Option<&str>) -> graphbuff::Series {
+    let mut b = graphbuff::SeriesBuilder::new(["open", "close"])
+        .unwrap()
+        .zone(zone.and_then(graphbuff::Tz::find));
+    for i in 0..points {
+        b.push(i as i64 * 60_000_000_000, &[i as f64, f64::NAN])
+            .unwrap();
+    }
+    b.finish().unwrap()
+}
+
+/// Every tool that shows values shows a long series as a summary.
+#[test]
+fn series_are_summaries() {
+    let users = users();
+    let (ed, _) = users
+        .create_token("ed", "t", TokenAccess::Write, &[], None)
+        .unwrap();
+    let mgr = with_series(vec![
+        series(3000, Some("Europe/Prague")),
+        series(1, None),
+        series(0, None),
+    ]);
+    let server = start_on(mgr, Arc::clone(&users), McpConfig::default());
+    let addr = server.mcp_addr().unwrap();
+    let ok = |tool: &str, args: &str| {
+        let (text, err) = call(addr, &ed, tool, args);
+        assert!(!err, "{text}");
+        text
+    };
+    let long = r#"{"$type":"series","columns":["open","close"],"first":"1970-01-01T00:00Z","last":"1970-01-03T01:59Z","points":3000,"zone":"Europe/Prague"}"#;
+
+    let text = ok(
+        "read_cypher",
+        &q(
+            "MATCH (n:N) WHERE n.p IS NOT NULL RETURN n.p ORDER BY n.id",
+            "",
+        ),
+    );
+    let one = r#"{"$type":"series","columns":{"close":[null],"open":[0.0]},"times":["1970-01-01T00:00Z"]}"#;
+    let none = r#"{"$type":"series","columns":{"close":[],"open":[]},"times":[]}"#;
+    assert!(
+        text.contains(&format!("[[{long}],[{one}],[{none}]]")),
+        "{text}"
+    );
+
+    let ids = obj_of(&ok(
+        "read_cypher",
+        &q("MATCH (a:N {id: 0})-->(b) RETURN id(a), id(b)", ""),
+    ));
+    let Json::Array(rows) = &ids["rows"] else {
+        panic!()
+    };
+    let Json::Array(row) = &rows[0] else { panic!() };
+    let [Json::Int(a), Json::Int(b)] = row[..] else {
+        panic!("{row:?}")
+    };
+    let nested = "MATCH x = (n:N {id: 0})-[r]->() RETURN [n.p, {a: n.p}], n, r, x";
+    for (tool, args, times) in [
+        ("read_cypher", q(nested, ""), 6),
+        (
+            "write_cypher",
+            q(
+                "MATCH (n:N {id: 0}) SET n.q = n.p RETURN n",
+                r#""dry_run":true"#,
+            ),
+            2,
+        ),
+        ("get_node", format!(r#"{{"id":{a}}}"#), 1),
+        (
+            "get_node",
+            r#"{"label":"N","property":"id","value":0}"#.into(),
+            1,
+        ),
+        ("neighbors", format!(r#"{{"id":{b}}}"#), 1),
+        ("find_path", format!(r#"{{"from":{a},"to":{b}}}"#), 1),
+    ] {
+        let text = ok(tool, &args);
+        assert!(text.matches(long).count() >= times, "{tool}: {text}");
+        assert!(
+            !text.contains("times") && text.len() < 3000,
+            "{tool}: {text}"
+        );
+    }
+    let text = ok("get_schema", "{}");
+    assert!(text.contains("Series") && text.len() < 3000, "{text}");
 }

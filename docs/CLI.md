@@ -34,6 +34,10 @@ shop(tx)> :commit
   changed), `plain` (tab-separated, the default when piped), `csv`, or `json` (the server's
   reply, one line per statement). Notes and errors go to standard error; a syntax error
   points at its place in the statement.
+* **Time series:** a table shows a summary, also inside lists, maps, nodes and paths:
+  `series(close, open: 510 points, 2024-01-02T09:00Z to 2024-01-02T17:29Z, Europe/Prague)`,
+  with the columns in alphabetical order. `plain`, `csv` and `json` are for programs and
+  keep every point.
 * **Errors:** a script stops at the first failing statement unless `--continue`. Exit
   status 0 when all ran, 1 when a statement or command failed, 2 for wrong usage or when
   the server cannot be reached for the prompt.
