@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use graphbuff::{BoxedStore, Csr, Database, Direction, GraphStore, Snapshot, StorageMode};
+use graphbuff::{BoxedStore, Csr, Database, Direction, GraphStore, KernelMode, Snapshot, StorageMode};
 
 struct TempDir(PathBuf);
 
@@ -184,6 +184,88 @@ fn follows_commits() {
     assert_eq!(first.node_count(), 2);
     let a = first.node_index(first.nodes()[0]).unwrap();
     assert_eq!(first.adjacency(0, Direction::Outgoing).degree(a), 1);
+}
+
+/// Queries whose answers come from the export and what is cached with it: a property
+/// column, a label set, weighted and unweighted views.
+const KERNEL_QUERIES: [&str; 4] = [
+    "MATCH (n:N) WHERE n.x > 3 RETURN count(n) AS c, sum(n.x) AS s",
+    "MATCH (n:N)-[:T]->(m) RETURN count(*) AS c, max(m.x) AS m",
+    "CALL algo.louvain.stats({relationshipWeightProperty: 'w'}) YIELD communityCount, modularity RETURN communityCount, modularity",
+    "CALL algo.labelPropagation.stats({nodeLabels: ['N']}) YIELD communityCount RETURN communityCount",
+];
+
+/// Two cliques joined by one relationship, every node with `x`, every relationship with `w`.
+fn load_cliques<S: GraphStore>(db: &Database<S>) {
+    exec(db, "UNWIND range(0, 9) AS i CREATE (:N {id: i, x: i})");
+    exec(
+        db,
+        "MATCH (a:N), (b:N) WHERE a.id < b.id AND (a.id < 5) = (b.id < 5) CREATE (a)-[:T {w: 1}]->(b)",
+    );
+    exec(db, "MATCH (a:N {id: 4}), (b:N {id: 5}) CREATE (a)-[:T {w: 1}]->(b)");
+}
+
+fn kernel_answers<S: GraphStore>(db: &Database<S>) -> Vec<String> {
+    KERNEL_QUERIES.iter().map(|q| format!("{:?}", db.execute(q).unwrap_or_else(|e| panic!("{q}: {e}")).rows)).collect()
+}
+
+/// Commits that write only property values keep the export; their values are still
+/// read afresh. Any other commit replaces it.
+#[test]
+fn kept_across_property_only_commits() {
+    let (hybrid, disk) = (TempDir::new("keep-hybrid"), TempDir::new("keep-disk"));
+    for mode in [StorageMode::InMemory, StorageMode::hybrid(&hybrid.0), StorageMode::persistent(&disk.0)] {
+        let db = Database::open(mode).unwrap();
+        db.set_kernel_mode(KernelMode::Always);
+        load_cliques(&db);
+        kernel_answers(&db);
+        let first = db.csr().unwrap();
+
+        // New values and weights: the bridge outweighs the cliques.
+        let writes = [
+            "MATCH (n:N) SET n.x = 10 - n.id",
+            "MATCH (:N {id: 4})-[r:T]->(:N {id: 5}) SET r.w = 100",
+            "MATCH (n:N {id: 0}) REMOVE n.x",
+        ];
+        for q in writes {
+            exec(&db, q);
+        }
+        assert!(Arc::ptr_eq(&first, &db.csr().unwrap()), "kept across property writes");
+        // Answers are those of a store loaded with the final values.
+        let fresh = Database::in_memory();
+        fresh.set_kernel_mode(KernelMode::Always);
+        load_cliques(&fresh);
+        for q in writes {
+            exec(&fresh, q);
+        }
+        assert_eq!(kernel_answers(&db), kernel_answers(&fresh));
+        assert!(Arc::ptr_eq(&first, &db.csr().unwrap()));
+        // A write procedure's property commit keeps it too.
+        exec(&db, "CALL algo.louvain.write({writeProperty: 'community'}) YIELD communityCount RETURN communityCount");
+        exec(&db, "CALL algo.modularity({communityProperty: 'community'}) YIELD modularity RETURN modularity");
+        assert!(Arc::ptr_eq(&first, &db.csr().unwrap()));
+
+        // A label, a new node, a deleted relationship: each a new export.
+        let mut last = first;
+        for q in [
+            "MATCH (n:N {id: 1}) SET n:M",
+            "CREATE (:N {id: 10, x: 0})",
+            "MATCH (:N {id: 4})-[r:T]->(:N {id: 5}) DELETE r",
+        ] {
+            exec(&db, q);
+            let next = db.csr().unwrap();
+            assert!(!Arc::ptr_eq(&last, &next), "{q}");
+            exec(&fresh, q);
+            assert_eq!(kernel_answers(&db), kernel_answers(&fresh), "{q}");
+            last = next;
+        }
+        // A rolled-back structural write leaves the next property commit property-only.
+        let mut tx = db.begin().unwrap();
+        tx.execute("CREATE (:N {id: 11})").unwrap();
+        tx.rollback();
+        exec(&db, "MATCH (n:N) SET n.x = n.id");
+        assert!(Arc::ptr_eq(&last, &db.csr().unwrap()));
+    }
 }
 
 /// More types than the per-type passes take: one untyped pass with type lookups.

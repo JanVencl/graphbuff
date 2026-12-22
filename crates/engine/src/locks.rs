@@ -206,7 +206,7 @@ mod tests {
         let mut lock = table.held(store.write().unwrap());
         *lock = 1;
         table.mark_transaction();
-        table.statement_done(Changes { nodes: vec![1, 2], rels: vec![], unknown: false });
+        table.statement_done(Changes { nodes: vec![1, 2], ..Changes::default() });
         let wait = table.wait();
         let st = table.status();
         let h = st.holder.unwrap();

@@ -8,7 +8,9 @@
 //!   overflowing count) reports `Unsupported` and the fallback runs, so results never
 //!   differ.
 //! * Kernels run on the CSR export and property columns of the committed state the query
-//!   reads, cached in a [`KernelCache`] until the next commit.
+//!   reads, cached in a [`KernelCache`]. A commit that writes only property values keeps
+//!   the export (and its label sets, subgraphs and unweighted views); any other commit
+//!   replaces it.
 //! * Queries inside a transaction, and writing queries, always run on rows.
 //!
 //! ## Recognized parts
@@ -35,8 +37,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use graphbuff_core::{
-    Bits, CmpOp, Column, CpuKernels, Csr, Direction, Error, GraphStore, Kernels, Mask, RelWeights, Result, Snapshot,
-    UndirectedGraph, Value, label_mask,
+    Bits, Changes, CmpOp, Column, CpuKernels, Csr, Direction, Error, GraphStore, Kernels, Mask, RelWeights, Result,
+    Snapshot, UndirectedGraph, Value, label_mask,
 };
 use graphbuff_core::accounting::exempt;
 use graphbuff_cypher::ast::{BinaryOp, Clause, Expr, NodePattern, RelDirection, SingleQuery, UnaryOp};
@@ -77,11 +79,30 @@ pub enum KernelMode {
 // ---- cache ----------------------------------------------------------------------------------
 
 /// The CSR export, property columns, label sets, labelled subgraphs and undirected views
-/// of one committed state, shared by the queries that read it and replaced when a query
-/// reads a newer one.
+/// of one committed state, shared by the queries that read it. When a query reads
+/// another committed state of the same shape (no node or relationship created or
+/// deleted, no label changed in between), the export, label sets, subgraphs and
+/// unweighted views move to it and only what reads property values is dropped; for any
+/// other state everything is replaced.
 #[derive(Default)]
 pub(crate) struct KernelCache {
     state: Mutex<CacheState>,
+    shapes: Mutex<Shapes>,
+}
+
+/// The shape of each published committed state still in use: a number that grows with
+/// every commit that may change more than property values. States of one shape have the
+/// same export.
+#[derive(Default)]
+struct Shapes {
+    current: u64,
+    live: Vec<(Weak<dyn GraphStore + Send + Sync>, u64)>,
+}
+
+impl Shapes {
+    fn of(&self, snapshot: &Snapshot) -> Option<u64> {
+        self.live.iter().find(|(w, _)| std::ptr::addr_eq(w.as_ptr(), Arc::as_ptr(snapshot))).map(|(_, s)| *s)
+    }
 }
 
 /// Labelled subgraphs kept with an export.
@@ -97,6 +118,8 @@ type ViewKey = (u64, Vec<u32>, Option<String>);
 #[derive(Default)]
 struct CacheState {
     snapshot: Option<Weak<dyn GraphStore + Send + Sync>>,
+    /// The shape of `snapshot` ([`Shapes`]), if it was published.
+    shape: Option<u64>,
     csr: Option<Arc<Csr>>,
     /// Built columns, and properties found not to be numeric (with the reason).
     columns: HashMap<String, std::result::Result<Arc<Column>, String>>,
@@ -132,13 +155,29 @@ impl CacheState {
             && self.snapshot.as_ref().is_some_and(|w| std::ptr::addr_eq(w.as_ptr(), Arc::as_ptr(snapshot)))
     }
 
-    /// The export of `snapshot`, building it (and dropping everything older) if needed.
+    /// Makes the cache one for `snapshot`, of shape `shape`: what it holds moves to
+    /// `snapshot` if that has the same shape, less what reads property values; otherwise
+    /// it is dropped.
+    fn switch(&mut self, snapshot: &Snapshot, shape: Option<u64>) {
+        if self.is_for(snapshot) {
+            return;
+        }
+        if self.csr.is_some() && shape.is_some() && self.shape == shape {
+            self.snapshot = Some(Arc::downgrade(snapshot));
+            self.columns.clear();
+            self.views.retain(|((_, _, weight), _)| weight.is_none());
+        } else {
+            // Drop the stale export before building, so that two never coexist.
+            *self = CacheState { shape, ..CacheState::default() };
+        }
+    }
+
+    /// The export of `snapshot` (the cache's, see [`switch`](Self::switch)), building it
+    /// if needed.
     fn csr(&mut self, snapshot: &Snapshot) -> Result<Arc<Csr>> {
         if let (true, Some(csr)) = (self.is_for(snapshot), &self.csr) {
             return Ok(csr.clone());
         }
-        // Drop the stale export before building, so that two never coexist.
-        *self = CacheState::default();
         let csr = Arc::new(Csr::build(&**snapshot)?);
         self.snapshot = Some(Arc::downgrade(snapshot));
         self.csr = Some(csr.clone());
@@ -202,15 +241,36 @@ pub(crate) fn induced(csr: Arc<Csr>, keep: &Bits) -> Arc<Csr> {
 }
 
 impl KernelCache {
-    fn lock(&self) -> std::sync::MutexGuard<'_, CacheState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    /// The cache, made one for `snapshot`.
+    fn lock(&self, snapshot: &Snapshot) -> std::sync::MutexGuard<'_, CacheState> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.is_for(snapshot) {
+            let shape = self.shapes.lock().unwrap_or_else(|e| e.into_inner()).of(snapshot);
+            st.switch(snapshot, shape);
+        }
+        st
     }
 
-    /// The CSR export of `snapshot`: built on the first call after a commit, then shared.
-    /// Callers that ask while it is built wait for it.
+    /// Records a commit: `snapshot` is the new committed state, `changes` what the store
+    /// says changed since the state published before it. Never waits for an export
+    /// being built.
+    pub fn published(&self, snapshot: &Snapshot, changes: &Changes) {
+        let mut shapes = self.shapes.lock().unwrap_or_else(|e| e.into_inner());
+        if changes.changes_structure() {
+            shapes.current += 1;
+        }
+        let shape = shapes.current;
+        // States no query reads any more are of no use.
+        shapes.live.retain(|(w, _)| w.strong_count() > 0);
+        shapes.live.push((Arc::downgrade(snapshot), shape));
+    }
+
+    /// The CSR export of `snapshot`: built on the first call after a commit that changes
+    /// more than property values, then shared. Callers that ask while it is built wait
+    /// for it.
     pub fn csr(&self, snapshot: &Snapshot) -> Result<Arc<Csr>> {
         // The cache outlives the query that fills it: not the query's memory.
-        exempt(|| self.lock().csr(snapshot))
+        exempt(|| self.lock(snapshot).csr(snapshot))
     }
 
     /// Property `key` of every node of `snapshot` as a column.
@@ -219,7 +279,7 @@ impl KernelCache {
     }
 
     fn build_column(&self, snapshot: &Snapshot, key: &str) -> Result<Arc<Column>> {
-        let mut st = self.lock();
+        let mut st = self.lock(snapshot);
         let csr = st.csr(snapshot)?;
         if let Some(c) = st.columns.get(key) {
             return c.clone().map_err(Error::Unsupported);
@@ -235,13 +295,13 @@ impl KernelCache {
 
     /// The nodes of `snapshot` with `label`.
     pub fn label(&self, snapshot: &Snapshot, label: &str) -> Result<Arc<Bits>> {
-        exempt(|| self.lock().label(snapshot, label))
+        exempt(|| self.lock(snapshot).label(snapshot, label))
     }
 
     /// The subgraph of `snapshot`'s export induced by the nodes with any of `labels`
     /// (sorted, without repeats). The last few label sets asked for keep theirs.
     pub fn subgraph(&self, snapshot: &Snapshot, labels: &[String]) -> Result<Arc<Csr>> {
-        exempt(|| self.lock().subgraph(snapshot, labels))
+        exempt(|| self.lock(snapshot).subgraph(snapshot, labels))
     }
 
     /// The undirected view of `csr` (`snapshot`'s export, or a subgraph from
@@ -254,15 +314,21 @@ impl KernelCache {
         types: &[u32],
         weight: Option<&str>,
     ) -> Result<Arc<UndirectedGraph>> {
-        exempt(|| self.lock().undirected(snapshot, csr, types, weight))
+        exempt(|| self.lock(snapshot).undirected(snapshot, csr, types, weight))
     }
 
     /// What is cached for `snapshot`: whether the export is built, and per property
     /// whether its column is built (`Some(true)`), not numeric (`Some(false)`) or unknown.
     fn cached(&self, snapshot: &Snapshot, keys: &[&str], labels: &[&str]) -> (bool, Vec<Option<bool>>, usize) {
-        let st = self.lock();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.is_for(snapshot) {
-            return (false, vec![None; keys.len()], labels.len());
+            // A state of the same shape takes the export and label sets, not the columns.
+            let shape = self.shapes.lock().unwrap_or_else(|e| e.into_inner()).of(snapshot);
+            if st.csr.is_none() || shape.is_none() || st.shape != shape {
+                return (false, vec![None; keys.len()], labels.len());
+            }
+            let missing = labels.iter().filter(|l| !st.labels.contains_key(**l)).count();
+            return (true, vec![None; keys.len()], missing);
         }
         let cols = keys.iter().map(|k| st.columns.get(*k).map(|c| c.is_ok())).collect();
         let missing = labels.iter().filter(|l| !st.labels.contains_key(**l)).count();
@@ -1005,6 +1071,60 @@ mod tests {
         let c2 = cache.subgraph(&newer, &["C".to_string()]).unwrap();
         assert!(!Arc::ptr_eq(&c, &c2));
         assert_eq!(c2.nodes(), [n[2]]);
+    }
+
+    #[test]
+    fn states_of_one_shape_share_the_export() {
+        let mut g = MemoryGraph::new();
+        let n: Vec<_> = (0..3)
+            .map(|i| g.create_node(&["A".to_string()], BTreeMap::from([("x".to_string(), Value::Int(i))])).unwrap())
+            .collect();
+        let r = g.create_relationship(n[0], n[1], "T", BTreeMap::from([("w".to_string(), Value::Int(2))])).unwrap();
+        let cache = KernelCache::default();
+        let publish = |g: &mut MemoryGraph| {
+            let s = g.snapshot().unwrap();
+            cache.published(&s, &g.take_changes());
+            s
+        };
+        let first = publish(&mut g);
+        let csr = cache.csr(&first).unwrap();
+        let all = csr.type_ids(&[]);
+        let label = cache.label(&first, "A").unwrap();
+        let plain = cache.undirected(&first, &csr, &all, None).unwrap();
+        let weighted = cache.undirected(&first, &csr, &all, Some("w")).unwrap();
+        let x = |s: &Snapshot| cache.column(s, "x").unwrap();
+        let before = x(&first);
+
+        // Property values only: the export, label sets and unweighted views move on.
+        g.set_node_property(n[2], "x", Value::Int(7)).unwrap();
+        g.set_relationship_property(r, "w", Value::Int(5)).unwrap();
+        let second = publish(&mut g);
+        assert_eq!(cache.cached(&second, &["x"], &["A"]), (true, vec![None], 0));
+        assert!(Arc::ptr_eq(&csr, &cache.csr(&second).unwrap()));
+        assert!(Arc::ptr_eq(&label, &cache.label(&second, "A").unwrap()));
+        assert!(Arc::ptr_eq(&plain, &cache.undirected(&second, &csr, &all, None).unwrap()));
+        assert_eq!(cache.undirected(&second, &csr, &all, Some("w")).unwrap().weights(0), [5.0]);
+        assert_ne!(*before, *x(&second));
+        // The older state is of the same shape: back to it, with its own values.
+        assert_eq!(*before, *x(&first));
+        assert!(Arc::ptr_eq(&csr, &cache.csr(&first).unwrap()));
+        let again = cache.undirected(&first, &csr, &all, Some("w")).unwrap();
+        assert_eq!(again.weights(0), [2.0]);
+        assert!(!Arc::ptr_eq(&weighted, &again));
+
+        // A label is more than a value: a new export.
+        g.add_label(n[0], "B").unwrap();
+        let third = publish(&mut g);
+        assert!(!cache.cached(&third, &["x"], &["A"]).0);
+        let third_csr = cache.csr(&third).unwrap();
+        assert!(!Arc::ptr_eq(&csr, &third_csr));
+        // A state never published, or one whose changes the store cannot tell, has none
+        // to share.
+        assert!(!Arc::ptr_eq(&third_csr, &cache.csr(&g.snapshot().unwrap()).unwrap()));
+        let csr = cache.csr(&third).unwrap();
+        let fourth = g.snapshot().unwrap();
+        cache.published(&fourth, &Changes::unknown());
+        assert!(!Arc::ptr_eq(&csr, &cache.csr(&fourth).unwrap()));
     }
 
     #[test]

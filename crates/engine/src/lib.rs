@@ -231,7 +231,9 @@ impl<S: GraphStore> Database<S> {
         let text_cache = Arc::<fulltext::TextCache>::default();
         let point_cache = Arc::<point_index::PointCache>::default();
         let trigram_cache = Arc::<text_index::TrigramCache>::default();
+        let kernel_cache = Arc::<accel::KernelCache>::default();
         if let Some(s) = &committed {
+            kernel_cache.published(s, &graphbuff_core::Changes::unknown());
             trigram_cache.published(s, graphbuff_core::Changes::unknown());
             vector_cache.published(s, graphbuff_core::Changes::unknown());
             text_cache.published(s, graphbuff_core::Changes::unknown());
@@ -246,7 +248,7 @@ impl<S: GraphStore> Database<S> {
             procedures: RwLock::new(Procedures::builtin()),
             tx_thread: Mutex::new(None),
             locks: locks::LockTable::default(),
-            kernel_cache: Arc::default(),
+            kernel_cache,
             vector_cache,
             text_cache,
             point_cache,
@@ -706,6 +708,7 @@ impl<S: GraphStore> Database<S> {
     fn publish(&self, store: &mut S) -> Option<Snapshot> {
         let changes = store.take_changes();
         let snapshot = store.snapshot()?;
+        self.kernel_cache.published(&snapshot, &changes);
         self.text_cache.published(&snapshot, changes.clone());
         self.point_cache.published(&snapshot, changes.clone());
         self.trigram_cache.published(&snapshot, changes.clone());
