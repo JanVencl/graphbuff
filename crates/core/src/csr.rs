@@ -127,6 +127,16 @@ impl Csr {
     /// Reads every node and relationship of `store` into a new export. Call it on a
     /// snapshot (or a store no one writes) so that the result is consistent.
     pub fn build<S: GraphStore + ?Sized>(store: &S) -> Result<Csr> {
+        Csr::build_from(store, store.relationship_records())
+    }
+
+    /// [`build`](Self::build), reading the relationships from `records` (the store's
+    /// [`GraphStore::relationship_records`]) or, with `None`, by walking every node's
+    /// outgoing list.
+    pub(crate) fn build_from<S: GraphStore + ?Sized>(
+        store: &S,
+        records: Option<(Vec<String>, crate::Scan<'_, crate::RelRecord>)>,
+    ) -> Result<Csr> {
         let mut nodes = Vec::with_capacity(store.node_count());
         for n in store.all_nodes() {
             nodes.push(n?);
@@ -142,8 +152,9 @@ impl Csr {
         }
         let index = NodeIndex::new(&nodes);
 
-        // Every relationship is read once, from the outgoing list of its start node. With
-        // few types, one pass per type needs no type lookups; with many, one untyped pass
+        // Every relationship is read once: from the store's relationship records if it
+        // offers them, else from the outgoing list of its start node. Walking lists, with
+        // few types one pass per type needs no type lookups; with many, one untyped pass
         // avoids walking each node's relationships once per type.
         let types: Vec<String> = store
             .relationship_types()
@@ -159,7 +170,32 @@ impl Csr {
             })
         };
         let mut edges: Vec<Vec<Edge>> = types.iter().map(|_| Vec::new()).collect();
-        if types.len() <= TYPED_PASSES {
+        if let Some((names, records)) = records {
+            // One pass over the relationship records, in id order: grouped by source below.
+            let slots: Vec<Option<usize>> = names.iter().map(|n| types.iter().position(|t| t == n)).collect();
+            let node = |id: NodeId, rel: RelId| {
+                index.get(id).ok_or_else(|| {
+                    Error::Storage(format!(
+                        "relationship {} ends at node {}, which the node scan did not return",
+                        rel.0, id.0
+                    ))
+                })
+            };
+            for r in records {
+                let r = r?;
+                let Some(ty) = slots.get(r.rel_type as usize).copied().flatten() else {
+                    return Err(Error::Storage(format!(
+                        "relationship {} has type token {}, which the store does not count",
+                        r.rel.0, r.rel_type
+                    )));
+                };
+                edges[ty].push(Edge { src: node(r.start, r.rel)?, dst: node(r.end, r.rel)?, rel: r.rel });
+            }
+            // Stable, and quick on runs already in order (relationships created by source).
+            for list in &mut edges {
+                list.sort_by_key(|e| e.src);
+            }
+        } else if types.len() <= TYPED_PASSES {
             for (ty, name) in types.iter().enumerate() {
                 let filter = std::slice::from_ref(name);
                 for (src, &node) in nodes.iter().enumerate() {

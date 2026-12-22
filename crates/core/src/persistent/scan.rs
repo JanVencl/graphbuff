@@ -318,6 +318,41 @@ pub(super) fn record_scan(file: u8, size: usize, count: u64) -> impl FnMut(&mut 
     }
 }
 
+/// Relationship record pages read per lock of the page cache by [`rel_record_scan`].
+const REL_PAGES_PER_BATCH: u64 = 16;
+
+/// Live relationships with their ends and type token, in id order, a few pages per batch.
+pub(super) fn rel_record_scan(count: u64) -> impl FnMut(&mut PageReader, &mut Vec<crate::RelRecord>) -> Result<bool> {
+    let per = (PAGE_SIZE / REL_REC) as u64;
+    let mut page = 0u64;
+    move |p, out| {
+        for _ in 0..REL_PAGES_PER_BATCH {
+            if page * per >= count {
+                return Ok(false);
+            }
+            p.read(PageKey { file: RELS, page }, |b| {
+                for slot in 0..per {
+                    let id = page * per + slot;
+                    if id >= count {
+                        break;
+                    }
+                    let at = slot as usize * REL_REC;
+                    if let Some(rec) = RelRec::decode(&b[at..at + REL_REC]) {
+                        out.push(crate::RelRecord {
+                            rel: RelId(id),
+                            start: NodeId(rec.start),
+                            end: NodeId(rec.end),
+                            rel_type: rec.rel_type,
+                        });
+                    }
+                }
+            })?;
+            page += 1;
+        }
+        Ok(page * per < count)
+    }
+}
+
 /// Nodes carrying a label, in id order, from the label index.
 pub(super) fn label_scan(root: u64, label: Token) -> impl FnMut(&mut PageReader, &mut Vec<u64>) -> Result<bool> {
     let mut cursor = btree::Cursor::new(root, &label.to_be_bytes());

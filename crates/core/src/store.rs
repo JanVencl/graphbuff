@@ -50,6 +50,16 @@ pub struct Expansion {
     pub other: NodeId,
 }
 
+/// One relationship of [`GraphStore::relationship_records`]: its id, its ends, and its type
+/// as an index into the type names returned with the scan.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RelRecord {
+    pub rel: RelId,
+    pub start: NodeId,
+    pub end: NodeId,
+    pub rel_type: u32,
+}
+
 /// The storage abstraction the query engine executes against.
 ///
 /// Implementations: [`crate::MemoryGraph`], [`crate::HybridGraph`] and
@@ -138,6 +148,14 @@ pub trait GraphStore {
     fn label_count(&self, label: &str) -> usize;
     /// All relationship ids, in ascending order.
     fn all_relationships(&self) -> Scan<'_, RelId>;
+
+    /// Every relationship with its ends and type, read in one pass in ascending id order,
+    /// for exports of the whole graph ([`crate::Csr::build`]): the type names, and the
+    /// scan, whose items give their type as an index into those names. `None` (the
+    /// default) when walking [`expand`](GraphStore::expand) from every node is as fast.
+    fn relationship_records(&self) -> Option<(Vec<String>, Scan<'_, RelRecord>)> {
+        None
+    }
 
     /// Relationships attached to `node` in `dir`, optionally restricted to `types`
     /// (empty slice = any type). With [`Direction::Both`], self-loops appear once.
@@ -496,6 +514,9 @@ impl<T: GraphStore + ?Sized> GraphStore for Box<T> {
     }
     fn all_relationships(&self) -> Scan<'_, RelId> {
         (**self).all_relationships()
+    }
+    fn relationship_records(&self) -> Option<(Vec<String>, Scan<'_, RelRecord>)> {
+        (**self).relationship_records()
     }
     fn expand(&self, node: NodeId, dir: Direction, types: &[String]) -> Adjacency<'_> {
         (**self).expand(node, dir, types)

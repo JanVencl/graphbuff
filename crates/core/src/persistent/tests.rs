@@ -584,3 +584,49 @@ fn a_page_read_on_a_miss_is_not_cached_after_a_newer_image_was_written() {
     assert_eq!(g.degree(n, Direction::Outgoing, &[]).unwrap(), 1);
     assert_eq!(snap.degree(n, Direction::Outgoing, &[]).unwrap(), 0);
 }
+
+/// An export read from the relationship records equals one read by walking every node's
+/// lists: on the store and on a snapshot, with deleted relationships and nodes, self-loops,
+/// dense nodes, and with few and many types.
+#[test]
+fn csr_from_relationship_records_matches_the_walk() {
+    for types in [2usize, 6] {
+        let dir = Dir::new(&format!("csr-records-{types}"));
+        let mut g = PersistentGraph::open(PersistentOptions::new(&dir.0).cache_bytes(16 * 8192).dense_threshold(8))
+            .unwrap();
+        let mut rng = crate::rng::SplitMix64::new(0xC5A + types as u64);
+        let mut below = |n: usize| (rng.next_u64() % n as u64) as usize;
+        let names: Vec<String> = (0..types).map(|t| format!("T{t}")).collect();
+        g.begin().unwrap();
+        let nodes: Vec<NodeId> = (0..300).map(|_| g.create_node(&[], none()).unwrap()).collect();
+        let mut rels = Vec::new();
+        for k in 0..3000 {
+            // Node 0 is dense; every tenth relationship is a self-loop.
+            let a = if k % 7 == 0 { nodes[0] } else { nodes[below(nodes.len())] };
+            let b = if k % 10 == 0 { a } else { nodes[below(nodes.len())] };
+            rels.push(g.create_relationship(a, b, &names[below(types)], none()).unwrap());
+        }
+        g.commit().unwrap();
+        g.begin().unwrap();
+        for r in rels.iter().step_by(5) {
+            g.delete_relationship(*r).unwrap();
+        }
+        for n in nodes.iter().skip(1).step_by(37) {
+            g.delete_node(*n, true).unwrap();
+        }
+        g.commit().unwrap();
+        let snap = g.snapshot().unwrap();
+        // Later writes stay out of the snapshot's export.
+        g.begin().unwrap();
+        g.create_relationship(nodes[2], nodes[3], "T0", none()).unwrap();
+        g.commit().unwrap();
+        for store in [&g as &dyn GraphStore, &*snap] {
+            let fast = crate::Csr::build(store).unwrap();
+            let walked = crate::Csr::build_from(store, None).unwrap();
+            assert!(store.relationship_records().is_some());
+            assert_eq!(fast, walked, "{types} types");
+            assert_eq!(fast.relationship_count(), store.relationship_count());
+        }
+        assert_ne!(crate::Csr::build(&g).unwrap(), crate::Csr::build(&*snap).unwrap());
+    }
+}

@@ -17,8 +17,10 @@ for &j in out.neighbors(i) {
 
 The export is built on the first call after a commit, on a snapshot (writers keep
 committing), and shared until the next commit. 100,000 nodes and 1.3 million
-relationships: 0.26 s in memory, 0.6 s on disk, 32 MiB (`cargo run --release -p graphbuff
---example csrbench`). `Csr::build` exports any `GraphStore`.
+relationships: 0.23 s in memory and on disk, 32 MiB (`cargo run --release -p graphbuff
+--example csrbench`). `Csr::build` exports any `GraphStore`; an on-disk store is read in one
+pass over its relationship records (`GraphStore::relationship_records`), others by walking
+each node's outgoing relationships.
 
 ## Kernels
 
