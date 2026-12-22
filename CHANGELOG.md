@@ -237,6 +237,13 @@ the same notes.
   instead of 7.6 s, as fast as in memory. The first `algo.*` call after a commit is that
   much quicker. Stores offer such a pass through `GraphStore::relationship_records`
   (default `None`: walk the lists, as before).
+- A commit that writes only property values keeps the export: the next `algo.*` call or
+  kernel query reuses it with its label sets, labelled subgraphs and unweighted views, and
+  reads property columns and relationship weights again. Before, every commit rebuilt it,
+  so an `algo.*.write` followed by `algo.modularity` paid for a second export. Creating or
+  deleting a node or relationship, or changing a label, still replaces it. `Changes` (from
+  `GraphStore::take_changes`) has a new field, `structure`, set by such writes; stores that
+  cannot tell report `unknown`, which implies it.
 - `algo.louvain` and `algo.leiden` move nodes by colour class (above) instead of one at a
   time in node-id order, so the picks of a colour run in parallel: on the kernel threads,
   and with the GPU backend on the GPU. Communities differ from earlier builds on most

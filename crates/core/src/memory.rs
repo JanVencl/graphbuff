@@ -903,7 +903,7 @@ impl GraphStore for MemoryGraph {
         }));
         self.node_count += 1;
         self.index_touch(id, None, None, true);
-        self.changes.node(id);
+        self.changes.node_structure(id);
         Ok(id)
     }
 
@@ -933,7 +933,7 @@ impl GraphStore for MemoryGraph {
         self.rels.push(Some(rec));
         self.rel_count += 1;
         self.rel_index_touch(id, None, true);
-        self.changes.rel(id);
+        self.changes.rel_structure(id);
         Ok(id)
     }
 
@@ -973,7 +973,7 @@ impl GraphStore for MemoryGraph {
             }
         }
         self.node_count -= 1;
-        self.changes.node(id);
+        self.changes.node_structure(id);
         Ok(true)
     }
 
@@ -984,7 +984,7 @@ impl GraphStore for MemoryGraph {
         };
         self.unlink_rel(id, &rec);
         self.rel_count -= 1;
-        self.changes.rel(id);
+        self.changes.rel_structure(id);
         Ok(true)
     }
 
@@ -1036,7 +1036,7 @@ impl GraphStore for MemoryGraph {
         node.labels.make_mut().push(t);
         self.label_index.entry(t).or_default().insert(id);
         self.index_touch(id, Some(t), None, true);
-        self.changes.node(id);
+        self.changes.node_structure(id);
         Ok(true)
     }
 
@@ -1056,7 +1056,7 @@ impl GraphStore for MemoryGraph {
         if let Some(set) = self.label_index.get_mut(&t) {
             set.remove(&id);
         }
-        self.changes.node(id);
+        self.changes.node_structure(id);
         Ok(true)
     }
 

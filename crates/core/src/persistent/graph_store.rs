@@ -230,7 +230,7 @@ impl GraphStore for PersistentGraph {
 
     fn create_node(&mut self, labels: &[String], props: BTreeMap<String, Value>) -> Result<NodeId> {
         let id = self.writer(|t| t.create_node(labels, props))?;
-        self.changes.node(id);
+        self.changes.node_structure(id);
         Ok(id)
     }
 
@@ -242,7 +242,7 @@ impl GraphStore for PersistentGraph {
         props: BTreeMap<String, Value>,
     ) -> Result<RelId> {
         let id = self.writer(|t| t.create_rel(start, end, rel_type, props))?;
-        self.changes.rel(id);
+        self.changes.rel_structure(id);
         Ok(id)
     }
 
@@ -251,9 +251,9 @@ impl GraphStore for PersistentGraph {
         let attached = if detach { self.expand_all(id, Direction::Both, &[])? } else { Vec::new() };
         let deleted = self.writer(|t| t.delete_node(id, detach))?;
         if deleted {
-            self.changes.node(id);
+            self.changes.node_structure(id);
             for e in attached {
-                self.changes.rel(e.rel);
+                self.changes.rel_structure(e.rel);
             }
         }
         Ok(deleted)
@@ -262,7 +262,7 @@ impl GraphStore for PersistentGraph {
     fn delete_relationship(&mut self, id: RelId) -> Result<bool> {
         let deleted = self.writer(|t| t.delete_rel(id))?;
         if deleted {
-            self.changes.rel(id);
+            self.changes.rel_structure(id);
         }
         Ok(deleted)
     }
@@ -282,7 +282,7 @@ impl GraphStore for PersistentGraph {
     fn add_label(&mut self, id: NodeId, label: &str) -> Result<bool> {
         let added = self.writer(|t| t.add_label(id, label))?;
         if added {
-            self.changes.node(id);
+            self.changes.node_structure(id);
         }
         Ok(added)
     }
@@ -290,7 +290,7 @@ impl GraphStore for PersistentGraph {
     fn remove_label(&mut self, id: NodeId, label: &str) -> Result<bool> {
         let removed = self.writer(|t| t.remove_label(id, label))?;
         if removed {
-            self.changes.node(id);
+            self.changes.node_structure(id);
         }
         Ok(removed)
     }
