@@ -47,6 +47,21 @@ impl Reader {
         })
     }
 
+    /// Reads times to look up in a series of the time zone `zone`, with the option `unit`.
+    pub fn for_times(
+        function: &'static str,
+        options: &Options<'_>,
+        zone: Option<Tz>,
+    ) -> Result<Reader> {
+        let unit = options.choice("unit", UNITS)?;
+        Ok(Reader {
+            function,
+            unit,
+            zone,
+            duplicates: Duplicates::default(),
+        })
+    }
+
     pub fn builder<'a>(&self, names: impl Iterator<Item = &'a str>) -> Result<SeriesBuilder> {
         let builder = SeriesBuilder::new(names.map(Arc::<str>::from)).map_err(|e| self.named(e))?;
         Ok(self.with_options(builder))
@@ -64,7 +79,12 @@ impl Reader {
 
     /// The time `v` in nanoseconds since the epoch. `place` names it in errors.
     pub fn time(&self, v: &Value, place: impl Fn() -> String) -> Result<i64> {
-        let nanos = match v {
+        self.in_range(self.instant(v, &place)?, place)
+    }
+
+    /// [`Self::time`], also outside the times that a series can have.
+    pub fn instant(&self, v: &Value, place: impl Fn() -> String) -> Result<i128> {
+        Ok(match v {
             Value::Int(n) => i128::from(*n) * self.unit_nanos("an integer", &place)?,
             Value::Temporal(t @ Temporal::DateTime { .. }) => utc_nanos(t),
             Value::Temporal(Temporal::LocalDateTime { days, nanos }) => {
@@ -82,8 +102,7 @@ impl Reader {
                 let expected = "a date-time, a date or an integer";
                 return Err(self.wrong_type(&format!("`{}`", place()), expected, o));
             }
-        };
-        self.in_range(nanos, place)
+        })
     }
 
     /// The nanoseconds per unit of the time at `place`, which is `what`.

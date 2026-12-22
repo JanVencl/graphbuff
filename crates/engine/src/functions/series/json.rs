@@ -15,6 +15,7 @@ use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visit
 
 use super::super::arity;
 use super::super::options::Options;
+use super::read::{series_arg, time_key};
 use super::reader::{Reader, UNITS, utc_nanos};
 use super::{INTERRUPT_EVERY, TIME_KEY, VALUE_COLUMN};
 use crate::json::{parse_error, write_series_in, write_series_time, write_series_value, write_str};
@@ -1090,20 +1091,16 @@ pub(super) fn to_json(args: &[Value], interrupt: &dyn Fn() -> Result<()>) -> Res
     let rows = options.choice("shape", &[("series", false), ("rows", true)])?;
     let units: Vec<(&str, (&str, i64))> = UNITS.iter().map(|u| (u.0, *u)).collect();
     let unit = options.choice("unit", &units)?;
-    let time_key = options.string("time")?.unwrap_or(TIME_KEY);
-    let series = match &args[0] {
-        Value::Null => return Ok(Value::Null),
-        Value::Series(s) => s,
-        o => {
-            let got = o.type_name();
-            return Err(Error::Type(format!(
-                "{NAME}(): the series must be a SERIES, not {got}"
-            )));
-        }
+    options.string("time")?; // of the right type also where it is not used
+    let Some(series) = series_arg(NAME, &args[0])? else {
+        return Ok(Value::Null);
     };
     let mut out = String::new();
     let written = match rows {
-        Some(true) => write_rows(&mut out, series, unit, time_key, interrupt),
+        Some(true) => {
+            let time_key = time_key(NAME, &options, series)?;
+            write_rows(&mut out, series, unit, time_key, interrupt)
+        }
         _ => write_series_in(&mut out, series, unit, interrupt),
     };
     written.map_err(|e| match e {
@@ -1121,11 +1118,6 @@ fn write_rows(
     time_key: &str,
     interrupt: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
-    if s.column_index(time_key).is_some() {
-        return Err(Error::Runtime(format!(
-            "the series has a column `{time_key}`: option `time` must give the times another key"
-        )));
-    }
     let key = |name: &str, before: char| {
         let mut key = String::from(before);
         write_str(&mut key, name);

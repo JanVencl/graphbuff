@@ -2,6 +2,7 @@
 //!
 //! * `ts.create` and `ts.fromRows` make a series from Cypher values.
 //! * [`json`]: `ts.fromJson` and `ts.toJson`.
+//! * [`read`]: the functions that read a series, such as `ts.toRows` and `ts.at`.
 //! * [`reader`]: the options, times and values that all functions making a series read alike.
 
 use std::collections::BTreeSet;
@@ -13,6 +14,7 @@ use super::options::Options;
 use reader::Reader;
 
 mod json;
+mod read;
 mod reader;
 
 #[cfg(feature = "fuzzing")]
@@ -39,6 +41,14 @@ pub(super) fn series_function(
         "ts.fromrows" => from_rows(args, interrupt).map(Some),
         "ts.fromjson" => json::from_json(args, interrupt).map(Some),
         "ts.tojson" => json::to_json(args, interrupt).map(Some),
+        "ts.torows" => read::to_rows(args, interrupt).map(Some),
+        "ts.times" => read::times(args, interrupt).map(Some),
+        "ts.values" => read::values(args, interrupt).map(Some),
+        "ts.columns" => read::columns(args).map(Some),
+        "ts.first" => read::end(args, false).map(Some),
+        "ts.last" => read::end(args, true).map(Some),
+        "ts.info" => read::info(args, interrupt).map(Some),
+        "ts.at" => read::at(args).map(Some),
         _ => Ok(None),
     }
 }
@@ -228,7 +238,11 @@ mod tests {
             ("ts.fromrows", vec![rows, options], 7),
             ("ts.fromjson", arrays, 5),
             ("ts.fromjson", lists, 9),
-            ("ts.tojson", vec![series], 6),
+            ("ts.tojson", vec![series.clone()], 6),
+            ("ts.torows", vec![series.clone()], 3),
+            ("ts.times", vec![series.clone()], 3),
+            ("ts.values", vec![series.clone()], 3),
+            ("ts.info", vec![series], 3),
         ] {
             for at in 1..=calls {
                 assert!(

@@ -198,7 +198,8 @@ feature are in [`integration-tests/tck`](../integration-tests/tck/README.md).
 * **Time series:** a series (`valueType` gives `SERIES NOT NULL`) is points in time order with
   named columns of floats. `ts.create` makes one from lists, `ts.fromRows` from maps and
   `ts.fromJson` from JSON text ([Creating time series](#creating-time-series)), which `ts.toJson`
-  writes; in Rust, `SeriesBuilder` makes one to pass as a
+  writes. `ts.at`, `ts.toRows` and others read one ([Reading time series](#reading-time-series)),
+  and `size` gives its number of points. In Rust, `SeriesBuilder` makes one to pass as a
   parameter. It can be stored as a property (not in lists) and read back. Two series are
   equal if their columns, time zone and points are, gaps included; they do not compare with `<`
   (null), and `ORDER BY` sorts them after points and before temporal values. Indexes skip them:
@@ -389,6 +390,68 @@ RETURN ts.toJson(ts.create([1704186000, 1704186060], [101.5, null], {unit: 's'})
 
 Values read back bit for bit. JSON has no number for an infinite value, so that is written as
 the string `"Infinity"` or `"-Infinity"`.
+
+### Reading time series
+
+| Function | Gives |
+|----------|-------|
+| `ts.toRows(s, options)` | a list of maps, one per point: its `time` and a key per column |
+| `ts.first(s, options)`, `ts.last(s, options)` | the first and the last of these maps |
+| `ts.at(s, time, mode, options)` | the map of the point at a time, as below |
+| `ts.times(s)` | the list of times |
+| `ts.values(s, column)` | the list of a column's values. `column` may be left out if there is only one |
+| `ts.columns(s)` | the names of the columns, in their order |
+| `ts.info(s)` | a map: `points` (their number), `first` and `last` (times), `columns`, `zone` and `gaps` (their number per column) |
+| `size(s)` | the number of points |
+
+```cypher
+WITH ts.create([1704186000, 1704186060], {close: [101.5, null], volume: [300, 250]},
+  {unit: 's', timezone: 'Europe/Prague'}) AS s
+RETURN {rows: ts.toRows(s), volumes: ts.values(s, 'volume'), info: ts.info(s), size: size(s)}
+```
+```json
+{"info":{"columns":["close","volume"],"first":"2024-01-02T10:00+01:00[Europe/Prague]",
+  "gaps":{"close":1,"volume":0},"last":"2024-01-02T10:01+01:00[Europe/Prague]",
+  "points":2,"zone":"Europe/Prague"},
+ "rows":[
+  {"close":101.5,"time":"2024-01-02T10:00+01:00[Europe/Prague]","volume":300.0},
+  {"close":null,"time":"2024-01-02T10:01+01:00[Europe/Prague]","volume":250.0}],
+ "size":2,
+ "volumes":[300.0,250.0]}
+```
+
+* **Times** are `datetime` values in the zone of the series, or in UTC without one. Gaps are null
+* **A column named `time`** would clash with the time in a map, which is an error. The option `time`
+  gives the time another key: `ts.toRows(s, {time: 'at'})`
+* **An empty series** gives empty lists, and null for `ts.first`, `ts.last`, `ts.at` and the times in
+  `ts.info`. A null series gives null
+* **Back again:** `ts.fromRows(ts.toRows(s), {timezone: ts.info(s).zone, columns: ts.columns(s)})`
+  equals `s`
+
+`ts.at(s, time, mode, options)` finds a point by binary search, so it is fast in long series. The
+time is as in `ts.create`: local times and dates are read in the zone of the series, and integers
+need the option `unit`. If no point has exactly that time, the mode says which one is given:
+
+| Mode | Between two points | Before the first | After the last |
+|------|--------------------|------------------|----------------|
+| `'previous'` (default) | the one before | null | the last |
+| `'next'` | the one after | the first | null |
+| `'nearest'` | the nearer one, the earlier if both are as near | the first | the last |
+| `'linear'` | values on the line between the two, at the time asked for | null | null |
+| `'exact'` | null | null | null |
+
+```cypher
+WITH ts.create([date('2024-01-02'), date('2024-01-04')], [100, 104]) AS s
+RETURN {previous: ts.at(s, date('2024-01-03')), linear: ts.at(s, date('2024-01-03'), 'linear')}
+```
+```json
+{"linear":{"time":"2024-01-03T00:00Z","value":102.0},
+ "previous":{"time":"2024-01-02T00:00Z","value":100.0}}
+```
+
+The `time` in the map is that of the point found, so it tells how old a value is. A gap in that point
+stays null: no mode looks further for a value. With `'linear'`, a column is null if either
+point has a gap in it.
 
 ## Not supported
 

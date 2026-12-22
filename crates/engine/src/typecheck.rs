@@ -340,7 +340,7 @@ fn function(name: &str, args: &[Ty]) -> Result<Ty> {
         "size" => {
             let t = arg(0);
             if !t.allows(|t| matches!(t, Ty::Str | Ty::List(_))) {
-                return Err(invalid("size() expects a STRING or a LIST", &t));
+                return Err(invalid("size() expects a STRING, a LIST or a SERIES", &t));
             }
             Ty::Int
         }

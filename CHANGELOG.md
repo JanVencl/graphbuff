@@ -23,6 +23,10 @@ the same notes.
   text into series: `SET s.prices = ts.fromJson(s.pricesJson, {time: 't', unit: 'ms'})`.
   `ts.toJson(series, options)` writes one, whole or as a list of rows. See
   [Time series from and to JSON](docs/Cypher.md#time-series-from-and-to-json).
+- Functions that read a time series: `ts.at` (the point at a time, or the one before or
+  after, the nearest, or one on the line between the two), `ts.toRows`, `ts.times`,
+  `ts.values`, `ts.columns`, `ts.first`, `ts.last` and `ts.info`. `size` gives the number of
+  points. See [Reading time series](docs/Cypher.md#reading-time-series).
 - In Rust: `SeriesBuilder::from_columns` starts from whole columns.
 - Series are stored compressed: times as changes of their steps, values as their XOR with
   an earlier one. One-minute prices with two decimals (open, high, low, close, volume) take

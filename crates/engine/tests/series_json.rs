@@ -675,6 +675,10 @@ fn to_json_options() {
         "ts.toJson(): option `shape` must be one of 'series', 'rows', not 'csv' (options: shape, unit, time)",
     );
     fails(
+        "ts.toJson($s, {time: 1})",
+        "ts.toJson(): option `time` must be a string, not INTEGER (options: shape, unit, time)",
+    );
+    fails(
         "ts.toJson($s, {columns: []})",
         "ts.toJson(): unknown option `columns` (options: shape, unit, time)",
     );
