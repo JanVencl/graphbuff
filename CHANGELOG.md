@@ -231,6 +231,12 @@ the same notes.
 
 ### Changed
 
+- The export the graph algorithms and GPU kernels run on (`Csr::build`) reads an on-disk
+  store's relationship records in one pass, in id order, instead of walking every node's
+  relationship lists once per type: 100,000 nodes and 1.3 million relationships in 0.23 s
+  instead of 7.6 s, as fast as in memory. The first `algo.*` call after a commit is that
+  much quicker. Stores offer such a pass through `GraphStore::relationship_records`
+  (default `None`: walk the lists, as before).
 - `algo.louvain` and `algo.leiden` move nodes by colour class (above) instead of one at a
   time in node-id order, so the picks of a colour run in parallel: on the kernel threads,
   and with the GPU backend on the GPU. Communities differ from earlier builds on most

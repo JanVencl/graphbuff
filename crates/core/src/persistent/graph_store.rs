@@ -117,6 +117,11 @@ macro_rules! persistent_reads {
         Box::new(Batched::new(&self.pager, self.at(), scan).map(|r| r.map(RelId)))
     }
 
+    fn relationship_records(&self) -> Option<(Vec<String>, Scan<'_, crate::RelRecord>)> {
+        let scan = rel_record_scan(self.meta.next_rel);
+        Some((self.meta.rel_types.names.clone(), Box::new(Batched::new(&self.pager, self.at(), scan))))
+    }
+
     fn expand(&self, node: NodeId, dir: Direction, types: &[String]) -> Adjacency<'_> {
         let Some(wanted) = self.type_filter(types) else {
             return Box::new(std::iter::empty());
