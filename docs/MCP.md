@@ -134,10 +134,22 @@ Results are compact JSON text:
 
 `truncated` and `hint` appear only when rows were left out, and `stats` only for queries
 that changed something; a cut write also gives `rowCount`. Lists of more than 16 numbers
-(embeddings) are shown as `"<vector 384>"`, and strings longer than 4 KiB are cut. A read
-stops when its result is full; a write runs to its end. Errors (a syntax error, a refused
-statement, a timeout) are tool results with `isError: true` and a message the agent can act
-on.
+(embeddings) are shown as `"<vector 384>"`, and strings longer than 4 KiB are cut.
+
+A time series of more than 16 values (points times columns) is shown as a summary, wherever
+it is: in a list or map, or as a property of a node or relationship. `zone` is there if the
+series has one. A shorter series is shown whole, with its `times` and the values of each
+column (`null` for a gap):
+
+```json
+{"$type":"series","columns":["open","close"],"first":"2024-01-02T09:00Z",
+ "last":"2024-01-02T17:29Z","points":510,"zone":"Europe/Prague"}
+{"$type":"series","columns":{"v":[1.5,null]},"times":["2024-01-02T09:00Z","2024-01-02T09:01Z"]}
+```
+
+A read stops when its result is full; a write runs to its end. Errors (a syntax error, a
+refused statement, a timeout) are tool results with `isError: true` and a message the agent
+can act on.
 
 When the client disconnects, its running query is cancelled and rolled back. Queries of
 agents are listed by `SHOW TRANSACTIONS` with protocol `mcp`, and can be stopped with

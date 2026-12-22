@@ -18,6 +18,10 @@ the same notes.
   about 9 bytes per point instead of 48, and data that does not compress is stored as it
   is. Series stored uncompressed by earlier development builds are still read. See
   [Storage modes](docs/Storage.md#time-series).
+- Long series are shown as summaries (number of points, first and last time, columns, time
+  zone): over MCP those of more than 16 values, and in the tables of `graphbuff-cli` all of
+  them. The CLI's `plain`, `csv` and `json` output, HTTP and Bolt keep every point. See
+  [MCP](docs/MCP.md) and [Command-line client](docs/CLI.md).
 - Env `GRAPHBUFF_MCP_BIND` overrides `mcp.bind`, so a container turns on the MCP endpoint
   without a config file of its own: `docker run -e GRAPHBUFF_MCP_BIND=0.0.0.0:7476 -p
   127.0.0.1:7476:7476 …`. Empty, it leaves the file's setting. See [MCP](docs/MCP.md).

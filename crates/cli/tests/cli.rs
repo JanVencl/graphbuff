@@ -1,5 +1,6 @@
 //! End-to-end: the `graphbuff-cli` binary against a server on a local port.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -8,8 +9,12 @@ use graphbuff::DatabaseManager;
 use graphbuff_server::{Server, ServerConfig};
 
 fn server(token: Option<&str>) -> Server {
+    serve(Arc::new(DatabaseManager::in_memory()), token)
+}
+
+fn serve(mgr: Arc<DatabaseManager>, token: Option<&str>) -> Server {
     Server::start(
-        Arc::new(DatabaseManager::in_memory()),
+        mgr,
         ServerConfig {
             bind: "127.0.0.1:0".into(),
             token: token.map(str::to_string),
@@ -182,4 +187,86 @@ fn user_login() {
     let r = cli(&s, &["-u", "rita", "RETURN 1"], "");
     assert_eq!(r.code, 2);
     assert!(r.err.contains("--password"), "{}", r.err);
+}
+
+/// A manager whose default database holds `(:N {id, p})-[:R {p}]->(:N {id: 9})` per series, with
+/// ids from 0 up. Cypher cannot make a series, so they are passed in as parameters.
+fn with_series(series: Vec<graphbuff::Series>) -> Arc<DatabaseManager> {
+    let mgr = Arc::new(DatabaseManager::in_memory());
+    let db = mgr.database(&mgr.default_database()).unwrap();
+    for (id, s) in series.into_iter().enumerate() {
+        let params = BTreeMap::from([
+            ("id".to_string(), (id as i64).into()),
+            ("s".to_string(), s.into()),
+        ]);
+        db.execute_with_params(
+            "CREATE (:N {id: $id, p: $s})-[:R {p: $s}]->(:N {id: 9})",
+            &params,
+        )
+        .unwrap();
+    }
+    mgr
+}
+
+/// `points` minutes of the columns `open` (0.0, 1.0, …) and `close` (all gaps).
+fn series(points: usize, zone: Option<&str>) -> graphbuff::Series {
+    let mut b = graphbuff::SeriesBuilder::new(["open", "close"])
+        .unwrap()
+        .zone(zone.and_then(graphbuff::Tz::find));
+    for i in 0..points {
+        b.push(i as i64 * 60_000_000_000, &[i as f64, f64::NAN])
+            .unwrap();
+    }
+    b.finish().unwrap()
+}
+
+#[test]
+fn series_in_every_format() {
+    let s = serve(
+        with_series(vec![
+            series(3000, Some("Europe/Prague")),
+            series(1, None),
+            series(0, None),
+        ]),
+        None,
+    );
+    let run = |format: &str, query: &str| {
+        let r = cli(&s, &["--format", format, query], "");
+        assert_eq!(r.code, 0, "{}", r.err);
+        r.out
+    };
+    let long =
+        "series(close, open: 3000 points, 1970-01-01T00:00Z to 1970-01-03T01:59Z, Europe/Prague)";
+    let out = run(
+        "table",
+        "MATCH (n:N) WHERE n.p IS NOT NULL RETURN n.p AS p ORDER BY n.id",
+    );
+    for want in [
+        long,
+        "series(close, open: 1 point, 1970-01-01T00:00Z)",
+        "series(close, open: 0 points)",
+    ] {
+        assert!(out.contains(&format!("| {want} ")), "{out}");
+    }
+    let out = run(
+        "table",
+        "MATCH x = (n:N {id: 0})-[r]->() RETURN [n.p] AS l, {a: n.p} AS m, n, r, x",
+    );
+    assert_eq!(out.matches(long).count(), 6, "{out}");
+    assert!(
+        out.contains(&format!(
+            "(:N {{id: 0, p: {long}}})-[:R {{p: {long}}}]->(:N {{id: 9}})"
+        )),
+        "{out}"
+    );
+
+    // Every point where a program reads it.
+    let query = "MATCH (n:N {id: 0}) RETURN n.p AS p, n";
+    for format in ["plain", "csv", "json"] {
+        let out = run(format, query);
+        assert!(!out.contains("points"), "{format}");
+        assert_eq!(out.matches("1970-01-03T01:59Z").count(), 2, "{format}");
+        assert_eq!(out.matches("2999.0").count(), 2, "{format}");
+        assert_eq!(out.matches("null").count(), 2 * 3000, "{format}");
+    }
 }
