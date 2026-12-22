@@ -6,7 +6,10 @@
 //!   panics.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use crate::series::compress::{BLOCK_HEADER, Block, write_times, write_values};
+use crate::series::{CHUNK_POINTS, Chunk, check_names};
 use crate::spatial::{Crs, Point};
 use crate::{Error, NodeId, Path, RelId, Result, Series, SeriesBuilder, Temporal, Tz, Value};
 
@@ -22,6 +25,10 @@ impl Encoder {
 
     pub fn u8(&mut self, v: u8) {
         self.buf.push(v);
+    }
+
+    pub fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
     pub fn u32(&mut self, v: u32) {
@@ -162,28 +169,37 @@ impl Encoder {
                 }
             }
             Value::Series(s) => {
-                self.u8(12);
+                self.u8(13);
                 self.series(s);
             }
         }
     }
 
-    /// Column names, zone name (empty: none), number of points, times, then the values
-    /// column by column, all uncompressed.
+    /// Column names, zone name (empty: none), number of chunks, then the chunks as the
+    /// series has them. Equal series split into other chunks give other bytes.
+    ///
+    /// (Tag 12, only read: names, zone name, number of points, times, then the values column
+    /// by column, all uncompressed.)
     fn series(&mut self, s: &Series) {
         self.len(s.names().len());
         for name in s.names() {
             self.str(name);
         }
         self.str(s.zone().map_or("", |z| z.name()));
-        self.len(s.len());
-        for t in s.times() {
-            self.u64(t as u64);
+        self.len(s.chunks().len());
+        for chunk in s.chunks() {
+            self.chunk(chunk, s.names().len());
         }
-        for c in 0..s.names().len() {
-            for v in s.values(c) {
-                self.u64(v.to_bits());
-            }
+    }
+
+    /// Number of points (`u16`), a block of the times, then one per column (see
+    /// [`compress`](crate::series::compress)). Needs nothing outside it to be decoded but
+    /// the number of columns.
+    fn chunk(&mut self, chunk: &Chunk, columns: usize) {
+        self.u16(chunk.len() as u16);
+        write_times(chunk.times(), &mut self.buf);
+        for c in 0..columns {
+            write_values(chunk.column(c), &mut self.buf);
         }
     }
 }
@@ -257,6 +273,10 @@ impl<'a> Decoder<'a> {
 
     pub fn u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
+    }
+
+    pub fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
     }
 
     pub fn u32(&mut self) -> Result<u32> {
@@ -433,13 +453,14 @@ impl<'a> Decoder<'a> {
             }
             10 => Value::Temporal(self.temporal()?),
             11 => Value::Point(self.point()?),
-            12 => Value::from(self.series()?),
+            12 => Value::from(self.uncompressed_series()?),
+            13 => Value::from(self.series()?),
             t => return Err(self.corrupt(format!("unknown value tag {t}"))),
         })
     }
 
-    /// Reads past one value, checking it exactly as [`Decoder::value`] does, but without
-    /// building it.
+    /// Reads past one value, checking it as [`Decoder::value`] does, but without building
+    /// it. Of a series, the compressed points are not checked, only their lengths.
     pub fn skip_value(&mut self) -> Result<()> {
         match self.u8()? {
             0 => {}
@@ -478,21 +499,105 @@ impl<'a> Decoder<'a> {
                 self.point()?;
             }
             12 => {
-                self.series()?;
+                self.uncompressed_series()?;
             }
+            13 => self.skip_series()?,
             t => return Err(self.corrupt(format!("unknown value tag {t}"))),
         }
         Ok(())
     }
 
-    fn series(&mut self) -> Result<Series> {
+    /// A series' column names and time zone.
+    fn series_head(&mut self) -> Result<SeriesHead> {
         let n = self.len(8)?;
-        let names = (0..n).map(|_| self.shared_str()).collect::<Result<Vec<_>>>()?;
+        let names = (0..n)
+            .map(|_| self.shared_str())
+            .collect::<Result<Arc<[_]>>>()?;
+        check_names(&names).map_err(|e| self.corrupt(e))?;
         let zone = match self.str_ref()? {
             "" => None,
             name => Some(Tz::find(name).ok_or_else(|| self.corrupt(format!("unknown time zone `{name}`")))?),
         };
-        let mut b = SeriesBuilder::new(names).map_err(|e| self.corrupt(e))?.zone(zone);
+        Ok((names, zone))
+    }
+
+    /// The number of chunks of a series with `columns` columns.
+    fn chunk_count(&mut self, columns: usize) -> Result<usize> {
+        // The number of points, and the headers of the blocks.
+        self.len(
+            columns
+                .saturating_add(1)
+                .saturating_mul(BLOCK_HEADER)
+                .saturating_add(2),
+        )
+    }
+
+    fn series(&mut self) -> Result<Series> {
+        let (names, zone) = self.series_head()?;
+        let mut chunks: Vec<Arc<Chunk>> = Vec::new();
+        for _ in 0..self.chunk_count(names.len())? {
+            let chunk = self.chunk(names.len())?;
+            if chunks
+                .last()
+                .is_some_and(|last| last.last_time() >= chunk.first_time())
+            {
+                return Err(self.corrupt("series times are not ascending"));
+            }
+            chunks.push(Arc::new(chunk));
+        }
+        Ok(Series::from_chunks(names, zone, chunks))
+    }
+
+    fn chunk(&mut self, columns: usize) -> Result<Chunk> {
+        let points = self.chunk_points()?;
+        let times = self
+            .block(points)?
+            .times(points)
+            .map_err(|e| self.corrupt(e))?;
+        let columns = (0..columns)
+            .map(|_| {
+                self.block(points)?
+                    .values(points)
+                    .map_err(|e| self.corrupt(e))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Chunk::new(times, columns))
+    }
+
+    /// Reads past a series, block by block.
+    fn skip_series(&mut self) -> Result<()> {
+        let (names, _) = self.series_head()?;
+        for _ in 0..self.chunk_count(names.len())? {
+            let points = self.chunk_points()?;
+            for _ in 0..=names.len() {
+                self.block(points)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn chunk_points(&mut self) -> Result<usize> {
+        let points = self.u16()?.into();
+        match (1..=CHUNK_POINTS).contains(&points) {
+            true => Ok(points),
+            false => Err(self.corrupt(format!("series chunk of {points} points"))),
+        }
+    }
+
+    /// The times or one column of a chunk of `points` points.
+    fn block(&mut self, points: usize) -> Result<Block<'a>> {
+        let (encoding, len) = Block::header(self.take(BLOCK_HEADER)?.try_into().unwrap());
+        let data = self.take(len)?;
+        Block::new(encoding, data, points).map_err(|e| self.corrupt(e))
+    }
+
+    /// A series as it was stored before compression (tag 12, see [`Encoder::series`]).
+    fn uncompressed_series(&mut self) -> Result<Series> {
+        let (names, zone) = self.series_head()?;
+        let n = names.len();
+        let mut b = SeriesBuilder::new(names.iter().cloned())
+            .map_err(|e| self.corrupt(e))?
+            .zone(zone);
         // `len` has checked that the times and every column fit in the input.
         let points = self.len(n.saturating_add(1).saturating_mul(8))?;
         let times = self.take(points * 8)?;
@@ -525,6 +630,31 @@ impl<'a> Decoder<'a> {
         Point::new(crs, &coords[..crs.dims()]).map_err(|e| self.corrupt(format!("invalid point: {e}")))
     }
 }
+
+/// A value as a property holds it (see [`crate::fuzzing`]). What decodes must also be
+/// skipped, to the same end, and be the same when written and read again.
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz_value(bytes: &[u8]) {
+    let mut d = Decoder::new(bytes, "value");
+    let mut skipped = Decoder::new(bytes, "value");
+    let (value, skip) = (d.value(), skipped.skip_value());
+    let Ok(value) = value else { return };
+    assert!(skip.is_ok() && skipped.pos == d.pos);
+    // Compared as bytes, in which a NaN is equal to itself.
+    let encode = |v: &Value| {
+        let mut e = Encoder::new();
+        e.value(v);
+        e.buf
+    };
+    let written = encode(&value);
+    let again = Decoder::new(&written, "value")
+        .value()
+        .expect("a written value");
+    assert!(encode(&again) == written);
+}
+
+/// A series' column names and time zone.
+type SeriesHead = (Arc<[Arc<str>]>, Option<Tz>);
 
 /// Tables for [`crc32`]: `[0]` is the byte-at-a-time table; `[k]` advances a byte's CRC
 /// by `k` more zero bytes, so eight bytes are folded in with eight lookups at once.
@@ -645,6 +775,7 @@ impl<'a> Iterator for Records<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rng::SplitMix64;
 
     #[test]
     fn records_stop_at_a_torn_tail() {
@@ -778,42 +909,431 @@ mod tests {
         b.finish().unwrap()
     }
 
-    #[test]
-    fn series_round_trip() {
-        for points in [0, 1, 1024, 2500] {
-            let v = Value::from(series(points, Tz::find("Europe/Prague")));
-            let mut e = Encoder::new();
-            e.value(&v);
-            let mut d = Decoder::new(&e.buf, "test");
-            assert_eq!(d.value().unwrap(), v);
+    /// `s` under tag 12, as stores held series before compression.
+    fn uncompressed(s: &Series) -> Vec<u8> {
+        let mut e = Encoder::new();
+        e.u8(12);
+        e.len(s.names().len());
+        for name in s.names() {
+            e.str(name);
+        }
+        e.str(s.zone().map_or("", |z| z.name()));
+        e.len(s.len());
+        for t in s.times() {
+            e.u64(t as u64);
+        }
+        for c in 0..s.names().len() {
+            for v in s.values(c) {
+                e.u64(v.to_bits());
+            }
+        }
+        e.buf
+    }
+
+    fn compressed(s: &Series) -> Vec<u8> {
+        let mut e = Encoder::new();
+        e.value(&Value::from(s.clone()));
+        assert_eq!(e.buf[0], 13);
+        e.buf
+    }
+
+    /// Everything a series holds, values by their bits, which `==` does not tell apart.
+    type Exact = (Vec<Arc<str>>, Option<Tz>, Vec<i64>, Vec<Vec<u64>>);
+
+    fn exact(s: &Series) -> Exact {
+        let column = |c| s.values(c).map(f64::to_bits).collect();
+        (
+            s.names().to_vec(),
+            s.zone(),
+            s.times().collect(),
+            (0..s.names().len()).map(column).collect(),
+        )
+    }
+
+    /// Decodes and skips `s` in both encodings.
+    #[track_caller]
+    fn check_series(s: &Series) {
+        for buf in [compressed(s), uncompressed(s)] {
+            let mut d = Decoder::new(&buf, "test");
+            let Value::Series(back) = d.value().unwrap() else {
+                panic!("not a series")
+            };
             assert!(d.is_empty());
-            let mut d = Decoder::new(&e.buf, "test");
+            assert!(
+                exact(&back) == exact(s),
+                "tag {}: {back} is not {s}",
+                buf[0]
+            );
+            let mut d = Decoder::new(&buf, "test");
             d.skip_value().unwrap();
             assert!(d.is_empty());
         }
     }
 
     #[test]
-    fn corrupt_series_are_errors() {
-        let mut e = Encoder::new();
-        e.value(&Value::from(series(3, None)));
-        let good = e.buf;
-        for cut in 0..good.len() {
-            assert!(matches!(Decoder::new(&good[..cut], "test").value(), Err(Error::Storage(_))), "cut at {cut}");
+    fn series_round_trip() {
+        for points in [0, 1, 2, 1023, 1024, 1025, 2500] {
+            check_series(&series(points, Tz::find("Europe/Prague")));
         }
-        // The first of three times, moved after the second.
-        let times = good.len() - 3 * 3 * 8;
-        let mut bad = good.clone();
+    }
+
+    #[test]
+    fn random_series_round_trip() {
+        let mut rng = SplitMix64::new(5);
+        for columns in [1, 2, 7] {
+            let names: Vec<String> = (0..columns).map(|c| format!("sloupec č. {c}")).collect();
+            for points in [3, 1500, 5000] {
+                let mut b = SeriesBuilder::new(names.clone()).unwrap();
+                for _ in 0..points {
+                    let values: Vec<f64> = (0..columns)
+                        .map(|c| match c % 3 {
+                            0 => f64::from_bits(rng.next_u64()),
+                            1 => rng.below(100_000) as f64 / 100.0,
+                            _ => [f64::NAN, 1.0, -0.0][rng.below(3)],
+                        })
+                        .collect();
+                    b.push(rng.next_u64() as i64, &values).unwrap();
+                }
+                check_series(&b.finish().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_series_round_trip() {
+        let specials = [
+            f64::from_bits(0x7FF0_0000_0000_0001),
+            f64::from_bits(0xFFFF_FFFF_FFFF_FFFF),
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::from_bits(1),
+            0.0,
+        ];
+        let mut b = SeriesBuilder::new(["v"]).unwrap();
+        for (t, v) in [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX]
+            .into_iter()
+            .zip(specials)
+        {
+            b.push(t, &[v]).unwrap();
+        }
+        check_series(&b.finish().unwrap());
+        // Enough points that the times are compressed, with a step past `i64::MAX`.
+        let mut b = SeriesBuilder::new(["v"]).unwrap();
+        for i in 0..500 {
+            b.push(i64::MIN + i, &[specials[i as usize % 7]]).unwrap();
+            b.push(i64::MAX - i, &[specials[i as usize % 7]]).unwrap();
+        }
+        check_series(&b.finish().unwrap());
+    }
+
+    /// Chunks are stored as they are: a slice keeps its short ones.
+    #[test]
+    fn slices_round_trip() {
+        let cut = series(3000, None).slice(10..2060);
+        check_series(&cut);
+        let buf = compressed(&cut);
+        let Value::Series(back) = Decoder::new(&buf, "test").value().unwrap() else {
+            panic!("not a series")
+        };
+        let lens = |s: &Series| s.chunks().iter().map(|c| c.len()).collect::<Vec<_>>();
+        assert_eq!(lens(&back), [1014, 1024, 12]);
+    }
+
+    /// Bytes that a build before compression wrote.
+    #[test]
+    fn uncompressed_series_still_decode() {
+        #[rustfmt::skip]
+        let stored = [
+            12, // the tag
+            2, 0, 0, 0, 0, 0, 0, 0, // two columns, "a" and "bc"
+            1, 0, 0, 0, 0, 0, 0, 0, 97,
+            2, 0, 0, 0, 0, 0, 0, 0, 98, 99,
+            13, 0, 0, 0, 0, 0, 0, 0, 69, 117, 114, 111, 112, 101, 47, 80, 114, 97, 103, 117, 101, // Europe/Prague
+            2, 0, 0, 0, 0, 0, 0, 0, // two points
+            255, 255, 255, 255, 255, 255, 255, 255,
+            0, 0, 42, 54, 254, 156, 151, 23,
+            0, 0, 0, 0, 0, 0, 248, 63, // a
+            0, 0, 0, 0, 0, 0, 0, 128,
+            0, 0, 0, 0, 0, 0, 248, 127, // bc
+            0, 0, 0, 0, 0, 0, 240, 127,
+        ];
+        let mut b = SeriesBuilder::new(["a", "bc"])
+            .unwrap()
+            .zone(Tz::find("Europe/Prague"));
+        b.push(-1, &[1.5, f64::NAN]).unwrap();
+        b.push(1_700_000_000_000_000_000, &[-0.0, f64::INFINITY])
+            .unwrap();
+        let s = b.finish().unwrap();
+        let mut d = Decoder::new(&stored, "test");
+        let Value::Series(back) = d.value().unwrap() else {
+            panic!("not a series")
+        };
+        assert!(d.is_empty());
+        assert_eq!(exact(&back), exact(&s));
+        let mut d = Decoder::new(&stored, "test");
+        d.skip_value().unwrap();
+        assert!(d.is_empty());
+    }
+
+    /// The stored form of a small series, byte by byte, and that the seed of the `storage`
+    /// fuzz target decodes. Stores hold these bytes: they must not change.
+    #[test]
+    fn the_stored_form_of_a_series() {
+        let mut b = SeriesBuilder::new(["v"]).unwrap();
+        for (i, v) in [2.0, 2.0, 3.0, 2.0].into_iter().enumerate() {
+            b.push(i as i64 * 60, &[v]).unwrap();
+        }
+        let s = b.finish().unwrap();
+        let stored = compressed(&s);
+        #[rustfmt::skip]
+        let expected = [
+            13, // the tag
+            1, 0, 0, 0, 0, 0, 0, 0, // one column, "v"
+            1, 0, 0, 0, 0, 0, 0, 0, 118,
+            0, 0, 0, 0, 0, 0, 0, 0, // no time zone
+            1, 0, 0, 0, 0, 0, 0, 0, // one chunk
+            4, 0, // of four points
+            1, 19, 0, // times as changes of their steps, 19 bytes
+            0, 0, 0, 0, 0, 0, 0, 0, // the first time
+            0, 0, 0, 0, 0, 0, 0, 60, // the unit
+            2, 2, // the widths
+            0b1010_0000, // 10 10: a step of 1 more than 0; 0 0: no change twice
+            1, 11, 0, // values as their XOR with the one before, 11 bytes
+            64, 0, 0, 0, 0, 0, 0, 0, // 2.0
+            0b0110_1100, 0b0000_0011, 0b0100_0000, // 0: the same; 11 01100 000000 1: a new window; 10 1
+        ];
+        assert_eq!(stored, expected);
+        check_series(&s);
+
+        let seed = include_bytes!("../../../fuzz/seeds/storage/value-series.bin");
+        let mut d = Decoder::new(&seed[1..], "test");
+        let Value::Series(s) = d.value().unwrap() else { panic!("not a series") };
+        assert!(d.is_empty());
+        assert_eq!((seed[1], s.len(), s.chunks().len()), (13, 120, 2));
+        assert!(compressed(&s) == seed[1..]);
+    }
+
+    #[test]
+    fn corrupt_series_are_errors() {
+        let error = |buf: &[u8]| match Decoder::new(buf, "test").value() {
+            Err(Error::Storage(e)) => e,
+            other => panic!("{other:?}"),
+        };
+        for s in [series(3, None), series(300, None)] {
+            for good in [compressed(&s), uncompressed(&s)] {
+                for cut in 0..good.len() {
+                    error(&good[..cut]);
+                    assert!(matches!(
+                        Decoder::new(&good[..cut], "test").skip_value(),
+                        Err(Error::Storage(_))
+                    ));
+                }
+            }
+        }
+        // The first of three uncompressed times, moved after the second.
+        let mut bad = uncompressed(&series(3, None));
+        let times = bad.len() - 3 * 3 * 8;
         bad[times..times + 8].copy_from_slice(&i64::MAX.to_le_bytes());
-        assert!(matches!(Decoder::new(&bad, "test").value(), Err(Error::Storage(_))));
-        // No columns, and more points than there is input.
-        for (columns, points) in [(0u64, 0u64), (0, u64::MAX), (u64::MAX, 0)] {
+        assert!(error(&bad).contains("ascending"));
+        // No columns, and more points or chunks than there is input.
+        for tag in [12, 13] {
+            for (columns, count) in [(0u64, 0u64), (0, u64::MAX), (u64::MAX, 0)] {
+                let mut e = Encoder::new();
+                e.u8(tag);
+                e.u64(columns);
+                e.str("");
+                e.u64(count);
+                error(&e.buf);
+            }
+        }
+
+        // Chunks of one column: the number of points as stored, then the chunk's times.
+        let chunks = |chunks: &[(u16, &[i64])]| {
             let mut e = Encoder::new();
-            e.u8(12);
-            e.u64(columns);
+            e.u8(13);
+            e.len(1);
+            e.str("v");
             e.str("");
-            e.u64(points);
-            assert!(matches!(Decoder::new(&e.buf, "test").value(), Err(Error::Storage(_))));
+            e.len(chunks.len());
+            for (points, times) in chunks {
+                e.u16(*points);
+                write_times(times, &mut e.buf);
+                write_values(&vec![0.0; times.len()], &mut e.buf);
+            }
+            e.buf
+        };
+        let long: Vec<i64> = (0..1025).collect();
+        assert!(
+            Decoder::new(&chunks(&[(2, &[1, 2]), (1, &[3])]), "test")
+                .value()
+                .is_ok()
+        );
+        assert!(
+            error(&chunks(&[(2, &[1, 2]), (1, &[2])])).contains("ascending"),
+            "chunks that overlap"
+        );
+        assert!(error(&chunks(&[(0, &[1])])).contains("chunk of 0 points"));
+        assert!(error(&chunks(&[(1025, &long)])).contains("chunk of 1025 points"));
+        assert!(error(&chunks(&[(1, &[1, 2])])).contains("wrong length"));
+    }
+
+    /// No change of one byte panics, and what still decodes is a valid series.
+    #[test]
+    fn changed_series_decode_or_fail() {
+        let mut rng = SplitMix64::new(6);
+        let mut b = SeriesBuilder::new(["price", "noise"]).unwrap();
+        let mut time = 0;
+        for i in 0..200 {
+            time += 1 + rng.below(1000) as i64;
+            b.push(time, &[rng.below(500) as f64 / 100.0, i as f64])
+                .unwrap();
+        }
+        let good = compressed(&b.finish().unwrap());
+        for at in 1..good.len() {
+            for _ in 0..8 {
+                let mut bad = good.clone();
+                bad[at] ^= 1 + rng.below(255) as u8;
+                match Decoder::new(&bad, "test").value() {
+                    Ok(Value::Series(s)) => {
+                        assert!(s.times().is_sorted_by(|a, b| a < b));
+                        assert!(Decoder::new(&bad, "test").skip_value().is_ok());
+                    }
+                    Err(Error::Storage(_)) => {}
+                    other => panic!("byte {at}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// Sizes and speeds of stored series, against the uncompressed encoding. In release:
+    /// `cargo test --release -p graphbuff-core series_sizes -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "prints measurements"]
+    fn series_sizes() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const POINTS: usize = 102_400;
+        const MINUTE: i64 = 60_000_000_000;
+        const START: i64 = 1_700_000_000_000_000_000;
+        let mut rng = SplitMix64::new(7);
+        let mut unit = move || (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+        fn normal(unit: &mut impl FnMut() -> f64) -> f64 {
+            (-2.0 * (1.0 - unit()).ln()).sqrt() * (std::f64::consts::TAU * unit()).cos()
+        }
+        let cents = |v: f64| (v * 100.0).round() / 100.0;
+        let regular = |i: usize| START + i as i64 * MINUTE;
+        let build = |names: &[&str], point: &mut dyn FnMut(usize) -> (i64, Vec<f64>)| {
+            let mut b = SeriesBuilder::new(names.iter().copied()).unwrap();
+            for i in 0..POINTS {
+                let (time, values) = point(i);
+                b.push(time, &values).unwrap();
+            }
+            b.finish().unwrap()
+        };
+
+        // A random walk per price: each minute moves by a normal step of deviation `sd`;
+        // high and low are up to `sd` beyond open and close, the volume a skewed integer.
+        let mut ohlcv = |start: f64, sd: f64| {
+            let mut last = start;
+            build(&["open", "high", "low", "close", "volume"], &mut |i| {
+                let open = last;
+                let close = cents(open + normal(&mut unit) * sd);
+                let high = cents(open.max(close) + unit() * sd);
+                let low = cents(open.min(close) - unit() * sd);
+                last = close;
+                (
+                    regular(i),
+                    vec![open, high, low, close, (unit() * unit() * 20_000.0).round()],
+                )
+            })
+        };
+        let mut all = vec![("OHLCV, price 150, sd 0.05", ohlcv(150.0, 0.05))];
+        all.push(("OHLCV, price 60000, sd 30", ohlcv(60_000.0, 30.0)));
+        // A daily wave of 5 degrees and a small random walk.
+        let mut walk = 20.0;
+        let mut sensor = |round: bool| {
+            build(&["v"], &mut |i| {
+                walk += normal(&mut unit) * 0.002;
+                let v = walk + 5.0 * (i as f64 / 1440.0 * std::f64::consts::TAU).sin();
+                (
+                    regular(i),
+                    vec![if round { (v * 10.0).round() / 10.0 } else { v }],
+                )
+            })
+        };
+        all.push(("sensor, 1 decimal", sensor(true)));
+        all.push(("sensor, full precision", sensor(false)));
+        // Exponential steps of 5 s on average, in whole units; the value is always 1.
+        for (name, unit_nanos) in [
+            ("irregular times, ms", 1_000_000),
+            ("irregular times, ns", 1),
+        ] {
+            let mut time = START;
+            all.push((
+                name,
+                build(&["v"], &mut |_| {
+                    time += (1 + (-(1.0 - unit()).ln() * 5e9) as i64 / unit_nanos) * unit_nanos;
+                    (time, vec![1.0])
+                }),
+            ));
+        }
+        all.push((
+            "uniform floats in 0..1",
+            build(&["v"], &mut |i| (regular(i), vec![unit()])),
+        ));
+        let mut any = SplitMix64::new(8);
+        all.push((
+            "floats of random bits",
+            build(&["v"], &mut |i| {
+                (regular(i), vec![f64::from_bits(any.next_u64())])
+            }),
+        ));
+
+        // The best of some runs, as MB/s of uncompressed points.
+        let speed = |bytes: usize, run: &mut dyn FnMut()| {
+            let best = (0..15)
+                .map(|_| {
+                    let start = Instant::now();
+                    run();
+                    start.elapsed()
+                })
+                .min()
+                .unwrap();
+            bytes as f64 / 1e6 / best.as_secs_f64()
+        };
+        println!(
+            "| {:26} | tag 12 B/pt | tag 13 B/pt | encode MB/s (12) | decode MB/s (12) | skip µs |",
+            "data"
+        );
+        for (name, s) in &all {
+            check_series(s);
+            let (old, new) = (uncompressed(s), compressed(s));
+            let v = Value::from(s.clone());
+            let raw = s.len() * 8 * (1 + s.names().len());
+            let encode = speed(raw, &mut || {
+                let mut e = Encoder::new();
+                e.value(&v);
+                black_box(e.buf);
+            });
+            let encode_old = speed(raw, &mut || drop(black_box(uncompressed(s))));
+            let decode = |buf: &[u8]| {
+                speed(raw, &mut || {
+                    drop(black_box(Decoder::new(buf, "test").value().unwrap()))
+                })
+            };
+            let skip = raw as f64
+                / speed(raw, &mut || {
+                    Decoder::new(black_box(&new), "test").skip_value().unwrap()
+                });
+            let per_point = |b: &[u8]| b.len() as f64 / s.len() as f64;
+            println!(
+                "| {name:26} | {:11.2} | {:11.2} | {encode:9.0} ({encode_old:4.0}) | {:9.0} ({:4.0}) | {skip:7.1} |",
+                per_point(&old),
+                per_point(&new),
+                decode(&new),
+                decode(&old),
+            );
         }
     }
 

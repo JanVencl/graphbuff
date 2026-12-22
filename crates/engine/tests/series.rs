@@ -101,6 +101,46 @@ fn stored_series_read_back_equal() {
     });
 }
 
+/// Every bit of the points survives closing and opening again, from the log and from a
+/// checkpoint. `==` treats all NaN as one, and 0.0 as -0.0.
+#[test]
+fn stored_series_keep_every_bit() {
+    let specials = [
+        f64::from_bits(0x7FF0_0000_0000_0001),
+        -f64::NAN,
+        -0.0,
+        0.0,
+        f64::NEG_INFINITY,
+        f64::from_bits(1),
+        19.99,
+    ];
+    let mut b = SeriesBuilder::new(["special", "price"]).unwrap();
+    b.push(i64::MIN, &[f64::MAX, f64::MIN]).unwrap();
+    for i in 0..2500usize {
+        let time = i as i64 * 1_000_000 + (i % 3) as i64;
+        b.push(time, &[specials[i % 7], (i * 7919 % 500) as f64 / 100.0])
+            .unwrap();
+    }
+    b.push(i64::MAX, &[f64::NAN, 1e-310]).unwrap();
+    let s = Arc::new(b.finish().unwrap());
+    let bits = |s: &Series| -> Vec<(i64, Vec<u64>)> {
+        s.points()
+            .map(|p| (p.time(), p.values().map(f64::to_bits).collect()))
+            .collect()
+    };
+    on_every_store(|kind, db, reopen| {
+        run(&db, "CREATE (:N {p: $s})", &[("s", &s)]);
+        let check = |db: &Db| {
+            let rows = run(db, "MATCH (n:N) RETURN n.p", &[]);
+            assert!(bits(rows[0][0].as_series().unwrap()) == bits(&s), "{kind}");
+        };
+        let db = reopen(db);
+        check(&db);
+        db.checkpoint().unwrap();
+        check(&reopen(db));
+    });
+}
+
 #[test]
 fn storing_in_memory_shares_the_points() {
     let db = Database::open(StorageMode::InMemory).unwrap();
