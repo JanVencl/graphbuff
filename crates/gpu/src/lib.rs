@@ -428,11 +428,13 @@ impl Kernels for WgpuKernels {
         similarity: VectorSimilarity,
     ) -> Option<VectorPairScores> {
         let in_range = (2.0 * rows.max_norm()).powi(2) < 1e30;
-        if !in_range || !self.on_gpu(rows.data().len()) {
-            return None;
+        if in_range
+            && self.on_gpu(rows.data().len())
+            && let Some(values) = self.ran(self.gpu.vector_pairs(rows, queries.clone(), similarity))
+        {
+            return Some(VectorPairScores { values, f32_terms: rows.dims().max(1) as u32 });
         }
-        let values = self.ran(self.gpu.vector_pairs(rows, queries, similarity))?;
-        Some(VectorPairScores { values, f32_terms: rows.dims().max(1) as u32 })
+        self.cpu.vector_scores_of_rows(rows, queries, similarity)
     }
 
     fn triangles(&self, csr: &Csr, types: &[u32]) -> Vec<u64> {

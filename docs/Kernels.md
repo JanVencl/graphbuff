@@ -456,7 +456,11 @@ relationships: `relationshipTypes` and `orientation` are unknown settings.
 * `similarityCutoff`, from 0 to 1, leaves out neighbours of lower similarity; equal is
   kept. A node can have fewer than `topK` neighbours, or none.
 * The result is exact: every pair of nodes is scored, `n²` scores of `d` dimensions on
-  every core; the call can be cancelled or time out between batches of nodes.
+  every core; the call can be cancelled or time out between batches of nodes. The pairs
+  are scored first in 32-bit floats, blocks of nodes against tiles of rows that stay in
+  cache, and the pairs that could be among a node's neighbours within those scores' error
+  bound are scored again in 64-bit floats, so the result is that of the 64-bit scores, bit
+  for bit.
 * Rows come by `node1` in node-id order, then by similarity, highest first, the smaller
   `node2` id first on a tie. Equal similarities are equal bit for bit, so the result is
   the same on any number of threads.
@@ -500,7 +504,10 @@ relationships: `relationshipTypes` and `orientation` are unknown settings.
      distance to each is computed again from the vectors rather than from the similarity.
   2. Mutual-reachability distance of two nodes: the largest of their core distances and
      their distance. A minimum spanning tree of it, by Prim from the first node: each step
-     adds the nearest node outside the tree, the smallest node id on a tie.
+     adds the nearest node outside the tree, the smallest node id on a tie. A pair's
+     distance is computed only where a lower bound on it could improve the pair's edge:
+     the bound comes from 8-bit copies of the vectors (a quarter of the memory, so that
+     they stay in cache), less how far each vector is from its copy.
   3. The single-linkage hierarchy of the tree's edges, the edges of one distance merged at
      once. It depends only on which nodes are connected below each distance, so not on
      which spanning tree a tie chose.
@@ -519,9 +526,11 @@ relationships: `relationshipTypes` and `orientation` are unknown settings.
   groups merge with their neighbours, or become noise.
 * `label` is the smallest node id in the cluster, or with `consecutiveIds` 0, 1, 2, … in
   that order; -1 for noise.
-* Cost: the k-NN and the spanning tree each compute `n²` distances of `d` dimensions on
-  every core; memory is O(n·samples). About 6 seconds for 20,000 16-dimensional vectors on
-  4 cores, growing with `n²`: up to tens of thousands of nodes. The call can be
+* Cost: the k-NN and the spanning tree each bound `n²` distances of `d` dimensions on
+  every core; memory is O(n·d). On 4 cores: 3.9 seconds for 20,000 16-dimensional
+  vectors, 3.8 seconds for 10,000 and 16 seconds for 20,000 384-dimensional ones, growing
+  with `n²`: up to tens of thousands of nodes (`cargo run --release -p graphbuff-ann
+  --example hdbscanbench -- N DIMS`). The call can be
   cancelled or time out between phases and every 256 steps of the tree.
 * The result is the same on any number of threads. On the GPU backend the k-NN scores run
   on the GPU as for `algo.knn`, with the CPU's result bit for bit; the rest runs on the CPU

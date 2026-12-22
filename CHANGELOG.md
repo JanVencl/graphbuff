@@ -231,6 +231,16 @@ the same notes.
 
 ### Changed
 
+- `algo.hdbscan` and `algo.knn` are several times faster on the CPU for vectors of many
+  dimensions, with the same results bit for bit. HDBSCAN of 384-dimensional vectors on 4
+  cores: 10,000 in 3.8 s instead of 15.2 s, 20,000 in 16 s instead of 67 s. The k-NN
+  scores every pair in 32-bit floats first (`Kernels::vector_scores_of_rows` on the CPU,
+  blocks of vectors over tiles of rows) and scores exactly only those that could be among
+  a vector's neighbours, with the error bound now applied to the scores rather than to the
+  similarities, which for Euclidean vectors far apart let every row through (on the GPU
+  too). The spanning tree computes a distance exactly only where a lower bound from 8-bit
+  copies of the vectors could improve an edge. With the GPU backend, inputs too small for
+  the GPU score their pairs on the CPU this way.
 - The export the graph algorithms and GPU kernels run on (`Csr::build`) reads an on-disk
   store's relationship records in one pass, in id order, instead of walking every node's
   relationship lists once per type: 100,000 nodes and 1.3 million relationships in 0.23 s
