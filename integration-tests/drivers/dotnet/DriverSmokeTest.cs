@@ -273,6 +273,22 @@ public sealed class DriverSmokeTest : IClassFixture<Server>, IAsyncLifetime
     });
 
     [Fact]
+    public Task SeriesValues() => WithSession(async s =>
+    {
+        await (await s.RunAsync(
+            "CREATE (s:Stock {prices: ts.create([datetime('2024-01-02T09:00Z'), datetime('2024-01-02T09:01Z')]," +
+            " {close: [101.5, null], volume: [300, 250]}, {timezone: 'Europe/Prague'})})")).ConsumeAsync();
+        var p = (await Single(s, "MATCH (s:Stock) RETURN s.prices AS p"))["p"].As<Dictionary<string, object>>();
+        Assert.Equal("Europe/Prague", p["zone"]);
+        var start = new DateTimeOffset(2024, 1, 2, 9, 0, 0, TimeSpan.Zero);
+        Assert.Equal(new[] { start, start.AddMinutes(1) },
+            p["times"].As<List<ZonedDateTime>>().Select(t => t.ToDateTimeOffset()));
+        var columns = p["columns"].As<Dictionary<string, object>>();
+        Assert.Equal(new object?[] { 101.5, null }, columns["close"].As<List<object?>>());
+        Assert.Equal(new object?[] { 300.0, 250.0 }, columns["volume"].As<List<object?>>());
+    });
+
+    [Fact]
     public Task GraphValues() => WithSession(async s =>
     {
         var rec = await Single(s,

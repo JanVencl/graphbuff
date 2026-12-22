@@ -68,7 +68,7 @@ keeps as deprecated aliases; to run it on v6, change the import path `/v5` to `/
 
 All five suites check the same things: connectivity, server info and `neo4j://` routing;
 basic and bearer auth and a wrong password; every value type both ways (integers at the
-edges, long strings, nested lists and maps, all temporal types, points, nodes,
+edges, long strings, nested lists and maps, all temporal types, points, time series, nodes,
 relationships, paths with reversed relationships; element ids that `elementId()`
 accepts); fetch sizes and partly read results; summary counters, query types,
 `EXPLAIN`/`PROFILE`; `execute_query` / `executableQuery`; managed (retrying) and explicit

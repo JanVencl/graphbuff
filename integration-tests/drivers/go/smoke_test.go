@@ -375,6 +375,24 @@ func TestSpatialValues(t *testing.T) {
 	eq(t, 5.0, get(t, r, "d"))
 }
 
+func TestSeriesValues(t *testing.T) {
+	s := clean(t)
+	mustConsume(t, s,
+		"CREATE (s:Stock {prices: ts.create([datetime('2024-01-02T09:00Z'), datetime('2024-01-02T09:01Z')],"+
+			" {close: [101.5, null], volume: [300, 250]}, {timezone: 'Europe/Prague'})})", nil)
+	p := get(t, single(t, s, "MATCH (s:Stock) RETURN s.prices AS p", nil), "p").(map[string]any)
+	eq(t, "Europe/Prague", p["zone"])
+	times := p["times"].([]any)
+	eq(t, 2, len(times))
+	start := time.Date(2024, 1, 2, 9, 0, 0, 0, time.UTC)
+	for i, at := range times {
+		if want := start.Add(time.Duration(i) * time.Minute); !at.(time.Time).Equal(want) {
+			t.Fatalf("time %d: %v, not %v", i, at, want)
+		}
+	}
+	eq(t, map[string]any{"close": []any{101.5, nil}, "volume": []any{300.0, 250.0}}, p["columns"])
+}
+
 func TestGraphValues(t *testing.T) {
 	s := clean(t)
 	rec := single(t, s,

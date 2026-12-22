@@ -146,6 +146,16 @@ def test_spatial_values(session):
     assert rec["x"] == 3.0 and rec["d"] == 5.0
 
 
+def test_series_values(session):
+    session.run("CREATE (s:Stock {prices: ts.create([datetime('2024-01-02T09:00Z'), datetime('2024-01-02T09:01Z')],"
+                " {close: [101.5, null], volume: [300, 250]}, {timezone: 'Europe/Prague'})})").consume()
+    prices = session.run("MATCH (s:Stock) RETURN s.prices AS p").single()["p"]
+    assert set(prices) == {"times", "columns", "zone"} and prices["zone"] == "Europe/Prague"
+    assert [t.iso_format() for t in prices["times"]] == [
+        "2024-01-02T09:00:00.000000000+00:00", "2024-01-02T09:01:00.000000000+00:00"]
+    assert prices["columns"] == {"close": [101.5, None], "volume": [300.0, 250.0]}
+
+
 def test_graph_values(session):
     rec = session.run(
         "CREATE p = (a:Person:Admin {name: 'Ann', age: 30})-[r:KNOWS {since: 2020}]->"
