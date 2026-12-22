@@ -12,6 +12,7 @@ a hang or a runaway allocation is a bug.
 | `fetch_response` | HTTP/1.1 responses to the web client (`LOAD CSV` URLs, the MCP bridge, OAuth client metadata), `Content-Length` and chunked bodies |
 | `mcp_message` | MCP JSON-RPC messages, and the protocol era with and without headers |
 | `storage` | hybrid snapshots and write-ahead log records, persistent metadata, records and B-tree pages, and property values, after their checksums matched |
+| `series_json` | JSON text with time series (`ts.fromJson`), which must read back the same after `ts.toJson` |
 
 The `fuzz` workflow runs every target for 10 minutes each night (and for 1 minute on a pull
 request that changes `fuzz/`), keeping the corpus in the Actions cache. A crash fails the

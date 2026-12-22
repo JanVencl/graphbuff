@@ -19,6 +19,9 @@ mod temporal;
 
 use temporal::temporal_kind;
 
+#[cfg(feature = "fuzzing")]
+pub(crate) use series::fuzz_json;
+
 fn arity(name: &str, args: &[Value], min: usize, max: usize) -> Result<()> {
     if args.len() < min || args.len() > max {
         let expected = if min == max {

@@ -68,6 +68,18 @@ mod vector;
 mod tests;
 mod vector_search;
 pub mod json;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    //! Entry points for the fuzz targets in `fuzz/` (feature `fuzzing`): any input must
+    //! give a value or an error, never panic.
+
+    /// Reads `data` with `ts.fromJson`. A series that it gives is written with `ts.toJson`
+    /// and must read back the same.
+    pub fn series_json(data: &[u8]) {
+        crate::functions::fuzz_json(data);
+    }
+}
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

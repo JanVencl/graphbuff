@@ -196,8 +196,9 @@ feature are in [`integration-tests/tck`](../integration-tests/tck/README.md).
   with each commit's changes; inside a transaction, and in queries that write, the query
   scans the label instead
 * **Time series:** a series (`valueType` gives `SERIES NOT NULL`) is points in time order with
-  named columns of floats. `ts.create` makes one from lists and `ts.fromRows` from maps
-  ([Creating time series](#creating-time-series)); in Rust, `SeriesBuilder` makes one to pass as a
+  named columns of floats. `ts.create` makes one from lists, `ts.fromRows` from maps and
+  `ts.fromJson` from JSON text ([Creating time series](#creating-time-series)), which `ts.toJson`
+  writes; in Rust, `SeriesBuilder` makes one to pass as a
   parameter. It can be stored as a property (not in lists) and read back. Two series are
   equal if their columns, time zone and points are, gaps included; they do not compare with `<`
   (null), and `ORDER BY` sorts them after points and before temporal values. Indexes skip them:
@@ -308,6 +309,86 @@ and one that no row has gives a column of gaps.
   while the points are then sorted. `ts.create` makes a series of a million points in about 0.1 s
   from lists that are there, and the series takes 8 bytes per point for the time and for each
   column. The maps for `ts.fromRows` take far more: a million with two columns about 0.8 GB
+
+### Time series from and to JSON
+
+`ts.fromJson(text, options)` reads JSON text, such as a property that holds one:
+
+```cypher
+CREATE (s:Stock {pricesJson: '[{"t":1704186000000,"c":101.5},{"t":1704186060000,"c":"102"}]'})
+SET s.prices = ts.fromJson(s.pricesJson, {time: 't', unit: 'ms'})
+RETURN s.prices
+```
+```json
+{"$type":"series",
+ "times":["2024-01-02T09:00Z","2024-01-02T09:01Z"],
+ "columns":{"c":[101.5,102.0]}}
+```
+
+It takes the options of `ts.fromRows`. The text may be:
+
+* **A list of objects,** one per point, read as `ts.fromRows` reads maps
+* **A list of arrays,** one per point: the time, then a value, whose column is named `value`. With
+  more values, `columns` must name them in their order; elements after those are passed over. In
+  `columns`, null passes over an element, and the time key (`time`, or what the option `time` says)
+  stands for the time if that is not the first element
+* **An object of lists:** the times under the time key, and a list per column, all as long.
+  Columns are in the order of their names, or as `columns` lists them
+* **The form that `ts.toJson` writes** and query results have: `{"$type":"series",…}`, with its own
+  `zone`, `unit` and order of columns. The option `timezone` wins over the zone, and `columns`
+  picks columns. `unit` is only used if the text has none, `time` not at all
+
+```cypher
+RETURN ts.fromJson('[[1704186000.5, "ACME", "101.5", 7, true], [1704186060, "ACME", null, 8, true]]',
+  {unit: 's', timezone: 'Europe/Prague', columns: [null, 'close', 'volume']})
+```
+```json
+{"$type":"series","zone":"Europe/Prague",
+ "times":["2024-01-02T09:00:00.500Z","2024-01-02T09:01Z"],
+ "columns":{"close":[101.5,null],"volume":[7.0,8.0]}}
+```
+
+* **Times** are numbers in `unit`, or ISO 8601 strings. A number may have a fraction, which counts as
+  written, rounded to the nanosecond. With `unit`, a string of digits is a number too, so an ISO
+  date needs its dashes then. An ISO string without an offset is local: in `timezone`, or UTC
+* **Values** are numbers, null (a gap), and strings that hold a number, as some exchanges send them,
+  or `"NaN"`, `"Infinity"` and `"-Infinity"`. Anything else, such as a symbol, is an error
+  unless `columns` leaves it out
+* **Null** text, the JSON `null`, and `[]` without `columns` give null
+* **Errors** name the byte of bad JSON, or the place of bad content, such as `[3].close`. Nesting
+  deeper than 127 levels is refused
+* **Long texts** are read without making maps: a million objects with a time and a value (31 MB of
+  text) take about 0.15 s, and 32 MB of memory besides the text. The query's timeout, cancelling and
+  memory limit hold while they are read
+
+`ts.toJson(series, options)` writes a series as JSON text, with times in UTC and gaps as null:
+
+```cypher
+RETURN ts.toJson(ts.create([1704186000, 1704186060], [101.5, null], {unit: 's'}))
+```
+```json
+{"$type":"series",
+ "times":["2024-01-02T09:00Z","2024-01-02T09:01Z"],
+ "columns":{"value":[101.5,null]}}
+```
+
+```cypher
+RETURN ts.toJson(ts.create([1704186000, 1704186060], [101.5, null], {unit: 's'}),
+  {shape: 'rows', unit: 'ms', time: 't'})
+```
+```json
+[{"t":1704186000000,"value":101.5},
+ {"t":1704186060000,"value":null}]
+```
+
+| Option | Default | |
+|--------|---------|-|
+| `shape` | `'series'` | `'series'`, which `ts.fromJson` reads back as an equal series, or `'rows'`: a list of objects, which do not tell the zone and the order of the columns |
+| `unit` | none | writes times as integers in `'s'`, `'ms'`, `'us'` or `'ns'` instead of strings. A time that is not a whole number of them is an error. Many readers of JSON lose digits of `'ns'` |
+| `time` | `'time'` | for `'rows'`: the key of the time. It is an error if a column has the same name |
+
+Values read back bit for bit. JSON has no number for an infinite value, so that is written as
+the string `"Infinity"` or `"-Infinity"`.
 
 ## Not supported
 

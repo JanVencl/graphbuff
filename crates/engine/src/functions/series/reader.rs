@@ -1,0 +1,170 @@
+//! The options, times and values that all functions making a series read alike.
+
+use std::sync::Arc;
+
+use graphbuff_core::temporal::{NANOS_PER_DAY, Temporal};
+use graphbuff_core::{Duplicates, Error, Result, SeriesBuilder, Tz, Value};
+
+use super::super::options::Options;
+
+/// The units of integer times, in nanoseconds.
+pub(super) const UNITS: &[(&str, i64)] = &[
+    ("s", 1_000_000_000),
+    ("ms", 1_000_000),
+    ("us", 1_000),
+    ("ns", 1),
+];
+
+/// Reads the times and values of a new series, by the options that all functions making
+/// one take.
+pub(super) struct Reader {
+    /// The function, for errors.
+    function: &'static str,
+    /// Nanoseconds per unit of integer times.
+    pub unit: Option<i64>,
+    pub zone: Option<Tz>,
+    duplicates: Duplicates,
+}
+
+impl Reader {
+    pub fn new(function: &'static str, options: &Options<'_>) -> Result<Reader> {
+        const DUPLICATES: &[(&str, Duplicates)] = &[
+            ("last", Duplicates::Last),
+            ("first", Duplicates::First),
+            ("error", Duplicates::Error),
+        ];
+        Ok(Reader {
+            function,
+            unit: options.choice("unit", UNITS)?,
+            zone: options.parsed(
+                "timezone",
+                "a named time zone such as 'Europe/Prague'",
+                Tz::find,
+            )?,
+            duplicates: options
+                .choice("duplicates", DUPLICATES)?
+                .unwrap_or_default(),
+        })
+    }
+
+    pub fn builder<'a>(&self, names: impl Iterator<Item = &'a str>) -> Result<SeriesBuilder> {
+        let builder = SeriesBuilder::new(names.map(Arc::<str>::from)).map_err(|e| self.named(e))?;
+        Ok(self.with_options(builder))
+    }
+
+    pub fn with_options(&self, builder: SeriesBuilder) -> SeriesBuilder {
+        builder.zone(self.zone).duplicates(self.duplicates)
+    }
+
+    pub fn finish(&self, builder: SeriesBuilder) -> Result<Value> {
+        Ok(Value::Series(Arc::new(
+            builder.finish().map_err(|e| self.named(e))?,
+        )))
+    }
+
+    /// The time `v` in nanoseconds since the epoch. `place` names it in errors.
+    pub fn time(&self, v: &Value, place: impl Fn() -> String) -> Result<i64> {
+        let nanos = match v {
+            Value::Int(n) => i128::from(*n) * self.unit_nanos("an integer", &place)?,
+            Value::Temporal(t @ Temporal::DateTime { .. }) => utc_nanos(t),
+            Value::Temporal(Temporal::LocalDateTime { days, nanos }) => {
+                self.local(*days, *nanos)?
+            }
+            Value::Temporal(Temporal::Date(days)) => self.local(*days, 0)?,
+            Value::String(_) => {
+                return Err(Error::Type(format!(
+                    "{}(): `{}` is a string; convert it with datetime()",
+                    self.function,
+                    place()
+                )));
+            }
+            o => {
+                let expected = "a date-time, a date or an integer";
+                return Err(self.wrong_type(&format!("`{}`", place()), expected, o));
+            }
+        };
+        self.in_range(nanos, place)
+    }
+
+    /// The nanoseconds per unit of the time at `place`, which is `what`.
+    pub fn unit_nanos(&self, what: &str, place: impl Fn() -> String) -> Result<i128> {
+        self.unit.map(i128::from).ok_or_else(|| {
+            self.error(format!(
+                "`{}` is {what}: option `unit` must tell its unit ('s', 'ms', 'us' or 'ns')",
+                place()
+            ))
+        })
+    }
+
+    /// The time `nanos`, if a series can have it.
+    pub fn in_range(&self, nanos: i128, place: impl Fn() -> String) -> Result<i64> {
+        i64::try_from(nanos).map_err(|_| {
+            self.error(format!(
+                "`{}` is outside the times of a series (years 1677 to 2262)",
+                place()
+            ))
+        })
+    }
+
+    /// The instant of a local time in the series' time zone, UTC without one. As in
+    /// `datetime({…, timezone: …})`, a time that the clocks skip moves on by the gap, and
+    /// of one that comes twice it is the earlier.
+    pub fn local(&self, days: i64, nanos: i64) -> Result<i128> {
+        Ok(match self.zone {
+            Some(zone) => utc_nanos(&Temporal::in_zone(days, nanos, zone, None)?),
+            None => epoch_nanos(days, nanos),
+        })
+    }
+
+    /// The number `v`, NaN for null. `place` names it in errors.
+    pub fn value(&self, v: &Value, place: impl Fn() -> String) -> Result<f64> {
+        match v {
+            Value::Null => Ok(f64::NAN),
+            Value::Int(n) => Ok(*n as f64),
+            Value::Float(f) => Ok(*f),
+            o => Err(self.wrong_type(&format!("`{}`", place()), "a number or null", o)),
+        }
+    }
+
+    /// Fails unless column `name` has a value per time.
+    pub fn same_length(&self, name: &str, values: usize, times: usize) -> Result<()> {
+        if values == times {
+            return Ok(());
+        }
+        Err(self.error(format!(
+            "column `{name}` has {values} value(s) for {times} time(s)"
+        )))
+    }
+
+    pub fn error(&self, message: String) -> Error {
+        Error::Runtime(format!("{}(): {message}", self.function))
+    }
+
+    pub fn wrong_type(&self, what: &str, expected: &str, got: &Value) -> Error {
+        Error::Type(format!(
+            "{}(): {what} must be {expected}, not {}",
+            self.function,
+            got.type_name()
+        ))
+    }
+
+    /// `e`, an error of the builder, with the function's name.
+    pub fn named(&self, e: Error) -> Error {
+        match e {
+            Error::Runtime(m) => self.error(m),
+            e => e,
+        }
+    }
+}
+
+fn epoch_nanos(days: i64, nanos: i64) -> i128 {
+    i128::from(days) * i128::from(NANOS_PER_DAY) + i128::from(nanos)
+}
+
+/// The instant of a zoned date-time.
+pub(super) fn utc_nanos(t: &Temporal) -> i128 {
+    match t.canonical() {
+        Temporal::DateTime { days, nanos, .. } => epoch_nanos(days, nanos),
+        _ => unreachable!("a zoned date-time"),
+    }
+}

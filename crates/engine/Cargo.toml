@@ -25,6 +25,8 @@ gpu = ["dep:graphbuff-gpu"]
 # The system database (`DatabaseManager::system_database`) for the server's user
 # accounts. Off for the browser build, which has no accounts.
 system-db = []
+# Entry points for the fuzz targets in `fuzz/` (`graphbuff::fuzzing`); not for other use.
+fuzzing = []
 
 [[example]]
 name = "gpubench"

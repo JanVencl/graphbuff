@@ -145,7 +145,9 @@ pub(crate) const FUNCTIONS: &[Entry] = &[
     ("point.withinBBox", "Spatial", "point.withinBBox(point :: POINT, lowerLeft :: POINT, upperRight :: POINT) :: BOOLEAN", "Whether a point lies within a box."),
     // ---- time series ----
     ("ts.create", "Time series", "ts.create(times :: LIST<ZONED DATETIME | LOCAL DATETIME | DATE | INTEGER>, values :: LIST<INTEGER | FLOAT> | MAP, options = null :: MAP) :: SERIES", "A time series of the times and their values: a list for one column named value, or a map of column names to lists."),
+    ("ts.fromJson", "Time series", "ts.fromJson(text :: STRING, options = null :: MAP) :: SERIES", "A time series of JSON text: a list of objects or arrays, an object of lists, or the form ts.toJson writes."),
     ("ts.fromRows", "Time series", "ts.fromRows(rows :: LIST<MAP>, options = null :: MAP) :: SERIES", "A time series of maps, one per point, with a time and a key per column."),
+    ("ts.toJson", "Time series", "ts.toJson(series :: SERIES, options = null :: MAP) :: STRING", "A time series as JSON text: whole, as ts.fromJson reads back, or as a list of rows."),
     // ---- vectors ----
     ("vector.embed", "Vector", "vector.embed(text :: STRING, model = null :: STRING, options = null :: MAP) :: LIST<FLOAT>", "The embedding of a text, by an installed model (the default one if none is named)."),
     ("vector.embedSparse", "Vector", "vector.embedSparse(text :: STRING, model = null :: STRING, options = null :: MAP) :: MAP", "The lexical weights of a text (token to weight), by a model that has them (bge-m3)."),
