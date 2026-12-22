@@ -13,6 +13,7 @@
 //! * [`UndirectedGraph`] / [`RelWeights`]: a weighted undirected view of it, for community
 //!   detection; [`CommunityWeights`]: the modularity and conductance of communities on it;
 //!   [`louvain()`] and [`leiden()`]: Louvain and Leiden communities of it.
+//! * [`Series`]: a time series, points in time order with named columns.
 //! * [`rng::SplitMix64`]: a seeded random number generator.
 
 pub mod accounting;
@@ -32,6 +33,7 @@ pub mod maintenance;
 mod memory;
 pub mod persistent;
 pub mod rng;
+pub mod series;
 pub mod sllpa;
 pub mod spatial;
 mod storage;
@@ -57,6 +59,7 @@ pub use store::{
     CompressionConfig, HnswConfig, IndexDef, IndexEntity, IndexKind, IndexOrder, IndexStats, MAX_INDEX_PROPERTIES, MAX_VECTOR_DIMENSIONS, Scan, Snapshot,
     ValueRange, VectorSimilarity, Analyzer,
 };
+pub use series::{Duplicates, Series, SeriesBuilder, SeriesPoint};
 pub use spatial::{Crs, Point};
 pub use temporal::{Duration, Temporal, TemporalKind};
 pub use tz::Tz;

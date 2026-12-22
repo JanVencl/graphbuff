@@ -228,6 +228,9 @@ the same notes.
   thousands of nodes. The same result on any number of threads, and on the GPU backend,
   where only the k-NN scores run on the GPU. In Rust: `graphbuff_ann::hdbscan::clusters`;
   `gpubench` has a row for it. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
+- In Rust: `Series`, a time series of points in time order with named float columns, built
+  with `SeriesBuilder` (points in any order; `Duplicates` settles those at the same time).
+  Clones and slices share its chunks of up to 1,024 points. Cypher cannot use it yet.
 
 ### Changed
 

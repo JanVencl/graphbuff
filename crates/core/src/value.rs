@@ -213,7 +213,7 @@ impl Value {
     }
 }
 
-fn canonical_float_bits(f: f64) -> u64 {
+pub(crate) fn canonical_float_bits(f: f64) -> u64 {
     if f == 0.0 {
         0.0f64.to_bits()
     } else if f.is_nan() {
