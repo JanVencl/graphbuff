@@ -6,11 +6,11 @@
 //!   similarity of two rows is the same both ways, bit for bit.
 //! * [`top_k`] gives each vector the `k` others of highest similarity, at least a cutoff:
 //!   highest first, the lower index first on a tie.
-//! * Every pair is scored, on worker threads, one vector's scores at a time. Where
-//!   [`Kernels::vector_scores_of_rows`] scores on a device, it scores batches of vectors
-//!   against every row (the next batch while the neighbours of one are picked), and the
-//!   rows that could be among a vector's neighbours within the scores' error bound are
-//!   scored again on the CPU.
+//! * Every pair is scored. Where [`Kernels::vector_scores_of_rows`] can (in `f32`, on the
+//!   CPU or a device), it scores batches of vectors against every row (the next batch
+//!   while the neighbours of one are picked), and the rows that could be among a vector's
+//!   neighbours within the scores' error bound are scored again exactly. Otherwise worker
+//!   threads score exactly, one vector's scores at a time.
 //! * The result does not depend on the kernels or the number of threads.
 
 use graphbuff_core::{Kernels, Result, VectorPairScores, VectorRows, VectorSimilarity, vector_row_score};
@@ -180,46 +180,36 @@ impl Search<'_> {
     /// The neighbours of vector `i` from its scores against every row, at `at` in `all`.
     fn scored(&self, i: usize, all: &VectorPairScores, at: usize) -> Vec<Neighbour> {
         let scores = &all.values[at..at + self.rows.len()];
-        // How far a similarity here may be from the exact one: [`similarity`] moves by at
-        // most as much as the score.
         let q = self.query(i);
         let norm = q.iter().map(|x| x * x).sum::<f64>().sqrt();
-        let e = all.error_bound(self.measure, self.rows.max_norm(), norm);
-        // Nearer is a higher dot product or a lower squared distance.
+        // How far a score here may be from the exact one, a little more for the rounding
+        // of the exact `f64` sum (which is 2^29 times smaller).
+        let e = all.error_bound(self.measure, self.rows.max_norm(), norm) * (1.0 + 1e-6);
+        // Nearer is a higher key: the dot product, or minus the squared distance.
         let key = |s: f64| match self.measure {
             VectorSimilarity::Cosine => s,
             VectorSimilarity::Euclidean => -s,
         };
-        // A row among the exact k nearest is within 2e of the k-th approximate.
-        let mut floor = self.cutoff - e;
+        // A row among the exact k nearest has an approximate key at least 2e below the
+        // k-th approximate: k rows are at least that key less e exactly.
+        let mut floor = f64::NEG_INFINITY;
         if scores.len() - 1 > self.k {
             let mut keys: Vec<f64> = scores.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, &s)| key(f64::from(s))).collect();
             let (_, kth, _) = keys.select_nth_unstable_by(self.k - 1, |a, b| b.total_cmp(a));
-            let kth = match self.measure {
-                VectorSimilarity::Cosine => *kth,
-                VectorSimilarity::Euclidean => -*kth,
-            };
-            floor = floor.max(similarity(kth, self.measure) - 2.0 * e);
+            floor = *kth - 2.0 * e;
         }
-        // The same floor on the scores, a little lower: every row it lets through is
-        // scored again here, so it only has to keep those the similarity floor keeps.
-        let pass: Box<dyn Fn(f64) -> bool> = match self.measure {
-            // Scores below -1 count as -1.
-            VectorSimilarity::Cosine if floor <= 0.0 => Box::new(|_| true),
-            VectorSimilarity::Cosine => {
-                let t = 2.0 * floor - 1.0 - 1e-9;
-                Box::new(move |s| s >= t)
-            }
-            VectorSimilarity::Euclidean if floor <= 0.0 => Box::new(|_| true),
-            VectorSimilarity::Euclidean => {
-                let t = (1.0 / floor - 1.0) * (1.0 + 1e-9) + 1e-9;
-                Box::new(move |s| s <= t)
-            }
-        };
+        // A row at least the cutoff has an approximate key at most e below the cutoff's.
+        if self.cutoff > 0.0 {
+            let at_cutoff = match self.measure {
+                VectorSimilarity::Cosine => 2.0 * self.cutoff - 1.0,
+                VectorSimilarity::Euclidean => -(1.0 / self.cutoff - 1.0),
+            };
+            floor = floor.max(at_cutoff - e - 1e-9 * (1.0 + at_cutoff.abs()));
+        }
         let found = scores
             .iter()
             .enumerate()
-            .filter(|&(j, &s)| j != i && pass(f64::from(s)))
+            .filter(|&(j, &s)| j != i && key(f64::from(s)) >= floor)
             .map(|(j, _)| (self.similarity(&q, j as u32), j as u32))
             .collect();
         self.pick(found)
@@ -325,6 +315,48 @@ mod tests {
                 for threads in [2, 3, 8] {
                     let many = top_k(&CpuKernels::with_threads(threads), &rows, measure, k, cutoff, threads, &|| Ok(())).unwrap();
                     assert!(many == one, "{measure:?}, k {k}: {threads} threads");
+                }
+            }
+        }
+    }
+
+    /// Rows far from the origin, in many dimensions, with near ties: the scores in `f32`
+    /// pick the same neighbours as the exact ones.
+    #[test]
+    fn matches_a_full_sort_far_from_the_origin() {
+        let mut rng = SplitMix64::new(17);
+        let (n, d) = (300, 96);
+        let mut data: Vec<f32> = (0..n * d).map(|_| 500.0 + (rng.below(1000) as f32) / 997.0).collect();
+        // Rows differing in one value by a little: their distances to the others nearly tie.
+        for i in (0..n).step_by(10) {
+            let (src, dst) = (i * d, (i + 1) * d);
+            data.copy_within(src..src + d, dst);
+            data[dst + 3] += 1e-3;
+        }
+        let rows = VectorRows::new(d, data.clone());
+        for measure in [VectorSimilarity::Euclidean, VectorSimilarity::Cosine] {
+            let rows = if measure == VectorSimilarity::Cosine {
+                let mut unit = data.clone();
+                unit.chunks_exact_mut(d).for_each(|r| {
+                    crate::kmeans::normalize(r);
+                });
+                VectorRows::new(d, unit)
+            } else {
+                rows.clone()
+            };
+            for (k, cutoff) in [(1, 0.0), (6, 0.0), (6, 0.03), (6, 0.9999)] {
+                let got = run(&rows, measure, k, cutoff);
+                for i in 0..n {
+                    let q: Vec<f64> = rows.data()[i * d..(i + 1) * d].iter().map(|x| f64::from(*x)).collect();
+                    let mut all: Vec<(f64, u32)> = (0..n)
+                        .filter(|&j| j != i)
+                        .map(|j| (similarity(vector_row_score(&rows.data()[j * d..(j + 1) * d], &q, measure), measure), j as u32))
+                        .filter(|c| c.0 >= cutoff)
+                        .collect();
+                    all.sort_by(nearer);
+                    all.truncate(k);
+                    let want: Vec<Neighbour> = all.into_iter().map(|(similarity, index)| Neighbour { index, similarity }).collect();
+                    assert_eq!(got.of(i), want, "{measure:?}, k {k}, cutoff {cutoff}, vector {i}");
                 }
             }
         }

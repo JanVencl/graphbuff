@@ -741,6 +741,60 @@ pub fn vector_row_score(row: &[f32], query: &[f64], similarity: VectorSimilarity
     }
 }
 
+/// [`vector_row_score`] summed in `f32`, in eight running sums: within
+/// [`VectorScores::error_bound`] of the exact score for `dims` terms, and several times
+/// faster. For bounds that decide which rows need the exact score.
+pub fn vector_row_score_f32(row: &[f32], query: &[f32], similarity: VectorSimilarity) -> f32 {
+    let mut s = [0f32; 8];
+    let ((cr, rr), (cq, rq)) = (row.as_chunks::<8>(), query.as_chunks::<8>());
+    let tail: f32 = match similarity {
+        VectorSimilarity::Cosine => {
+            for (x, y) in cr.iter().zip(cq) {
+                for i in 0..8 {
+                    s[i] += x[i] * y[i];
+                }
+            }
+            rr.iter().zip(rq).map(|(x, y)| x * y).sum()
+        }
+        VectorSimilarity::Euclidean => {
+            for (x, y) in cr.iter().zip(cq) {
+                for i in 0..8 {
+                    let t = x[i] - y[i];
+                    s[i] += t * t;
+                }
+            }
+            rr.iter().zip(rq).map(|(x, y)| (x - y) * (x - y)).sum()
+        }
+    };
+    ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7])) + tail
+}
+
+/// Queries scored together in [`vector_pairs_cpu`], against one tile of rows at a time.
+const PAIR_QUERIES: usize = 16;
+
+/// [`Kernels::vector_scores_of_rows`] on the CPU for the queries in `queries`, with
+/// [`vector_row_score_f32`]. Blocks of [`PAIR_QUERIES`] queries go over tiles of about
+/// 64 KiB of rows, so that each row is read from memory once per block.
+fn vector_pairs_cpu(rows: &VectorRows, queries: Range<usize>, similarity: VectorSimilarity) -> Vec<f32> {
+    let (n, d) = (rows.len(), rows.dims);
+    let row = |i: usize| &rows.data[i * d..(i + 1) * d];
+    let tile = (65536 / (4 * d)).clamp(8, 1024);
+    let mut values = vec![0f32; queries.len() * n];
+    for (b, block) in values.chunks_mut(PAIR_QUERIES * n.max(1)).enumerate() {
+        let first = queries.start + b * PAIR_QUERIES;
+        for start in (0..n).step_by(tile) {
+            let end = (start + tile).min(n);
+            for (q, out) in block.chunks_exact_mut(n).enumerate() {
+                let query = row(first + q);
+                for (j, v) in out[start..end].iter_mut().enumerate() {
+                    *v = vector_row_score_f32(row(start + j), query, similarity);
+                }
+            }
+        }
+    }
+    values
+}
+
 /// [`Kernels::vector_scores`] on the CPU over the rows in `range`, with `f64` sums.
 fn vector_scores_cpu(rows: &VectorRows, query: &[f64], similarity: VectorSimilarity, range: Range<usize>) -> Vec<f64> {
     let d = rows.dims;
@@ -1183,6 +1237,26 @@ impl Kernels for CpuKernels {
             })
         };
         VectorScores { values, f32_terms: 0 }
+    }
+
+    /// In `f32`, split by queries over the kernel threads: the dot products and squared
+    /// distances of rows far from the origin could overflow `f32`, and give `None`.
+    fn vector_scores_of_rows(
+        &self,
+        rows: &VectorRows,
+        queries: Range<usize>,
+        similarity: VectorSimilarity,
+    ) -> Option<VectorPairScores> {
+        let in_range = (2.0 * rows.max_norm()).powi(2) < 1e30;
+        if !in_range {
+            return None;
+        }
+        let work = rows.len() * rows.dims;
+        let start = queries.start;
+        let parts = self.split_by_work(queries.len(), |_| work, |r| {
+            vector_pairs_cpu(rows, start + r.start..start + r.end, similarity)
+        });
+        Some(VectorPairScores { values: parts.concat(), f32_terms: rows.dims.max(1) as u32 })
     }
 
     fn expand(&self, csr: &Csr, sources: &[u32], dir: Direction, types: &[u32]) -> ExpandBatch {
@@ -1914,6 +1988,43 @@ mod tests {
     use crate::rng::SplitMix64;
     use crate::{CommunityWeights, MemoryGraph, NodeId, RelWeights, UndirectedGraph};
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn cpu_pair_scores_are_within_their_bound() {
+        let mut rng = SplitMix64::new(5);
+        for (n, d, offset) in [(70, 1, 0.0), (90, 37, 3.0), (50, 384, -40.0), (33, 9, 1e5)] {
+            let mut data: Vec<f32> = (0..n * d).map(|_| ((rng.next_u64() >> 40) as f64 / 1e6 + offset) as f32).collect();
+            for similarity in [VectorSimilarity::Euclidean, VectorSimilarity::Cosine] {
+                if similarity == VectorSimilarity::Cosine {
+                    data.chunks_exact_mut(d).for_each(|r| {
+                        let norm = row_norm(r) as f32;
+                        r.iter_mut().for_each(|x| *x /= norm);
+                    });
+                }
+                let rows = VectorRows::new(d, data.clone());
+                let queries = 3..n - 4;
+                let one = CpuKernels::with_threads(1).vector_scores_of_rows(&rows, queries.clone(), similarity).unwrap();
+                assert_eq!((one.values.len(), one.f32_terms), (queries.len() * n, d as u32));
+                // The same on any number of threads.
+                for threads in [2, 3, 8] {
+                    let many = CpuKernels::with_threads(threads).vector_scores_of_rows(&rows, queries.clone(), similarity);
+                    assert_eq!(many.as_ref(), Some(&one), "{threads} threads");
+                }
+                for (qi, q) in queries.clone().enumerate() {
+                    let query: Vec<f64> = rows.data()[q * d..(q + 1) * d].iter().map(|x| f64::from(*x)).collect();
+                    let e = one.error_bound(similarity, rows.max_norm(), row_norm(&rows.data()[q * d..(q + 1) * d]));
+                    for j in 0..n {
+                        let exact = vector_row_score(&rows.data()[j * d..(j + 1) * d], &query, similarity);
+                        let fast = f64::from(one.values[qi * n + j]);
+                        assert!((fast - exact).abs() <= e, "{n}x{d} {similarity:?}: query {q}, row {j}: {fast} vs {exact}, bound {e}");
+                    }
+                }
+            }
+        }
+        // Squared distances that could overflow `f32`: none.
+        let huge = VectorRows::new(2, vec![1e18, 0.0, -1e18, 0.0]);
+        assert_eq!(CpuKernels::new().vector_scores_of_rows(&huge, 0..2, VectorSimilarity::Euclidean), None);
+    }
 
     #[test]
     fn patched_vector_rows_remember_what_changed() {

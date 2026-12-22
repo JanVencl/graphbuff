@@ -5,7 +5,10 @@
 //!   1. core distances: the distance to the `samples`-th nearest other vector, from
 //!      [`knn::top_k`];
 //!   2. a minimum spanning tree of the mutual-reachability distances
-//!      `max(core(a), core(b), d(a, b))`, by an exact O(n²) Prim, split over threads;
+//!      `max(core(a), core(b), d(a, b))`, by an exact O(n²) Prim, split over threads. A
+//!      pair's distance is first bounded from below with 8-bit copies of the rows
+//!      ([`Quantized`], a quarter of the memory, so that it stays in cache), and computed
+//!      exactly only where the bound could improve the pair's edge;
 //!   3. the single-linkage hierarchy, with the edges of one distance merged at once;
 //!   4. the condensed tree of clusters of at least `min_cluster_size` vectors, and its
 //!      stabilities, with `λ = 1 / distance`;
@@ -109,6 +112,7 @@ struct Prim<'a> {
     rows: &'a VectorRows,
     measure: VectorSimilarity,
     core: &'a [f64],
+    quantized: Quantized,
     /// The vertices of each worker: `[t * per, (t + 1) * per)`.
     per: usize,
     /// The vertex last added to the tree, or [`STOP`].
@@ -147,7 +151,7 @@ impl Prim<'_> {
                 }
                 let j = range.start + k;
                 let floor = self.core[v].max(self.core[j]);
-                if floor < best[k] {
+                if floor < best[k] && floor.max(self.quantized.lower(v, j, self.measure)) < best[k] {
                     let d = floor.max(distance(row(self.rows, j), &q, self.measure));
                     if d < best[k] {
                         best[k] = d;
@@ -206,6 +210,7 @@ fn spanning_tree(
         rows,
         measure,
         core,
+        quantized: Quantized::new(rows),
         per: n.div_ceil(threads),
         current: AtomicU32::new(0),
         nearest: (0..threads).map(|_| Mutex::new((f64::INFINITY, STOP, 0))).collect(),
@@ -220,6 +225,86 @@ fn spanning_tree(
         }
         edges
     })
+}
+
+/// The rows in 8 bits per value, for lower bounds on their distances: row `a` is about
+/// `scale[a]` times its codes, and `error[a]` bounds how far (Euclidean) it is from that.
+struct Quantized {
+    dims: usize,
+    codes: Vec<i8>,
+    scale: Vec<f64>,
+    /// The squared norm of each row's codes, exact.
+    codes_sq: Vec<i64>,
+    error: Vec<f64>,
+    /// The squared norm of each row, for cosine.
+    norm_sq: Vec<f64>,
+}
+
+impl Quantized {
+    fn new(rows: &VectorRows) -> Quantized {
+        let (n, d) = (rows.len(), rows.dims());
+        let mut q = Quantized {
+            dims: d,
+            codes: Vec::with_capacity(n * d),
+            scale: Vec::with_capacity(n),
+            codes_sq: Vec::with_capacity(n),
+            error: Vec::with_capacity(n),
+            norm_sq: Vec::with_capacity(n),
+        };
+        for i in 0..n {
+            let r = row(rows, i);
+            let max = r.iter().fold(0f64, |m, x| m.max(f64::from(*x).abs()));
+            let scale = max / 127.0;
+            let (mut sq, mut err, mut norm) = (0i64, 0f64, 0f64);
+            for &x in r {
+                let x = f64::from(x);
+                let c = if scale > 0.0 { (x / scale).round().clamp(-127.0, 127.0) } else { 0.0 };
+                q.codes.push(c as i8);
+                sq += (c as i64) * (c as i64);
+                err += (x - scale * c).powi(2);
+                norm += x * x;
+            }
+            q.scale.push(scale);
+            q.codes_sq.push(sq);
+            // Some margin for the rounding of these sums.
+            q.error.push(err.sqrt() * (1.0 + 1e-6) + max * 1e-12 * d as f64);
+            q.norm_sq.push(norm);
+        }
+        q
+    }
+
+    /// At most the exact [`distance`] between rows `a` and `b`.
+    fn lower(&self, a: usize, b: usize, measure: VectorSimilarity) -> f64 {
+        let d = self.dims;
+        let dot = dot_i8(&self.codes[a * d..(a + 1) * d], &self.codes[b * d..(b + 1) * d]);
+        let (sa, sb) = (self.scale[a], self.scale[b]);
+        let (pa, pb) = (sa * sa * self.codes_sq[a] as f64, sb * sb * self.codes_sq[b] as f64);
+        // The codes' squared distance, less its rounding (relative to its parts).
+        let sq = pa + pb - 2.0 * sa * sb * f64::from(dot) - 8.0 * f64::EPSILON * (pa + pb);
+        // The triangle inequality: the rows are within their errors of their codes.
+        let euclid = (sq.max(0.0).sqrt() - self.error[a] - self.error[b]).max(0.0);
+        // The exact distance's own rounding is far below these margins.
+        match measure {
+            VectorSimilarity::Euclidean => euclid * (1.0 - 1e-9),
+            // `1 - a·b` is half the squared distance plus `1 - (|a|² + |b|²) / 2`.
+            VectorSimilarity::Cosine => {
+                let gap = 1.0 - (self.norm_sq[a] + self.norm_sq[b]) / 2.0;
+                (euclid * euclid / 2.0 + gap - 1e-9 - 1e-12 * d as f64).clamp(0.0, 2.0)
+            }
+        }
+    }
+}
+
+/// The dot product of two rows of codes, exact.
+fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
+    let mut s = [0i32; 16];
+    let ((ca, ra), (cb, rb)) = (a.as_chunks::<16>(), b.as_chunks::<16>());
+    for (x, y) in ca.iter().zip(cb) {
+        for i in 0..16 {
+            s[i] += i32::from(x[i]) * i32::from(y[i]);
+        }
+    }
+    s.iter().sum::<i32>() + ra.iter().zip(rb).map(|(x, y)| i32::from(*x) * i32::from(*y)).sum::<i32>()
 }
 
 /// The single-linkage hierarchy: leaves `0..n` are the rows; each inner node merges the
@@ -442,5 +527,61 @@ impl Condensed {
             owner[c] = above.or(chosen[c].then_some(c as u32));
         }
         self.home.iter().map(|&h| owner[h as usize].map(|c| self.min[c as usize])).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use graphbuff_core::rng::SplitMix64;
+
+    /// The quantized bound is never above the exact distance, and close below it.
+    #[test]
+    fn quantized_bounds_hold() {
+        let mut rng = SplitMix64::new(9);
+        let mut unit = || (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+        for (n, d, spread, offset) in [(60, 1, 1.0, 0.0), (60, 7, 1e-3, 5.0), (40, 384, 1.0, 0.0), (40, 100, 1e6, -3e6)] {
+            let mut data: Vec<f32> = (0..n * d).map(|_| ((unit() - 0.5) * spread + offset) as f32).collect();
+            // A zero row, a duplicate and a row that differs in one value.
+            data[..d].fill(0.0);
+            data.copy_within(d..2 * d, 2 * d);
+            data.copy_within(d..2 * d, 3 * d);
+            data[3 * d] += 0.25;
+            for measure in [VectorSimilarity::Euclidean, VectorSimilarity::Cosine] {
+                if measure == VectorSimilarity::Cosine {
+                    data[..d].fill(1.0);
+                    data.chunks_exact_mut(d).for_each(|r| {
+                        crate::kmeans::normalize(r);
+                    });
+                }
+                let rows = VectorRows::new(d, data.clone());
+                let q = Quantized::new(&rows);
+                let mut slack = 0f64;
+                for a in 0..n {
+                    let query = query(&rows, a);
+                    for b in 0..n {
+                        let exact = distance(row(&rows, b), &query, measure);
+                        let low = q.lower(a, b, measure);
+                        assert!(low <= exact, "{n}x{d} {measure:?}: rows {a}, {b}: bound {low} above {exact}");
+                        slack = slack.max(exact - low);
+                    }
+                }
+                // Close enough to save the exact distances: well below the distances' range.
+                let range = match measure {
+                    VectorSimilarity::Euclidean => rows.max_norm() * 2.0,
+                    VectorSimilarity::Cosine => 2.0,
+                };
+                assert!(slack < 0.1 * range, "{n}x{d} {measure:?}: slack {slack} of {range}");
+            }
+        }
+    }
+
+    #[test]
+    fn codes_dot_exactly() {
+        let a: Vec<i8> = (0..37).map(|i| (i * 7 % 255 - 127) as i8).collect();
+        let b: Vec<i8> = (0..37).map(|i| (127 - i * 11 % 255) as i8).collect();
+        let want: i32 = a.iter().zip(&b).map(|(x, y)| i32::from(*x) * i32::from(*y)).sum();
+        assert_eq!(dot_i8(&a, &b), want);
+        assert_eq!(dot_i8(&[127; 4096], &[-127; 4096]), -127 * 127 * 4096);
     }
 }
