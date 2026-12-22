@@ -5,7 +5,8 @@
 //!   and community file given by path ([`snap`]).
 //! * Per algorithm: the number of communities, the modularity (`algo.modularity` on the
 //!   written ids), the NMI against the ground truth ([`nmi`]) and the time of the
-//!   `.write` call (`computeMillis` and the whole call).
+//!   `.write` call (`computeMillis` and the whole call). An `algo.wcc.stats` call first
+//!   builds the graph export, so no algorithm's time includes it.
 //! * LFR graphs also get a `ground truth` row: the planted communities.
 //! * NMI over SNAP graphs uses only the nodes in exactly one ground-truth community.
 //! * Output: plain tables, or with `--json` one JSON document.
@@ -211,6 +212,9 @@ fn evaluate<S: GraphStore>(db: &Database<S>, truth: &BTreeMap<i64, i64>, planted
     if planted {
         score(GROUND_TRUTH, "truth", None, None)?;
     }
+    // The first `algo.*` call builds the graph export, which later calls reuse: build it
+    // here so that no algorithm's time includes it.
+    db.execute("CALL algo.wcc.stats({}) YIELD computeMillis RETURN computeMillis")?;
     for (algorithm, prop) in ALGORITHMS {
         let q = format!("CALL {algorithm}.write({{writeProperty: '{prop}'}}) YIELD computeMillis RETURN computeMillis");
         let t = Instant::now();
