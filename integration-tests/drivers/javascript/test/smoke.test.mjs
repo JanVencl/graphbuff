@@ -267,6 +267,17 @@ describe('values', () => {
     assert.equal(r.get('d'), 5)
   }))
 
+  test('series values', () => withSession(async s => {
+    await s.run(
+      "CREATE (s:Stock {prices: ts.create([datetime('2024-01-02T09:00Z'), datetime('2024-01-02T09:01Z')]," +
+      " {close: [101.5, null], volume: [300, 250]}, {timezone: 'Europe/Prague'})})")
+    const p = (await single(s, 'MATCH (s:Stock) RETURN s.prices AS p')).get('p')
+    assert.equal(p.zone, 'Europe/Prague')
+    assert.deepEqual(p.times.map(t => t.toStandardDate().toISOString()),
+      ['2024-01-02T09:00:00.000Z', '2024-01-02T09:01:00.000Z'])
+    assert.deepEqual(p.columns, { close: [101.5, null], volume: [300, 250] })
+  }))
+
   test('graph values', () => withSession(async s => {
     const rec = await single(s,
       "CREATE p = (a:Person:Admin {name: 'Ann', age: 30})-[r:KNOWS {since: 2020}]->" +

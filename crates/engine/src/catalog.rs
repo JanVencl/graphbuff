@@ -143,6 +143,9 @@ pub(crate) const FUNCTIONS: &[Entry] = &[
     ("point", "Spatial", "point(input :: MAP) :: POINT", "A point, from x/y[/z] or longitude/latitude[/height] and an optional crs or srid."),
     ("point.distance", "Spatial", "point.distance(from :: POINT, to :: POINT) :: FLOAT", "The distance between two points of the same CRS (meters for WGS-84)."),
     ("point.withinBBox", "Spatial", "point.withinBBox(point :: POINT, lowerLeft :: POINT, upperRight :: POINT) :: BOOLEAN", "Whether a point lies within a box."),
+    // ---- time series ----
+    ("ts.create", "Time series", "ts.create(times :: LIST<ZONED DATETIME | LOCAL DATETIME | DATE | INTEGER>, values :: LIST<INTEGER | FLOAT> | MAP, options = null :: MAP) :: SERIES", "A time series of the times and their values: a list for one column named value, or a map of column names to lists."),
+    ("ts.fromRows", "Time series", "ts.fromRows(rows :: LIST<MAP>, options = null :: MAP) :: SERIES", "A time series of maps, one per point, with a time and a key per column."),
     // ---- vectors ----
     ("vector.embed", "Vector", "vector.embed(text :: STRING, model = null :: STRING, options = null :: MAP) :: LIST<FLOAT>", "The embedding of a text, by an installed model (the default one if none is named)."),
     ("vector.embedSparse", "Vector", "vector.embedSparse(text :: STRING, model = null :: STRING, options = null :: MAP) :: MAP", "The lexical weights of a text (token to weight), by a model that has them (bge-m3)."),

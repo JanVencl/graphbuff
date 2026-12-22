@@ -196,8 +196,9 @@ feature are in [`integration-tests/tck`](../integration-tests/tck/README.md).
   with each commit's changes; inside a transaction, and in queries that write, the query
   scans the label instead
 * **Time series:** a series (`valueType` gives `SERIES NOT NULL`) is points in time order with
-  named columns of floats. So far one can only be made in Rust (`SeriesBuilder`) and passed as a
-  query parameter. It can be stored as a property (not in lists) and read back. Two series are
+  named columns of floats. `ts.create` makes one from lists and `ts.fromRows` from maps
+  ([Creating time series](#creating-time-series)); in Rust, `SeriesBuilder` makes one to pass as a
+  parameter. It can be stored as a property (not in lists) and read back. Two series are
   equal if their columns, time zone and points are, gaps included; they do not compare with `<`
   (null), and `ORDER BY` sorts them after points and before temporal values. Indexes skip them:
   a search for a series, and a uniqueness check of one, scans the label or relationship type
@@ -235,6 +236,78 @@ feature are in [`integration-tests/tck`](../integration-tests/tck/README.md).
   and seven analyzers (`standard-no-stop-words`, `standard`, `english`, `simple`, `stop`,
   `whitespace`, `keyword`; `db.index.fulltext.listAvailableAnalyzers()`). The inverted index
   is kept in memory and updated with each commit. More in [Full-text search](FullText.md).
+
+## Creating time series
+
+`ts.create(times, values, options)` takes a list of times and a list of numbers as long. The
+column is named `value`:
+
+```cypher
+RETURN ts.create(
+  [datetime('2024-01-02T09:00Z'), datetime('2024-01-02T09:01Z'), datetime('2024-01-02T09:02Z')],
+  [101.5, null, 102])
+```
+```json
+{"$type":"series",
+ "times":["2024-01-02T09:00Z","2024-01-02T09:01Z","2024-01-02T09:02Z"],
+ "columns":{"value":[101.5,null,102.0]}}
+```
+
+A map of lists makes several columns, in the order of their names:
+
+```cypher
+RETURN ts.create([1704186000, 1704186060], {volume: [300, 250], close: [101.5, 102]},
+  {unit: 's', timezone: 'Europe/Prague'})
+```
+```json
+{"$type":"series","zone":"Europe/Prague",
+ "times":["2024-01-02T09:00Z","2024-01-02T09:01Z"],
+ "columns":{"close":[101.5,102.0],"volume":[300.0,250.0]}}
+```
+
+`ts.fromRows(rows, options)` takes a list of maps, one per point, such as `collect()` gives:
+
+```cypher
+CREATE (acme:Stock {symbol: 'ACME'})
+WITH acme
+UNWIND [['2024-01-03', 102, 250], ['2024-01-02', 101.5, 300], ['2024-01-04', 99, null]] AS day
+WITH acme, collect({time: date(day[0]), close: day[1], volume: day[2]}) AS rows
+SET acme.prices = ts.fromRows(rows, {columns: ['close', 'volume']})
+RETURN acme.prices
+```
+```json
+{"$type":"series",
+ "times":["2024-01-02T00:00Z","2024-01-03T00:00Z","2024-01-04T00:00Z"],
+ "columns":{"close":[101.5,102.0,99.0],"volume":[300.0,250.0,null]}}
+```
+
+The key `time` holds the time. The other keys are the columns, in the order of their names. A row
+without one of them has a gap there. With `columns`, only the keys listed are read, in that order,
+and one that no row has gives a column of gaps.
+
+| Option | Default | |
+|--------|---------|-|
+| `unit` | none | the unit of integer times since 1970 (UTC): `'s'`, `'ms'`, `'us'` or `'ns'`. Integers without it are an error |
+| `timezone` | none | a named zone, such as `'Europe/Prague'` (not an offset): the zone of the series, in which local times and dates are read |
+| `duplicates` | `'last'` | which of several points at the same time to keep, whole: the `'last'` or the `'first'` given; or `'error'` |
+| `time` | `'time'` | `ts.fromRows` only: the key of the time |
+| `columns` | all keys | `ts.fromRows` only: the columns and their order |
+
+* **Times** are `datetime`, `localdatetime`, `date` (its midnight) or integers, in any order, from
+  1677-09-21 to 2262-04-11. Without `timezone`, local times and dates are UTC. With one, they
+  follow the rules of `datetime({…, timezone: …})`: a time that the clocks skip moves on by the gap,
+  and of one that comes twice it is the earlier. A `datetime` is the instant it says, and its zone
+  is not taken over: only `timezone` gives the series one. Strings are refused: use `datetime()`
+* **Values** are integers, floats or null, which is a gap, as is NaN. They are stored as floats, so
+  integers beyond 2^53 lose precision
+* **Null:** a null `times`, `values` or `rows` gives null. A null time in them is an error
+* **Empty lists** give a series without points. `ts.fromRows([])` gives null, as nothing tells its
+  columns, unless `columns` does
+* **Options** that are null, or a null map, take the defaults. Unknown ones are an error
+* **Long lists:** the query's timeout, cancelling and memory limit hold while they are read, but not
+  while the points are then sorted. `ts.create` makes a series of a million points in about 0.1 s
+  from lists that are there, and the series takes 8 bytes per point for the time and for each
+  column. The maps for `ts.fromRows` take far more: a million with two columns about 0.8 GB
 
 ## Not supported
 

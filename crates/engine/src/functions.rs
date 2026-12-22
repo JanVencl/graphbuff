@@ -10,7 +10,9 @@ mod apoc;
 mod graph;
 mod list;
 mod math;
+mod options;
 mod scalar;
+mod series;
 mod spatial;
 mod string;
 mod temporal;
@@ -70,7 +72,9 @@ fn list_arg<'v>(name: &str, v: &'v Value) -> Result<Option<&'v [Value]>> {
 }
 
 /// Namespaces whose unknown members still pass the planner's check, so that calling one
-/// fails with "function `…` is not supported" rather than "unknown function".
+/// fails with "function `…` is not supported" rather than "unknown function". The names in
+/// them are Neo4j's. In `ts.` (time series) and `ta.` (technical analysis), which are
+/// graphbuff's own, an unknown member is unknown, so a query with one fails before it runs.
 const RESERVED_NAMESPACES: &[&str] = &["apoc.", "point.", "vector."];
 
 /// Functions the parser makes for syntax rather than for users to call (`x IS NORMALIZED`
@@ -117,11 +121,14 @@ impl Executor<'_> {
             "vector.embedmulti" => Some(crate::embed::Output::Multi),
             _ => None,
         };
+        let interrupt = || self.interrupt.as_ref().map_or(Ok(()), |i| i.check_now());
         if let Some(output) = output {
-            let interrupt = || self.interrupt.as_ref().map_or(Ok(()), |i| i.check_now());
             return crate::embed::embed_function(self.embedder.as_ref(), output, &args, &interrupt);
         }
         if let Some(v) = crate::vector::vector_function(name, &args)? {
+            return Ok(v);
+        }
+        if let Some(v) = series::series_function(name, &args, &interrupt)? {
             return Ok(v);
         }
         if let Some(v) = self.graph_function(name, &args)? {
@@ -167,7 +174,15 @@ mod tests {
         for name in ["apoc.nope", "point.nope", "vector.nope", "date.nope", "duration.nope"] {
             assert!(is_function(name), "{name}");
         }
-        for name in ["nope", "nope.date", "count", "exists", ""] {
+        for name in [
+            "nope",
+            "nope.date",
+            "ts.nope",
+            "ta.nope",
+            "count",
+            "exists",
+            "",
+        ] {
             assert!(!is_function(name), "{name}");
         }
     }

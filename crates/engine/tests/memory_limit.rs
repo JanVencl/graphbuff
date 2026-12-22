@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use graphbuff::accounting::{self, CountingAllocator};
-use graphbuff::{BoxedStore, Database, Error, QueryOptions, ResultValue, RowSink, StorageMode};
+use graphbuff::{
+    BoxedStore, Database, Error, QueryOptions, ResultValue, RowSink, StorageMode, Value,
+};
 
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
@@ -182,4 +184,23 @@ fn a_streamed_result_is_not_held() {
         .unwrap();
     assert_eq!((sink.rows, r.stats.nodes_created), (5, 5));
     assert_eq!(int(&db, "MATCH (n:W) RETURN count(n)"), 5);
+}
+
+#[test]
+fn long_series_stay_within_the_limit() {
+    let db = Database::open(StorageMode::InMemory).unwrap();
+    let numbers = Value::list((0..1_000_000).map(Value::Int).collect());
+    let params = BTreeMap::from([("n".to_string(), numbers)]);
+    let run = |mib: u64| {
+        let options = QueryOptions::default().with_max_memory(mib * MIB);
+        db.execute_with_options("RETURN ts.create($n, $n, {unit: 's'})", &params, &options)
+    };
+    // 16 bytes a point: stopped while the points are read.
+    let before = accounting::thread_bytes();
+    assert!(matches!(run(4), Err(Error::MemoryLimit(_))));
+    assert!(accounting::thread_bytes() - before < 1 << 20);
+    assert_eq!(
+        run(200).unwrap().rows[0][0].as_series().unwrap().len(),
+        1_000_000
+    );
 }

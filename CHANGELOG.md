@@ -8,11 +8,16 @@ the same notes.
 ### Added
 
 - Time series as values: `Value::Series` holds a `Series` (points in time order with named
-  float columns, made with `SeriesBuilder`), so far only passed from Rust as a query
-  parameter. It can be stored with `SET n.p = $s` and read back (`ResultValue::Series`),
+  float columns), made in Cypher (below) or in Rust with `SeriesBuilder` and passed as a
+  query parameter. It can be stored with `SET n.p = $s` and read back (`ResultValue::Series`),
   compared with `=`, sorted, and checked by constraints; `valueType` gives
   `SERIES NOT NULL`. Property indexes skip series, so a search for one scans. HTTP and Bolt
   return its times and columns. See [Cypher support](docs/Cypher.md).
+- `ts.create(times, values, options)` and `ts.fromRows(rows, options)` make a time series in
+  Cypher: from a list of times and one list of numbers or a map of them, and from a list of
+  maps such as `collect({time: b.at, close: b.close})` gives. Times are date-times, dates or
+  integers (with `unit`); `timezone`, `duplicates`, `time` and `columns` are the other
+  options. See [Creating time series](docs/Cypher.md#creating-time-series).
 - Series are stored compressed: times as changes of their steps, values as their XOR with
   an earlier one. One-minute prices with two decimals (open, high, low, close, volume) take
   about 9 bytes per point instead of 48, and data that does not compress is stored as it

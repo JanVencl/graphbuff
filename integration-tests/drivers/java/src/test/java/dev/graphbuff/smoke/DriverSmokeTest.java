@@ -16,6 +16,7 @@ import java.time.OffsetTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -231,6 +232,20 @@ class DriverSmokeTest {
                     Values.parameters("p", Values.point(7203, 3, 4))).single();
             assertEquals(3.0, d.get("x").asDouble());
             assertEquals(5.0, d.get("d").asDouble());
+        }
+    }
+
+    @Test
+    void seriesValues() {
+        try (Session s = session()) {
+            s.run("CREATE (s:Stock {prices: ts.create([datetime('2024-01-02T09:00Z'), datetime('2024-01-02T09:01Z')],"
+                    + " {close: [101.5, null], volume: [300, 250]}, {timezone: 'Europe/Prague'})})").consume();
+            Value p = s.run("MATCH (s:Stock) RETURN s.prices AS p").single().get("p");
+            assertEquals("Europe/Prague", p.get("zone").asString());
+            assertEquals(List.of(OffsetDateTime.parse("2024-01-02T09:00Z"), OffsetDateTime.parse("2024-01-02T09:01Z")),
+                    p.get("times").asList(Value::asOffsetDateTime));
+            assertEquals(Arrays.asList(101.5, null), p.get("columns").get("close").asList());
+            assertEquals(List.of(300.0, 250.0), p.get("columns").get("volume").asList());
         }
     }
 
