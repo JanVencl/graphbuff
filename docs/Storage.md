@@ -96,3 +96,19 @@ checksum, and seeks re-check those candidates. The metadata keeps each index's e
 and distinct-value counts (format v4), which the planner's estimates use. Stores from
 before format v4 (unsorted keys, or no counts) rebuild their indexes once when opened, in
 a single transaction.
+
+## Time series
+
+Both durable modes store a series property in the same compressed form, in chunks of at
+most 1,024 points. Each chunk decodes without the others.
+
+* **Times:** the change from one step to the next, counted in the chunk's largest common
+  unit. Regular times take about one bit per point.
+* **Values:** column by column, each as its XOR with the value before or with one of the
+  last 128, whichever makes the chunk's column shorter. Repeated values and decimals with
+  few digits compress well; measurements in full precision hardly do.
+* Times or a column that would not get shorter are stored as they are, plus 3 bytes.
+
+Reading back gives the same bits, NaN payloads and `-0.0` included. Series that a
+development build stored uncompressed are still read, and are written compressed when
+their node or relationship is next written.

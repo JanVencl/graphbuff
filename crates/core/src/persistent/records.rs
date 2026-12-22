@@ -254,7 +254,7 @@ pub(super) fn decode_props(d: &mut Decoder, keys: &Interner) -> Result<Props> {
 }
 
 /// Property `key` of encoded properties (the last, should it repeat), decoding only that
-/// value. The others are read past, checked as [`decode_props`] checks them.
+/// value. The others are read past ([`Decoder::skip_value`]).
 pub(super) fn decode_prop(d: &mut Decoder, keys: &Interner, key: Token) -> Result<Option<Value>> {
     let n = d.len(5)?;
     let mut found = None;

@@ -13,6 +13,11 @@ the same notes.
   compared with `=`, sorted, and checked by constraints; `valueType` gives
   `SERIES NOT NULL`. Property indexes skip series, so a search for one scans. HTTP and Bolt
   return its times and columns. See [Cypher support](docs/Cypher.md).
+- Series are stored compressed: times as changes of their steps, values as their XOR with
+  an earlier one. One-minute prices with two decimals (open, high, low, close, volume) take
+  about 9 bytes per point instead of 48, and data that does not compress is stored as it
+  is. Series stored uncompressed by earlier development builds are still read. See
+  [Storage modes](docs/Storage.md#time-series).
 - Env `GRAPHBUFF_MCP_BIND` overrides `mcp.bind`, so a container turns on the MCP endpoint
   without a config file of its own: `docker run -e GRAPHBUFF_MCP_BIND=0.0.0.0:7476 -p
   127.0.0.1:7476:7476 …`. Empty, it leaves the file's setting. See [MCP](docs/MCP.md).

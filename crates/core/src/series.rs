@@ -8,6 +8,7 @@
 //!   cloning or slicing one copies few points. A slice may leave short chunks anywhere in
 //!   a series; how points are split into chunks never shows in equality or hashing.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -15,6 +16,8 @@ use std::sync::Arc;
 
 use crate::value::canonical_float_bits;
 use crate::{Error, Result, Temporal, Tz};
+
+pub(crate) mod compress;
 
 /// The most points in one [`Chunk`].
 pub const CHUNK_POINTS: usize = 1024;
@@ -28,6 +31,16 @@ pub struct Chunk {
 }
 
 impl Chunk {
+    /// A chunk of `times` (1 to [`CHUNK_POINTS`], strictly ascending) and columns of the
+    /// same length.
+    pub(crate) fn new(times: Vec<i64>, columns: Vec<Vec<f64>>) -> Chunk {
+        debug_assert!(
+            (1..=CHUNK_POINTS).contains(&times.len()) && times.is_sorted_by(|a, b| a < b)
+        );
+        debug_assert!(columns.iter().all(|c| c.len() == times.len()));
+        Chunk { times, columns }
+    }
+
     /// The number of points, at least 1.
     #[allow(clippy::len_without_is_empty)] // never empty
     pub fn len(&self) -> usize {
@@ -43,11 +56,11 @@ impl Chunk {
         &self.columns[column]
     }
 
-    fn first_time(&self) -> i64 {
+    pub(crate) fn first_time(&self) -> i64 {
         self.times[0]
     }
 
-    fn last_time(&self) -> i64 {
+    pub(crate) fn last_time(&self) -> i64 {
         self.times[self.times.len() - 1]
     }
 
@@ -73,7 +86,13 @@ pub struct Series {
 }
 
 impl Series {
-    fn from_chunks(names: Arc<[Arc<str>]>, zone: Option<Tz>, chunks: Vec<Arc<Chunk>>) -> Series {
+    /// A series of `chunks`, each with a column per name and starting after the one before
+    /// ends. The names are valid ([`check_names`]).
+    pub(crate) fn from_chunks(
+        names: Arc<[Arc<str>]>,
+        zone: Option<Tz>,
+        chunks: Vec<Arc<Chunk>>,
+    ) -> Series {
         let ends = chunks
             .iter()
             .scan(0, |end, c| {
@@ -197,6 +216,25 @@ impl Series {
     }
 }
 
+/// Refuses column names a series cannot have: none at all, an empty one, or one twice.
+pub(crate) fn check_names(names: &[Arc<str>]) -> Result<()> {
+    if names.is_empty() {
+        return Err(Error::Runtime("a series needs at least one column".into()));
+    }
+    let mut seen = HashSet::with_capacity(names.len());
+    for name in names {
+        if name.is_empty() {
+            return Err(Error::Runtime("a series column needs a name".into()));
+        }
+        if !seen.insert(name) {
+            return Err(Error::Runtime(format!(
+                "a series cannot have two columns `{name}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl PartialEq for Series {
     fn eq(&self, other: &Self) -> bool {
         let same_values = |c: usize| {
@@ -313,17 +351,7 @@ impl SeriesBuilder {
         I::Item: Into<Arc<str>>,
     {
         let names: Arc<[Arc<str>]> = names.into_iter().map(Into::into).collect();
-        if names.is_empty() {
-            return Err(Error::Runtime("a series needs at least one column".into()));
-        }
-        for (i, name) in names.iter().enumerate() {
-            if name.is_empty() {
-                return Err(Error::Runtime("a series column needs a name".into()));
-            }
-            if names[..i].contains(name) {
-                return Err(Error::Runtime(format!("a series cannot have two columns `{name}`")));
-            }
-        }
+        check_names(&names)?;
         let columns = vec![Vec::new(); names.len()];
         Ok(SeriesBuilder { names, zone: None, duplicates: Duplicates::default(), times: Vec::new(), columns, ascending: true })
     }
