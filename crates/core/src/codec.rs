@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use crate::spatial::{Crs, Point};
-use crate::{Error, NodeId, Path, RelId, Result, Temporal, Value};
+use crate::{Error, NodeId, Path, RelId, Result, Series, SeriesBuilder, Temporal, Tz, Value};
 
 #[derive(Default)]
 pub(crate) struct Encoder {
@@ -160,6 +160,29 @@ impl Encoder {
                 for c in p.coords() {
                     self.u64(c.to_bits());
                 }
+            }
+            Value::Series(s) => {
+                self.u8(12);
+                self.series(s);
+            }
+        }
+    }
+
+    /// Column names, zone name (empty: none), number of points, times, then the values
+    /// column by column, all uncompressed.
+    fn series(&mut self, s: &Series) {
+        self.len(s.names().len());
+        for name in s.names() {
+            self.str(name);
+        }
+        self.str(s.zone().map_or("", |z| z.name()));
+        self.len(s.len());
+        for t in s.times() {
+            self.u64(t as u64);
+        }
+        for c in 0..s.names().len() {
+            for v in s.values(c) {
+                self.u64(v.to_bits());
             }
         }
     }
@@ -410,6 +433,7 @@ impl<'a> Decoder<'a> {
             }
             10 => Value::Temporal(self.temporal()?),
             11 => Value::Point(self.point()?),
+            12 => Value::from(self.series()?),
             t => return Err(self.corrupt(format!("unknown value tag {t}"))),
         })
     }
@@ -453,9 +477,41 @@ impl<'a> Decoder<'a> {
             11 => {
                 self.point()?;
             }
+            12 => {
+                self.series()?;
+            }
             t => return Err(self.corrupt(format!("unknown value tag {t}"))),
         }
         Ok(())
+    }
+
+    fn series(&mut self) -> Result<Series> {
+        let n = self.len(8)?;
+        let names = (0..n).map(|_| self.shared_str()).collect::<Result<Vec<_>>>()?;
+        let zone = match self.str_ref()? {
+            "" => None,
+            name => Some(Tz::find(name).ok_or_else(|| self.corrupt(format!("unknown time zone `{name}`")))?),
+        };
+        let mut b = SeriesBuilder::new(names).map_err(|e| self.corrupt(e))?.zone(zone);
+        // `len` has checked that the times and every column fit in the input.
+        let points = self.len(n.saturating_add(1).saturating_mul(8))?;
+        let times = self.take(points * 8)?;
+        let columns = (0..n).map(|_| self.take(points * 8)).collect::<Result<Vec<_>>>()?;
+        let word = |bytes: &[u8], i: usize| u64::from_le_bytes(bytes[i * 8..][..8].try_into().unwrap());
+        let mut values = vec![0.0; n];
+        let mut last = None;
+        for i in 0..points {
+            let time = word(times, i) as i64;
+            if last.is_some_and(|last| last >= time) {
+                return Err(self.corrupt("series times are not ascending"));
+            }
+            last = Some(time);
+            for (v, column) in values.iter_mut().zip(&columns) {
+                *v = f64::from_bits(word(column, i));
+            }
+            b.push(time, &values)?;
+        }
+        b.finish()
     }
 
     fn point(&mut self) -> Result<Point> {
@@ -711,6 +767,54 @@ mod tests {
         e.str("hello");
         let mut d = Decoder::new(&e.buf[..6], "test");
         assert!(matches!(d.str(), Err(Error::Storage(_))));
+    }
+
+    fn series(points: usize, zone: Option<Tz>) -> Series {
+        let mut b = SeriesBuilder::new(["open", "close"]).unwrap().zone(zone);
+        for i in 0..points {
+            let gap = if i % 3 == 0 { f64::NAN } else { -0.0 };
+            b.push(i as i64 * 1_000 - 5_000, &[i as f64, gap]).unwrap();
+        }
+        b.finish().unwrap()
+    }
+
+    #[test]
+    fn series_round_trip() {
+        for points in [0, 1, 1024, 2500] {
+            let v = Value::from(series(points, Tz::find("Europe/Prague")));
+            let mut e = Encoder::new();
+            e.value(&v);
+            let mut d = Decoder::new(&e.buf, "test");
+            assert_eq!(d.value().unwrap(), v);
+            assert!(d.is_empty());
+            let mut d = Decoder::new(&e.buf, "test");
+            d.skip_value().unwrap();
+            assert!(d.is_empty());
+        }
+    }
+
+    #[test]
+    fn corrupt_series_are_errors() {
+        let mut e = Encoder::new();
+        e.value(&Value::from(series(3, None)));
+        let good = e.buf;
+        for cut in 0..good.len() {
+            assert!(matches!(Decoder::new(&good[..cut], "test").value(), Err(Error::Storage(_))), "cut at {cut}");
+        }
+        // The first of three times, moved after the second.
+        let times = good.len() - 3 * 3 * 8;
+        let mut bad = good.clone();
+        bad[times..times + 8].copy_from_slice(&i64::MAX.to_le_bytes());
+        assert!(matches!(Decoder::new(&bad, "test").value(), Err(Error::Storage(_))));
+        // No columns, and more points than there is input.
+        for (columns, points) in [(0u64, 0u64), (0, u64::MAX), (u64::MAX, 0)] {
+            let mut e = Encoder::new();
+            e.u8(12);
+            e.u64(columns);
+            e.str("");
+            e.u64(points);
+            assert!(matches!(Decoder::new(&e.buf, "test").value(), Err(Error::Storage(_))));
+        }
     }
 
     /// Found by the `storage` fuzz target: a UTC offset of `i32::MIN` overflowed the check

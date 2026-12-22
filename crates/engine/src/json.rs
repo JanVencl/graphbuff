@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use crate::{
-    Error, NodeData, PathData, PlanDescription, Point, QueryResult, QueryStats, RelData, ResultValue, Value,
+    Error, NodeData, PathData, PlanDescription, Point, QueryResult, QueryStats, RelData, ResultValue, Series, Temporal,
+    Value,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -416,6 +417,7 @@ fn write_value(out: &mut String, v: &Value) {
         Value::Path(_) => out.push_str("null"),
         Value::Temporal(t) => write_str(out, &t.to_string()),
         Value::Point(p) => write_point(out, p),
+        Value::Series(s) => write_series(out, s),
     }
 }
 
@@ -507,6 +509,7 @@ fn write_result_value(out: &mut String, v: &ResultValue) {
         ResultValue::Path(p) => write_path(out, p),
         ResultValue::Temporal(t) => write_str(out, &t.to_string()),
         ResultValue::Point(p) => write_point(out, p),
+        ResultValue::Series(s) => write_series(out, s),
     }
 }
 
@@ -522,8 +525,65 @@ fn write_point(out: &mut String, p: &Point) {
     out.push('}');
 }
 
+/// A series as `{"$type":"series","times":["1970-01-01T00:00Z"],"columns":{"close":[1.5]}}`,
+/// and `"zone"` if it has one. A gap is `null`.
+fn write_series(out: &mut String, s: &Series) {
+    out.push_str(r#"{"$type":"series","#);
+    if let Some(z) = s.zone() {
+        out.push_str(r#""zone":"#);
+        write_str(out, z.name());
+        out.push(',');
+    }
+    out.push_str(r#""times":["#);
+    for (i, t) in s.times().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        // Every `i64` of nanoseconds is a date-time.
+        match Temporal::from_epoch_nanos(t.into()) {
+            Ok(t) => write_str(out, &t.to_string()),
+            Err(_) => out.push_str("null"),
+        }
+    }
+    out.push_str(r#"],"columns":{"#);
+    for (c, name) in s.names().iter().enumerate() {
+        if c > 0 {
+            out.push(',');
+        }
+        write_str(out, name);
+        out.push_str(":[");
+        for (i, v) in s.values(c).enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            if v.is_nan() { out.push_str("null") } else { write_float(out, v) }
+        }
+        out.push(']');
+    }
+    out.push_str("}}");
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn writes_series() {
+        let mut b = graphbuff_core::SeriesBuilder::new(["open", "close"]).unwrap();
+        b.push(0, &[1.0, f64::NAN]).unwrap();
+        b.push(1_500_000_000, &[2.5, 3.0]).unwrap();
+        let plain = b.clone().finish().unwrap();
+        let zoned = b.zone(graphbuff_core::Tz::find("Europe/Prague")).finish().unwrap();
+        let rest = r#""times":["1970-01-01T00:00Z","1970-01-01T00:00:01.500Z"],"columns":{"open":[1.0,2.5],"close":[null,3.0]}}"#;
+        let written = |s: Series| {
+            let (mut a, mut b) = (String::new(), String::new());
+            write_value(&mut a, &Value::from(s.clone()));
+            write_result_value(&mut b, &ResultValue::Series(s.into()));
+            assert_eq!(a, b);
+            a
+        };
+        assert_eq!(written(plain), format!(r#"{{"$type":"series",{rest}"#));
+        assert_eq!(written(zoned), format!(r#"{{"$type":"series","zone":"Europe/Prague",{rest}"#));
+    }
+
     use super::*;
 
     #[test]

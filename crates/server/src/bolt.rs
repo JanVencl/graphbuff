@@ -46,7 +46,7 @@ use crate::running::{Guard, Info, Stop};
 use graphbuff::temporal::{self, NANOS_PER_DAY, NANOS_PER_SECOND};
 use graphbuff::{
     BoxedStore, CancelHandle, Crs, Error, NodeData, PathData, PlanDescription, Point, PreparedStatement, QueryOptions,
-    QueryResult, QueryStats, RelData, ResultValue, RowSink, Temporal, Transaction, Value,
+    QueryResult, QueryStats, RelData, ResultValue, RowSink, Series, Temporal, Transaction, Value,
 };
 
 use crate::packstream::{self, PackValue};

@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use graphbuff_core::{Error, Result, Temporal as T, Value, format_float, take_items};
+use graphbuff_core::{Error, Result, Series, Temporal as T, Value, format_float, take_items};
 
 /// Cypher `=`: `None` means the result is `null`.
 pub fn cypher_eq(a: &Value, b: &Value) -> Option<bool> {
@@ -74,12 +74,29 @@ fn order_rank(v: &Value) -> u8 {
         Value::List(_) => 3,
         Value::Path(_) => 4,
         Value::Point(_) => 5,
-        Value::Temporal(_) => 6,
-        Value::String(_) => 7,
-        Value::Bool(_) => 8,
-        Value::Int(_) | Value::Float(_) => 9,
-        Value::Null => 10,
+        Value::Series(_) => 6,
+        Value::Temporal(_) => 7,
+        Value::String(_) => 8,
+        Value::Bool(_) => 9,
+        Value::Int(_) | Value::Float(_) => 10,
+        Value::Null => 11,
     }
+}
+
+/// Orders series by column names, then times, then values column by column (gaps last),
+/// then time zone. Only equal series compare as equal.
+fn series_cmp(a: &Series, b: &Series) -> Ordering {
+    let values = |c: usize| {
+        a.values(c)
+            .zip(b.values(c))
+            .map(|(x, y)| order_cmp(&Value::Float(x), &Value::Float(y)))
+            .find(|o| o.is_ne())
+    };
+    a.names()
+        .cmp(b.names())
+        .then_with(|| a.times().cmp(b.times()))
+        .then_with(|| (0..a.names().len()).find_map(values).unwrap_or(Ordering::Equal))
+        .then_with(|| a.zone().map(|z| z.name()).cmp(&b.zone().map(|z| z.name())))
 }
 
 /// Total order used by `ORDER BY`, `min` and `max` (nulls sort last when ascending).
@@ -121,6 +138,7 @@ pub fn order_cmp(a: &Value, b: &Value) -> Ordering {
         (Path(x), Path(y)) => x.nodes.cmp(&y.nodes).then_with(|| x.rels.cmp(&y.rels)),
         (Temporal(x), Temporal(y)) => x.order_cmp(y),
         (Point(x), Point(y)) => x.order_cmp(y),
+        (Series(x), Series(y)) => series_cmp(x, y),
         _ => Ordering::Equal,
     }
 }
@@ -292,6 +310,46 @@ mod tests {
                 Value::Null
             ]
         );
+    }
+
+    #[test]
+    fn series_semantics() {
+        let series = |name: &str, points: &[(i64, f64)]| {
+            let mut b = graphbuff_core::SeriesBuilder::new([name]).unwrap();
+            for &(t, v) in points {
+                b.push(t, &[v]).unwrap();
+            }
+            Value::from(b.finish().unwrap())
+        };
+        let a = series("v", &[(1, 1.0), (2, f64::NAN)]);
+        assert_eq!(cypher_eq(&a, &a.clone()), Some(true));
+        assert_eq!(cypher_eq(&a, &series("v", &[(1, 1.0), (2, f64::NAN)])), Some(true)); // gaps are equal
+        assert_eq!(cypher_eq(&a, &series("v", &[(1, 1.0)])), Some(false));
+        assert_eq!(cypher_eq(&a, &Value::Int(1)), Some(false));
+        assert_eq!(cypher_eq(&a, &Value::Null), None);
+        assert_eq!(cypher_cmp(&a, &a), None);
+        assert_eq!(cypher_cmp(&a, &Value::Int(1)), None);
+        assert!(add(a.clone(), Value::Int(1)).is_err());
+
+        let sorted = [
+            Value::map(Default::default()),
+            Value::list(vec![]),
+            series("u", &[(9, 9.0)]),
+            series("v", &[]),
+            series("v", &[(1, 1.0)]),
+            series("v", &[(1, 1.0), (2, 5.0)]),
+            a,
+            series("v", &[(2, 0.0)]),
+            Value::from("a"),
+            Value::Bool(true),
+            Value::Int(1),
+            Value::Null,
+        ];
+        for (i, x) in sorted.iter().enumerate() {
+            for (j, y) in sorted.iter().enumerate() {
+                assert_eq!(order_cmp(x, y), i.cmp(&j), "{x} and {y}");
+            }
+        }
     }
 
     #[test]

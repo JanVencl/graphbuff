@@ -78,6 +78,7 @@ pub fn property_type(v: &Value) -> &'static str {
         Value::Float(_) => "Double",
         Value::String(_) => "String",
         Value::Point(_) => "Point",
+        Value::Series(_) => "Series",
         Value::Temporal(t) => match t {
             Temporal::Date(_) => "Date",
             Temporal::LocalTime(_) => "LocalTime",

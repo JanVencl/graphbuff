@@ -57,7 +57,7 @@ impl Ty {
             Value::Node(_) => Ty::Node,
             Value::Rel(_) => Ty::Rel,
             Value::Path(_) => Ty::Path,
-            Value::Temporal(_) | Value::Point(_) => Ty::Any,
+            Value::Temporal(_) | Value::Point(_) | Value::Series(_) => Ty::Any,
         }
     }
 

@@ -29,6 +29,7 @@ impl Encoder {
             ResultValue::Path(p) => self.path(p),
             ResultValue::Temporal(t) => self.temporal(t),
             ResultValue::Point(p) => point(p),
+            ResultValue::Series(s) => self.series(s),
         }
     }
 
@@ -43,6 +44,7 @@ impl Encoder {
             Value::Map(m) => self.props(m),
             Value::Temporal(t) => self.temporal(t),
             Value::Point(p) => point(p),
+            Value::Series(s) => self.series(s),
             // Not storable as properties, so never part of a materialized result's.
             Value::Node(_) | Value::Rel(_) | Value::Path(_) => PackValue::Null,
         }
@@ -50,6 +52,28 @@ impl Encoder {
 
     pub(super) fn props(&self, m: &BTreeMap<String, Value>) -> PackValue {
         PackValue::Map(m.iter().map(|(k, x)| (k.clone(), self.value(x))).collect())
+    }
+
+    /// A series as a map: `times` (date-times in UTC), `columns` (a list of floats per
+    /// column name, null for a gap) and `zone` if it has one. PackStream has no such type.
+    fn series(&self, s: &Series) -> PackValue {
+        // Every `i64` of nanoseconds is a date-time.
+        let time = |t: i64| Temporal::from_epoch_nanos(t.into()).map_or(PackValue::Null, |t| self.temporal(&t));
+        let value = |v: f64| if v.is_nan() { PackValue::Null } else { PackValue::Float(v) };
+        let columns = s
+            .names()
+            .iter()
+            .enumerate()
+            .map(|(c, name)| (name.to_string(), PackValue::List(s.values(c).map(value).collect())))
+            .collect();
+        let mut fields = vec![
+            ("times".to_string(), PackValue::List(s.times().map(time).collect())),
+            ("columns".to_string(), PackValue::Map(columns)),
+        ];
+        if let Some(z) = s.zone() {
+            fields.push(("zone".to_string(), PackValue::str(z.name())));
+        }
+        PackValue::Map(fields.into_iter().collect())
     }
 
     pub(super) fn node(&self, n: &NodeData) -> PackValue {
@@ -215,7 +239,7 @@ impl Encoder {
             ResultValue::Node(n) => self.write_node(out, n),
             ResultValue::Relationship(r) => self.write_relationship(out, r),
             // Rare, or small.
-            ResultValue::Path(_) | ResultValue::Temporal(_) | ResultValue::Point(_) => {
+            ResultValue::Path(_) | ResultValue::Temporal(_) | ResultValue::Point(_) | ResultValue::Series(_) => {
                 packstream::encode(out, &self.result(v))
             }
         }
