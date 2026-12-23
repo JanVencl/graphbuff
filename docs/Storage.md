@@ -41,7 +41,9 @@ checkpoint (`db.checkpoint()`, or automatically once the log
 passes `checkpoint_after_bytes`) writes a snapshot by temp-file + rename and empties the
 log. On open, the snapshot is loaded and the log replayed. A torn last record from a crash
 is cut off, and records already covered by the snapshot are skipped. A `LOCK` file keeps a
-second process from opening the same directory. If a log write fails and cannot be undone,
+second process from opening the same directory. Stores written before the log had a record for
+points added to a series (format 9) are opened and get a new log, in format 10, at once; from then
+on, older versions refuse them. If a log write fails and cannot be undone,
 the store refuses further writes until it is reopened.
 
 **Persistent storage** (`crates/core/src/persistent.rs`) keeps the graph in paged files:
@@ -52,9 +54,11 @@ the store refuses further writes until it is reopened.
 <dir>/rels.db    fixed 64-byte relationship records: type, endpoints, prev/next in both
                  endpoints' lists (doubly linked, creation order), blob pointer
 <dir>/blobs.db   labels and properties, in chains of 128-byte blocks with a free list
-<dir>/index.db   B+tree pages: the label index and every property index
+<dir>/index.db   B+tree pages: the label index, every property index, and the page lists of
+                 series with many pages
 <dir>/groups.db  fixed 64-byte relationship groups of dense nodes: type, next group,
                  heads/tails of that type's two lists, degrees, self-loop count
+<dir>/series.db  the points of long time series, in pages of their own, with a free list
 <dir>/meta       id counters, counts, token tables, free lists, index roots (+ CRC)
 <dir>/graph.wal  redo log
 ```
@@ -97,6 +101,14 @@ and distinct-value counts (format v4), which the planner's estimates use. Stores
 before format v4 (unsorted keys, or no counts) rebuild their indexes once when opened, in
 a single transaction.
 
+Stores of version 0.7.1 (format 12) are converted when they are opened: their log is applied, and
+`meta` replaced by one in format 13, in one step. A crash before that step leaves the old store, one
+after it the new one. Long time series stay where they are,
+with the properties of their node or relationship, until these are next written, and then move to
+`series.db`. From the first opening on, older versions refuse the store (their message says that an
+*older* version wrote it), and there is no way back but a backup made before. Stores of other formats
+are refused.
+
 ## Time series
 
 Both durable modes store a series property in the same compressed form, in chunks of at
@@ -113,5 +125,37 @@ Reading back gives the same bits, NaN payloads and `-0.0` included. Series that 
 development build stored uncompressed are still read, and are written compressed when
 their node or relationship is next written.
 
-A series is one value: a change to it writes all of it to the log, and persistent storage reads all of it
-for any part. For how much that is, see [Size and speed](TimeSeries.md#size-and-speed).
+**Persistent storage** keeps a series of up to 4 KB (compressed) with the other properties of its node or
+relationship. A longer one goes to pages of its own in `series.db`, and the properties hold only its
+columns, zone, number of points, first time, and where its pages are:
+
+* **Other properties** of the node are read without the points.
+* **Its pages** are full except for the last, and each has a checksum and its first and last time in a
+  list. With more than nine pages, the list becomes a B+tree in `index.db`.
+* **Space** of a series that is replaced, removed or deleted with its node is used again by later ones.
+  Queries that still run on an older snapshot keep reading it.
+* **More than 256 columns:** such a series stays with the other properties, whatever its length.
+
+In Cypher, a series is one value: a change to it writes all of it to the log, and persistent storage reads
+all of it for any part. For how much that is, see [Size and speed](TimeSeries.md#size-and-speed).
+
+**From Rust,** two methods of `GraphStore` do with less:
+
+* **`append_series`** adds points to the series in a property. Points later than the last one share all
+  full chunks with the series before. Late points and points at times that the series has already are
+  put in their place, and a new value replaces the old one.
+* **`series_range`** gives the points between two times. Persistent storage reads only the pages that
+  have some of them.
+
+| Two columns, no wait for the disk | 1,000 points | 100,000 | 1,000,000 |
+|---|---:|---:|---:|
+| Add 1 point, hybrid: time (log) | 0.01 ms (120 B) | 0.01 ms (120 B) | 0.03 ms (120 B) |
+| Add 100 points, hybrid | 0.02 ms (650 B) | 0.03 ms (650 B) | 0.05 ms (670 B) |
+| Add 1 point, persistent | 0.13 ms (8 KB) | 0.1 ms (17 KB) | 0.2 ms (17 KB) |
+| Add 100 points, persistent | 0.1 ms (17 KB) | 0.13 ms (17 KB) | 0.1 ms (17 KB) |
+| Read 100 points from the middle, persistent | 0.03 ms | 0.06 ms | 0.07 ms |
+
+An append in hybrid storage logs the new points only. In persistent storage it changes the last page
+of the series and the page with the properties of its node, now and then also a new page and its entry
+in the list. The log has whole pages of 8 KB. Late points change the pages that they fall into, and
+points with a new column all pages. Measured with [`tsbench`](TimeSeries.md#size-and-speed).

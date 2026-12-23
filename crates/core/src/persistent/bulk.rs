@@ -86,10 +86,15 @@ impl BulkLoader {
     }
 
     /// Adds a node; ids are given out in order from 0.
-    pub fn create_node(&mut self, labels: &[String], props: BTreeMap<String, Value>) -> Result<NodeId> {
+    pub fn create_node(
+        &mut self,
+        labels: &[String],
+        props: BTreeMap<String, Value>,
+    ) -> Result<NodeId> {
         let mut pending = std::mem::take(&mut self.labels);
         let created = self.direct(|t| {
-            let props = t.intern_props(props)?;
+            let mut props = t.intern_props(props)?;
+            t.move_out(&mut props)?;
             let mut tokens: Vec<Token> = Vec::with_capacity(labels.len());
             for l in labels {
                 let tok = t.m.intern_label(l);

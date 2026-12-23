@@ -33,7 +33,10 @@ const HEADER: usize = 11;
 /// More in a page's count is corruption.
 const MAX_ENTRIES: usize = (PAGE_SIZE - HEADER) / 2;
 
-/// Page allocator of the index file. Page 0 is never used, so `0` means "no page".
+/// No tree is as deep, with at least two children per node.
+const MAX_DEPTH: usize = 64;
+
+/// Page allocator of the index file, or of the file of the series. Page 0 is never used, so `0` means "no page".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PageAlloc {
     pub next: u64,
@@ -308,9 +311,24 @@ fn write(p: &mut Pager, page: u64, n: &Node) -> Result<()> {
 }
 
 fn alloc(p: &mut Pager, a: &mut PageAlloc) -> Result<u64> {
+    alloc_in(INDEX_FILE, p, a)
+}
+
+fn release(p: &mut Pager, a: &mut PageAlloc, page: u64) -> Result<()> {
+    release_in(INDEX_FILE, p, a, page)
+}
+
+/// A page of `file` that is not in use, by its allocator `a`.
+pub(crate) fn alloc_in(file: u8, p: &mut Pager, a: &mut PageAlloc) -> Result<u64> {
     if a.free != 0 {
         let page = a.free;
-        a.free = p.read(pk(page), |b| u64::from_le_bytes(b[0..8].try_into().unwrap()))?;
+        let next = free_next_in(file, p, page)?;
+        if next >= a.next {
+            return Err(Error::Storage(format!(
+                "persistent store is corrupt: free page {page} of file {file} links to page {next}"
+            )));
+        }
+        a.free = next;
         Ok(page)
     } else {
         let page = a.next;
@@ -319,8 +337,9 @@ fn alloc(p: &mut Pager, a: &mut PageAlloc) -> Result<u64> {
     }
 }
 
-fn release(p: &mut Pager, a: &mut PageAlloc, page: u64) -> Result<()> {
-    let b = p.write(pk(page))?;
+/// Gives `page` of `file` back to its allocator `a`.
+pub(crate) fn release_in(file: u8, p: &mut Pager, a: &mut PageAlloc, page: u64) -> Result<()> {
+    let b = p.write(PageKey { file, page })?;
     b.fill(0);
     b[0..8].copy_from_slice(&a.free.to_le_bytes());
     a.free = page;
@@ -851,15 +870,24 @@ pub(crate) fn view(p: &mut impl PageRead, page: u64) -> Result<PageView> {
     })
 }
 
-/// The next page on the free list after free page `page`.
-pub(crate) fn free_next(p: &mut impl PageRead, page: u64) -> Result<u64> {
-    p.read(pk(page), |b| u64::from_le_bytes(b[0..8].try_into().unwrap()))
+/// The next page on the free list of `file` after free page `page`.
+pub(crate) fn free_next_in(file: u8, p: &mut impl PageRead, page: u64) -> Result<u64> {
+    p.read(PageKey { file, page }, |b| {
+        u64::from_le_bytes(b[0..8].try_into().unwrap())
+    })
 }
 
 /// Releases every page of the tree.
 pub(crate) fn destroy(p: &mut Pager, a: &mut PageAlloc, root: u64) -> Result<()> {
     if root == 0 {
         return Ok(());
+    }
+    destroy_below(p, a, root, 0)
+}
+
+fn destroy_below(p: &mut Pager, a: &mut PageAlloc, root: u64, depth: usize) -> Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(corrupt(root, "the tree has a cycle"));
     }
     let children: Vec<u64> = read_node(p, root, |n| {
         if n.leaf {
@@ -869,7 +897,7 @@ pub(crate) fn destroy(p: &mut Pager, a: &mut PageAlloc, root: u64) -> Result<()>
         }
     })?;
     for c in children {
-        destroy(p, a, c)?;
+        destroy_below(p, a, c, depth + 1)?;
     }
     release(p, a, root)
 }
@@ -1105,7 +1133,7 @@ mod tests {
         let mut page = a.free;
         while page != 0 {
             free.push(page);
-            page = free_next(&mut p, page).unwrap();
+            page = free_next_in(INDEX_FILE, &mut p, page).unwrap();
         }
         free.sort_unstable();
         let mut used = pages;

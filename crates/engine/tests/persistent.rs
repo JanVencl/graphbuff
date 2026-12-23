@@ -172,7 +172,21 @@ fn value_pool() -> Vec<Value> {
         Value::string("z".repeat(1000)),
         Value::list(vec![Value::Int(1), Value::Int(2)]),
         Value::Bool(true),
+        // One in the record of its node or relationship, two in pages of their own.
+        noise(50),
+        noise(800),
+        noise(2_500),
     ]
+}
+
+/// A series that hardly compresses.
+fn noise(points: i64) -> Value {
+    let mut rng = Rng(points as u64);
+    let mut b = graphbuff::SeriesBuilder::new(["v"]).unwrap();
+    for t in 0..points {
+        b.push(t, &[rng.below(1 << 50) as f64 / 3.0]).unwrap();
+    }
+    b.finish().unwrap().into()
 }
 
 fn random_props(rng: &mut Rng, pool: &[Value]) -> BTreeMap<String, Value> {
@@ -183,6 +197,26 @@ fn random_props(rng: &mut Rng, pool: &[Value]) -> BTreeMap<String, Value> {
         }
     }
     props
+}
+
+/// Properties as text, with a hash of the points of series: how these are cut into chunks may
+/// differ.
+fn shown(props: &BTreeMap<String, Value>) -> Vec<String> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let hash = |s: &graphbuff::Series| {
+        let mut hash = DefaultHasher::new();
+        for p in s.points() {
+            (p.time(), p.values().map(f64::to_bits).collect::<Vec<_>>()).hash(&mut hash);
+        }
+        hash.finish()
+    };
+    props
+        .iter()
+        .map(|(k, v)| match v {
+            Value::Series(s) => format!("{k}: {} points, {:x}", s.len(), hash(s)),
+            v => format!("{k}: {v:?}"),
+        })
+        .collect()
 }
 
 /// A canonical dump of everything observable through the store API. Orders that the two
@@ -226,7 +260,7 @@ fn try_dump(g: &dyn GraphStore, pool: &[Value]) -> graphbuff::Result<String> {
             }
         }
         let props = g.node_properties(n)?;
-        writeln!(s, "n{n} {labels:?} {props:?} {exp:?}").unwrap();
+        writeln!(s, "n{n} {labels:?} {:?} {exp:?}", shown(&props)).unwrap();
         for k in KEYS {
             assert_eq!(g.node_property(n, k)?, props.get(*k).cloned());
         }
@@ -242,7 +276,7 @@ fn try_dump(g: &dyn GraphStore, pool: &[Value]) -> graphbuff::Result<String> {
             "r{r} {:?} {:?} {:?}",
             g.relationship_type(r)?,
             g.relationship_endpoints(r)?,
-            g.relationship_properties(r)?
+            shown(&g.relationship_properties(r)?)
         )
         .unwrap();
         for k in KEYS {
@@ -264,11 +298,12 @@ fn try_dump(g: &dyn GraphStore, pool: &[Value]) -> graphbuff::Result<String> {
     }
     for ix in g.indexes() {
         let stats = g.index_stats(&ix.label, &ix.properties[0]).expect("the index exists");
-        // Entries are the labelled nodes with the property; check, then dump the counts.
+        // Entries are the labelled nodes with the property, but for series; check, then dump the counts.
         let mut entries = 0;
         let mut values: Vec<Value> = Vec::new();
         for n in g.nodes_with_label(&ix.label) {
-            if let Some(v) = g.node_property(n?, &ix.properties[0])? {
+            let v = g.node_property(n?, &ix.properties[0])?;
+            if let Some(v) = v.filter(|v| !matches!(v, Value::Series(_))) {
                 entries += 1;
                 let v = match v {
                     Value::Float(f) if f.fract() == 0.0 => Value::Int(f as i64),

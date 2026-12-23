@@ -36,7 +36,7 @@ the same notes.
     summaries, and in the tables of `graphbuff-cli` all are; its `plain`, `csv` and `json` output keeps every
     point. See [MCP](docs/MCP.md) and [Command-line client](docs/CLI.md).
   - They are stored compressed: one-minute prices with two decimals (open, high, low, close, volume)
-    take about 9 bytes per point instead of 48. Adding a point writes the whole series anew.
+    take about 9 bytes per point instead of 48. In Cypher, adding a point writes the whole series anew.
     Series stored uncompressed by earlier development builds are still read. See
     [Storage modes](docs/Storage.md#time-series).
   - A query's timeout, cancelling and memory limit hold during every long step on them, from sorting
@@ -44,6 +44,21 @@ the same notes.
   - In Rust: `Value::Series` and `ResultValue::Series` hold a `Series`, made with `SeriesBuilder` point by
     point or from whole columns, and passed as a parameter. `Series` has methods for what the
     functions do, such as `filter`, `merge`, `resample` and `rolling`.
+- **Long time series in persistent storage** (over 4 KB compressed) are kept in a file of their own,
+  `series.db`. Reading another property of the node no longer reads them. `check` finds damaged pages
+  and names the node or relationship and the property.
+- **For Rust programs,** with a cost that does not grow with the series (see
+  [Storage modes](docs/Storage.md#time-series)):
+  - `GraphStore::append_series` adds points to a series in a property. Hybrid storage logs the new
+    points only, and persistent storage changes a few pages.
+  - `GraphStore::series_range` gives the points between two times. Persistent storage reads only the
+    pages that have some of them.
+- **Upgrading hybrid and persistent databases:** both have a new format, 10 and 13. Databases of version
+  0.7.1 (formats 9 and 12) are converted when they are opened, safely against a crash. There is no
+  way back: older versions refuse the converted files (their message
+  says that an *older* version wrote them). Make a backup first if you may want to return.
+- Persistent storage writes only the changed parts of a long property to the log, such as the end of a
+  text that got longer.
 - `tsbench` (example) compares prices kept as a series, as lists and as JSON text: time to write,
   extend and read them, and size on disk. See
   [Size and speed](docs/TimeSeries.md#size-and-speed).

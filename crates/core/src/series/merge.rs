@@ -202,7 +202,7 @@ pub(super) fn points_before(times: &[i64], time: i64) -> usize {
 }
 
 /// Collects points in time order into chunks.
-pub(super) struct Points {
+pub(crate) struct Points {
     chunks: Vec<Arc<Chunk>>,
     /// Points that do not fill a chunk yet.
     times: Vec<i64>,
@@ -230,13 +230,18 @@ impl Points {
 
     /// Adds the points `range` of `chunk`. Its first columns go to the places `columns`, the
     /// others are gaps.
-    pub fn run(&mut self, chunk: &Arc<Chunk>, mut range: Range<usize>, columns: &[usize]) {
+    pub fn run(&mut self, chunk: &Arc<Chunk>, range: Range<usize>, columns: &[usize]) {
         // Short chunks are copied, so that many of them do not stay as many.
         if range.len() == chunk.len() && chunk.len() >= CHUNK_POINTS / 2 {
             self.flush();
             self.chunks.push(self.whole(chunk, columns));
             return;
         }
+        self.copy(chunk, range, columns);
+    }
+
+    /// [`Self::run`], which copies the points in any case, so that chunks become full.
+    pub fn copy(&mut self, chunk: &Chunk, mut range: Range<usize>, columns: &[usize]) {
         while !range.is_empty() {
             let len = range.len().min(CHUNK_POINTS - self.times.len());
             let part = range.start..range.start + len;

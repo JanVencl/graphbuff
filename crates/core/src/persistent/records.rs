@@ -189,7 +189,7 @@ pub(super) fn add_degree(d: &mut u32, delta: i32) -> Result<()> {
     Ok(())
 }
 
-pub(super) type Props = BTreeMap<Token, Value>;
+pub(super) type Props = BTreeMap<Token, Stored>;
 
 /// The contents of a node's blob.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -202,7 +202,7 @@ pub(super) fn encode_props(e: &mut Encoder, props: &Props) -> Result<()> {
     e.len(props.len());
     for (k, v) in props {
         e.u32(*k);
-        e.checked_value(v)?;
+        v.encode(e)?;
     }
     Ok(())
 }
@@ -249,21 +249,21 @@ pub(super) fn decode_props(d: &mut Decoder, keys: &Interner) -> Result<Props> {
     let mut props = Props::new();
     for _ in 0..n {
         let k = decode_token(d, keys)?;
-        props.insert(k, d.value()?);
+        props.insert(k, Stored::decode(d)?);
     }
     Ok(props)
 }
 
 /// Property `key` of encoded properties (the last, should it repeat), decoding only that
-/// value. The others are read past ([`Decoder::skip_value`]).
-pub(super) fn decode_prop(d: &mut Decoder, keys: &Interner, key: Token) -> Result<Option<Value>> {
+/// value. The others are read past ([`Stored::skip`]).
+pub(super) fn decode_prop(d: &mut Decoder, keys: &Interner, key: Token) -> Result<Option<Stored>> {
     let n = d.len(5)?;
     let mut found = None;
     for _ in 0..n {
         if decode_token(d, keys)? == key {
-            found = Some(d.value()?);
+            found = Some(Stored::decode(d)?);
         } else {
-            d.skip_value()?;
+            Stored::skip(d)?;
         }
     }
     Ok(found)
@@ -415,7 +415,7 @@ pub(super) fn index_value_key(values: &[&Value]) -> (Vec<u8>, bool) {
 pub(super) fn ix_entry(ix: &IndexMeta, props: &Props, id: u64) -> Option<Vec<u8>> {
     let mut values = Vec::with_capacity(ix.keys.len());
     for k in &ix.keys {
-        values.push(props.get(k).filter(|v| is_indexed(v))?);
+        values.push(props.get(k)?.value().filter(|v| is_indexed(v))?);
     }
     let (mut k, _) = index_value_key(&values);
     k.extend_from_slice(&id.to_be_bytes());

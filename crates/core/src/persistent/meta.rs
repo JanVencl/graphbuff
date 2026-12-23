@@ -15,6 +15,14 @@ pub(super) struct IndexMeta {
     pub(super) distinct: u64,
 }
 
+/// The format of a store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Version {
+    /// Without `series.db`.
+    V12,
+    V13,
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub(super) struct Meta {
     /// Sequence number of the last committed transaction.
@@ -39,6 +47,8 @@ pub(super) struct Meta {
     pub(super) indexes: Vec<IndexMeta>,
     /// Record allocator of `groups.db`.
     pub(super) groups: PageAlloc,
+    /// Page allocator of `series.db`.
+    pub(super) series: PageAlloc,
     /// Key layout of the property indexes (always [`INDEX_FORMAT`]).
     pub(super) index_format: u8,
     /// Constraint definitions.
@@ -93,10 +103,12 @@ impl Meta {
         IndexDef::encode_fulltext_list(&self.engine_indexes, e);
         IndexDef::encode_point_list(&self.engine_indexes, e);
         IndexDef::encode_tagged_list(&self.engine_indexes, e);
+        e.u64(self.series.next);
+        e.u64(self.series.free);
     }
 
     /// Decodes metadata written by [`encode`](Self::encode).
-    pub(super) fn decode(d: &mut Decoder) -> Result<Meta> {
+    pub(super) fn decode(d: &mut Decoder, version: Version) -> Result<Meta> {
         let mut m = Meta {
             seq: d.u64()?,
             next_node: d.u64()?,
@@ -163,6 +175,13 @@ impl Meta {
         m.engine_indexes.extend(IndexDef::decode_fulltext_list(d)?);
         m.engine_indexes.extend(IndexDef::decode_point_list(d)?);
         m.engine_indexes.extend(IndexDef::decode_tagged_list(d)?);
+        if version == Version::V13 {
+            m.series.next = d.u64()?;
+            m.series.free = d.u64()?;
+            if m.series.next == 0 || m.series.free >= m.series.next {
+                return Err(d.corrupt("series page allocator out of range"));
+            }
+        }
         Ok(m)
     }
 
@@ -198,33 +217,43 @@ impl Meta {
     }
 }
 
-pub(super) fn load_meta(path: &Path) -> Result<Meta> {
+/// The metadata at `path`, and whether it is in the current format. New if there is none.
+pub(super) fn load_meta(path: &Path) -> Result<(Meta, bool)> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Meta {
+            let new = Meta {
                 index_format: INDEX_FORMAT,
                 ..Meta::default()
-            });
+            };
+            return Ok((new, true));
         }
         Err(e) => return Err(io(path, "reading")(e)),
     };
     let what = path.display().to_string();
-    match bytes.get(..8) {
-        Some(m) if bytes.len() >= 8 + 4 && m == META_MAGIC => {}
-        Some(m) if m.starts_with(b"GBMETA") => return Err(older_format(&what)),
-        _ => return Err(Error::Storage(format!("{what} is not a graphbuff metadata file"))),
-    }
+    let version = match bytes.get(..8) {
+        Some(m) if bytes.len() >= 8 + 4 && m == META_MAGIC => Version::V13,
+        Some(m) if bytes.len() >= 8 + 4 && m == META_MAGIC_12 => Version::V12,
+        m => {
+            return Err(other_format(
+                m.unwrap_or_default(),
+                b"GBMETA",
+                b"13",
+                path,
+                "metadata file",
+            ));
+        }
+    };
     let (body, tail) = bytes.split_at(bytes.len() - 4);
     if crc32(body) != u32::from_le_bytes(tail.try_into().unwrap()) {
         return Err(Error::Storage(format!("{what} is corrupt: checksum mismatch")));
     }
     let mut d = Decoder::new(&body[8..], &what);
-    let m = Meta::decode(&mut d)?;
+    let m = Meta::decode(&mut d, version)?;
     if !d.is_empty() {
         return Err(d.corrupt("trailing data"));
     }
-    Ok(m)
+    Ok((m, version == Version::V13))
 }
 
 pub(super) fn write_meta(dir: &Path, meta: &Meta) -> Result<()> {
@@ -247,10 +276,15 @@ pub(super) fn write_meta(dir: &Path, meta: &Meta) -> Result<()> {
 /// Re-applies the log records newer than `meta` to the data files. Stops at the first
 /// torn or corrupt record.
 pub(super) fn replay(bytes: &[u8], pager: &mut Pager, meta: &mut Meta) -> Result<()> {
+    let version = if bytes.starts_with(WAL_MAGIC_12) {
+        Version::V12
+    } else {
+        Version::V13
+    };
     for (pos, payload) in Records::new(bytes, WAL_MAGIC.len()) {
         let what = format!("redo log record at byte {pos}");
         let mut d = Decoder::new(payload, &what);
-        let m = Meta::decode(&mut d)?;
+        let m = Meta::decode(&mut d, version)?;
         if m.seq > meta.seq {
             if m.seq != meta.seq + 1 {
                 return Err(Error::Storage(format!(

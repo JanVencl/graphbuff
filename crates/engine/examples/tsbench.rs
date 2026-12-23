@@ -19,6 +19,10 @@
 //!   parses it to read. Points are added in Cypher, at the end of the text, without parsing.
 //! * **fromJson:** the same text, read in Cypher with `ts.fromJson`.
 //!
+//! A second table has the series again, written and read from Rust with the methods of
+//! `GraphStore`, without Cypher. Only `append_series` and `series_range` add points and read a
+//! part without the rest of a stored series.
+//!
 //! Each time is the median, from the data in the program to the commit, or from the query to
 //! the answer in the program. There is no network: a server also has to send the texts and
 //! lists that a client reads whole. All answers are checked.
@@ -27,11 +31,12 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use graphbuff::{
-    BoxedStore, Database, HybridOptions, PersistentOptions, ResultValue, StorageMode, SyncPolicy,
-    Value,
+    BoxedStore, Database, Entity, HybridOptions, NodeId, PersistentOptions, ResultValue, Series,
+    SeriesBuilder, StorageMode, SyncPolicy, Value, open_store,
 };
 
 const MINUTE: i64 = 60_000;
@@ -212,6 +217,29 @@ fn range(points: usize) -> (i64, i64) {
     (from, from + RANGE as i64 * MINUTE)
 }
 
+/// The directory for a store, not there yet.
+fn new_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("graphbuff-tsbench-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn mode(store: &str, dir: &Path, sync: SyncPolicy) -> StorageMode {
+    match store {
+        "memory" => StorageMode::InMemory,
+        "hybrid" => StorageMode::Hybrid(
+            HybridOptions::new(dir)
+                .sync(sync)
+                .checkpoint_after_bytes(NO_CHECKPOINT),
+        ),
+        _ => StorageMode::Persistent(
+            PersistentOptions::new(dir)
+                .sync(sync)
+                .checkpoint_after_bytes(NO_CHECKPOINT),
+        ),
+    }
+}
+
 /// A database with one node, and its directory if it has one.
 struct Kit {
     db: Database<BoxedStore>,
@@ -220,22 +248,8 @@ struct Kit {
 
 impl Kit {
     fn open(store: &str, sync: SyncPolicy) -> Kit {
-        let dir = std::env::temp_dir().join(format!("graphbuff-tsbench-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mode = match store {
-            "memory" => StorageMode::InMemory,
-            "hybrid" => StorageMode::Hybrid(
-                HybridOptions::new(&dir)
-                    .sync(sync)
-                    .checkpoint_after_bytes(NO_CHECKPOINT),
-            ),
-            _ => StorageMode::Persistent(
-                PersistentOptions::new(&dir)
-                    .sync(sync)
-                    .checkpoint_after_bytes(NO_CHECKPOINT),
-            ),
-        };
-        let db = Database::open(mode).unwrap();
+        let dir = new_dir();
+        let db = Database::open(mode(store, &dir, sync)).unwrap();
         db.execute("CREATE (:P {symbol: 'ACME'})").unwrap();
         Kit {
             db,
@@ -300,6 +314,19 @@ impl Kit {
             Kept::Json => Answer::Computed(read.of(&parse(rows.remove(0).remove(0)))),
             Kept::Series | Kept::FromJson => Answer::Series(rows.remove(0).remove(0)),
         }
+    }
+
+    /// Reads all points, as they are kept, or only the symbol of the node.
+    fn read_property(&self, kept: Kept, all: bool) {
+        let what = match kept {
+            _ if !all => "p.symbol",
+            Kept::Series => "p.s",
+            Kept::Lists => "p.t, p.c, p.v",
+            Kept::Json => "p.j",
+            Kept::FromJson => "ts.fromJson(p.j, {time: 't', unit: 'ms'})",
+        };
+        let rows = self.run(&format!("MATCH (p:P) RETURN {what}"), &BTreeMap::new());
+        assert_eq!(rows.len(), 1);
     }
 
     /// The bytes in the log, or in all files after a checkpoint.
@@ -387,13 +414,15 @@ fn median(reps: usize, mut step: impl FnMut(usize)) -> f64 {
 /// What was measured of one way to keep the points, in the order of [`STEPS`].
 type Column = Vec<Option<f64>>;
 
-const STEPS: [&str; 10] = [
+const STEPS: [&str; 12] = [
     "write all, ms",
     "add 1 point, ms",
     "add 100 points, ms",
     "read 100 points, ms",
     "days, ms",
     "rolling average, ms",
+    "read all, ms",
+    "read the symbol, ms",
     "files, bytes per point",
     "log to write all, bytes per point",
     "log to add 1 point, bytes",
@@ -433,6 +462,10 @@ fn measure(store: &str, sync: SyncPolicy, kept: Kept, n: usize, reps: usize) -> 
         );
     }
 
+    for all in [true, false] {
+        reads.push(Some(median(reps, |_| kit.read_property(kept, all))));
+    }
+
     let mut have = n;
     let mut add = |points: usize| {
         log(1);
@@ -465,6 +498,91 @@ fn measure(store: &str, sync: SyncPolicy, kept: Kept, n: usize, reps: usize) -> 
     .concat()
 }
 
+const API_STEPS: [&str; 10] = [
+    "write all, ms",
+    "add 1 point, ms",
+    "add 100 points, ms",
+    "read 100 points, ms",
+    "read all, ms",
+    "read the symbol, ms",
+    "log to add 1 point, bytes",
+    "log to add 100 points, bytes",
+    "pages changed by 1 point",
+    "pages changed by 100 points",
+];
+
+/// Measures `n` points in a series without Cypher, in the order of [`API_STEPS`].
+fn measure_api(store: &str, sync: SyncPolicy, n: usize, reps: usize) -> Column {
+    /// A page and its number in the log of a persistent store.
+    const LOGGED_PAGE: u64 = 8192 + 9;
+    let all = prices(n + 200 * (RANGE + 1));
+    let series = |points: &[Point]| {
+        let mut b = SeriesBuilder::new(["c", "v"]).unwrap();
+        for p in points {
+            b.push(p.time * 1_000_000, &[p.close, p.volume]).unwrap();
+        }
+        Arc::new(b.finish().unwrap())
+    };
+    let dir = new_dir();
+    let mut g: BoxedStore = open_store(&mode(store, &dir, sync)).unwrap();
+    let symbol = BTreeMap::from([("symbol".to_string(), Value::from("ACME"))]);
+    let node: NodeId = g.create_node(&["P".to_string()], symbol).unwrap();
+    let entity = Entity::Node(node);
+    let log = || (store != "memory").then(|| size(&dir.join("graph.wal")));
+
+    let whole: Arc<Series> = series(&all[..n]);
+    let write = median(reps, |_| {
+        let value = Value::Series(whole.clone());
+        g.set_node_property(node, "s", value).unwrap()
+    });
+    let (from, to) = range(n);
+    let (from, to) = (Some(from * 1_000_000), Some(to * 1_000_000));
+    let part = median(reps, |_| {
+        let part = g.series_range(entity, "s", from, to).unwrap().unwrap();
+        assert_eq!(part.len(), RANGE);
+    });
+    let read = median(reps, |_| {
+        let got = g.node_property(node, "s").unwrap().unwrap();
+        assert!(matches!(got, Value::Series(s) if s.len() == n));
+    });
+    let other = median(reps, |_| {
+        assert!(g.node_property(node, "symbol").unwrap().is_some());
+    });
+
+    let mut have = n;
+    let mut add = |points: usize| {
+        let (mut logged, mut pages) = (Vec::new(), Vec::new());
+        let time = median(reps.min(100), |_| {
+            let new = series(&all[have..have + points]);
+            have += points;
+            let before = log();
+            g.append_series(entity, "s", &new).unwrap();
+            let bytes = log().zip(before).map(|(after, before)| after - before);
+            logged.extend(bytes);
+            pages.extend(bytes.map(|b| b / LOGGED_PAGE));
+        });
+        let median = |mut v: Vec<u64>| {
+            v.sort_unstable();
+            v.get(v.len() / 2).map(|&b| b as f64)
+        };
+        (
+            time,
+            median(logged),
+            median(pages).filter(|_| store == "persistent"),
+        )
+    };
+    let (one, log_one, pages_one) = add(1);
+    let (batch, log_batch, pages_batch) = add(RANGE);
+    assert_eq!(
+        g.node_property(node, "s").unwrap(),
+        Some(Value::Series(series(&all[..have])))
+    );
+    drop(g);
+    let _ = std::fs::remove_dir_all(&dir);
+    let times = [write, one, batch, part, read, other].map(Some);
+    [&times[..], &[log_one, log_batch, pages_one, pages_batch]].concat()
+}
+
 /// `v` with three digits that count, and commas between thousands.
 fn number(v: f64) -> String {
     let decimals = match v {
@@ -482,6 +600,23 @@ fn number(v: f64) -> String {
         .map(|d| std::str::from_utf8(d).unwrap())
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// Prints a row per step, without those that no column has.
+fn table(names: &[&str], steps: &[&str], columns: &[Column]) {
+    print!("{:<34}", "");
+    names.iter().for_each(|name| print!("{name:>12}"));
+    println!();
+    for (i, step) in steps.iter().enumerate() {
+        if columns.iter().all(|c| c[i].is_none()) {
+            continue;
+        }
+        print!("{step:<34}");
+        columns
+            .iter()
+            .for_each(|c| print!("{:>12}", c[i].map_or("-".into(), number)));
+        println!();
+    }
 }
 
 fn text_arg(name: &str) -> Option<String> {
@@ -527,19 +662,13 @@ fn main() {
         for &n in &lengths {
             println!("\n## {store}, {} points", number(n as f64));
             let columns = KEPT.map(|(kept, _)| measure(store, sync, kept, n, reps));
-            print!("{:<34}", "");
-            KEPT.iter().for_each(|(_, name)| print!("{name:>12}"));
+            table(&KEPT.map(|(_, name)| name), &STEPS, &columns);
             println!();
-            for (i, step) in STEPS.iter().enumerate() {
-                if columns.iter().all(|c| c[i].is_none()) {
-                    continue;
-                }
-                print!("{step:<34}");
-                columns
-                    .iter()
-                    .for_each(|c| print!("{:>12}", c[i].map_or("-".into(), number)));
-                println!();
-            }
+            table(
+                &["Rust API"],
+                &API_STEPS,
+                &[measure_api(store, sync, n, reps)],
+            );
         }
     }
 }

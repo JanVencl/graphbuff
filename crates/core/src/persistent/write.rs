@@ -344,11 +344,14 @@ impl Tx<'_> {
             self.free_block(b)?;
         }
         for (i, chunk) in chunks.iter().enumerate() {
+            let mut block = [0; BLOCK];
+            put64(&mut block, 0, ids.get(i + 1).copied().unwrap_or(0));
+            block[8..8 + chunk.len()].copy_from_slice(chunk);
             let (k, o) = locate(BLOBS, ids[i], BLOCK);
-            let page = self.p.write(k)?;
-            page[o..o + BLOCK].fill(0);
-            put64(page, o, ids.get(i + 1).copied().unwrap_or(0));
-            page[o + 8..o + 8 + chunk.len()].copy_from_slice(chunk);
+            // A page is logged only if something in it changes.
+            if i >= old_blocks.len() || self.p.read(k, |page| page[o..o + BLOCK] != block)? {
+                self.p.write(k)?[o..o + BLOCK].copy_from_slice(&block);
+            }
         }
         Ok(ids.first().copied().unwrap_or(0))
     }
@@ -395,8 +398,16 @@ impl Tx<'_> {
     }
 
     /// Moves node `id` from `old` to `new` contents: label index, label counts,
-    /// property indexes and blob. Writes the record (marking it live).
-    pub(super) fn update_node(&mut self, id: u64, rec: &mut NodeRec, old: &NodeData, new: &NodeData) -> Result<()> {
+    /// property indexes and blob. Writes the record (marking it live). Long series that
+    /// `new` holds as values go to pages of their own; those that it lacks must be freed.
+    pub(super) fn update_node(
+        &mut self,
+        id: u64,
+        rec: &mut NodeRec,
+        old: &NodeData,
+        mut new: NodeData,
+    ) -> Result<()> {
+        self.move_out(&mut new.props)?;
         for &l in &old.labels {
             if !new.labels.contains(&l) {
                 btree::remove(self.p, self.m.label_tree, &label_key(l, id))?;
@@ -416,11 +427,15 @@ impl Tx<'_> {
         }
         if !self.m.indexes.is_empty() {
             let before = self.index_entries(id, old);
-            let after = self.index_entries(id, new);
+            let after = self.index_entries(id, &new);
             self.swap_index_entries(&before, &after)?;
         }
-        rec.blob = self.write_blob(rec.blob, &encode_node(new)?)?;
-        self.write_node_rec(id, Some(rec))
+        let blob = self.write_blob(rec.blob, &encode_node(&new)?)?;
+        if blob == 0 || blob != rec.blob {
+            rec.blob = blob;
+            self.write_node_rec(id, Some(rec))?;
+        }
+        Ok(())
     }
 
     pub(super) fn intern_props(&mut self, props: BTreeMap<String, Value>) -> Result<Props> {
@@ -430,11 +445,15 @@ impl Tx<'_> {
         Ok(props
             .into_iter()
             .filter(|(_, v)| !v.is_null())
-            .map(|(k, v)| (self.m.keys.intern(&k), v))
+            .map(|(k, v)| (self.m.keys.intern(&k), Stored::Value(v)))
             .collect())
     }
 
-    pub(super) fn create_node(&mut self, labels: &[String], props: BTreeMap<String, Value>) -> Result<NodeId> {
+    pub(super) fn create_node(
+        &mut self,
+        labels: &[String],
+        props: BTreeMap<String, Value>,
+    ) -> Result<NodeId> {
         let props = self.intern_props(props)?;
         let mut tokens: Vec<Token> = Vec::with_capacity(labels.len());
         for l in labels {
@@ -450,7 +469,7 @@ impl Tx<'_> {
             labels: tokens,
             props,
         };
-        self.update_node(id, &mut NodeRec::default(), &NodeData::default(), &new)?;
+        self.update_node(id, &mut NodeRec::default(), &NodeData::default(), new)?;
         Ok(NodeId(id))
     }
 
@@ -476,7 +495,8 @@ impl Tx<'_> {
         }
         let mut rec = self.node(id.0)?;
         let data = self.rd().node_data(&rec)?;
-        self.update_node(id.0, &mut rec, &data, &NodeData::default())?;
+        self.free_series(data.props.values())?;
+        self.update_node(id.0, &mut rec, &data, NodeData::default())?;
         self.write_node_rec(id.0, None)?;
         self.m.node_count -= 1;
         Ok(true)
@@ -493,10 +513,12 @@ impl Tx<'_> {
         if value.is_null() {
             new.props.remove(&k);
         } else {
-            new.props.insert(k, value);
+            new.props.insert(k, Stored::Value(value));
         }
         if new != old {
-            self.update_node(id.0, &mut rec, &old, &new)?;
+            // Before the new value is written, which can use its pages.
+            self.free_series(old.props.get(&k))?;
+            self.update_node(id.0, &mut rec, &old, new)?;
         }
         Ok(())
     }
@@ -512,7 +534,7 @@ impl Tx<'_> {
         }
         let mut new = old.clone();
         new.labels.push(t);
-        self.update_node(id.0, &mut rec, &old, &new)?;
+        self.update_node(id.0, &mut rec, &old, new)?;
         Ok(true)
     }
 
@@ -529,7 +551,7 @@ impl Tx<'_> {
         }
         let mut new = old.clone();
         new.labels.retain(|l| *l != t);
-        self.update_node(id.0, &mut rec, &old, &new)?;
+        self.update_node(id.0, &mut rec, &old, new)?;
         Ok(true)
     }
 
@@ -548,7 +570,8 @@ impl Tx<'_> {
         if self.rd().node(end)?.is_none() {
             return Err(missing_node(end));
         }
-        let props = self.intern_props(props)?;
+        let mut props = self.intern_props(props)?;
+        self.move_out(&mut props)?;
         let t = self.m.intern_type(rel_type);
         let id = self.m.next_rel;
         self.m.next_rel += 1;
@@ -611,6 +634,10 @@ impl Tx<'_> {
         for o in owners {
             self.drop_group_if_empty(o)?;
         }
+        if self.m.series != PageAlloc::default() {
+            let props = self.rd().rel_props(&r)?;
+            self.free_series(props.values())?;
+        }
         if self.has_rel_index(r.rel_type) {
             let props = self.rd().rel_props(&r)?;
             let before = self.rel_index_entries(id.0, r.rel_type, &props);
@@ -626,7 +653,7 @@ impl Tx<'_> {
 
     pub(super) fn set_rel_prop(&mut self, id: RelId, key: &str, value: Value) -> Result<()> {
         check_storable(key, &value)?;
-        let Some(mut rec) = self.rd().rel(id)? else {
+        let Some(rec) = self.rd().rel(id)? else {
             return Err(missing_rel(id));
         };
         let k = self.m.keys.intern(key);
@@ -635,16 +662,36 @@ impl Tx<'_> {
         if value.is_null() {
             new.remove(&k);
         } else {
-            new.insert(k, value);
+            new.insert(k, Stored::Value(value));
         }
         if new != old {
-            if self.has_rel_index(rec.rel_type) {
-                let before = self.rel_index_entries(id.0, rec.rel_type, &old);
-                let after = self.rel_index_entries(id.0, rec.rel_type, &new);
-                self.swap_index_entries(&before, &after)?;
-            }
-            rec.blob = self.write_blob(rec.blob, &encode_rel_props(&new)?)?;
-            self.write_rel_rec(id.0, Some(&rec))?;
+            self.free_series(old.get(&k))?;
+        }
+        self.update_rel(id.0, rec, &old, new)
+    }
+
+    /// Moves relationship `id` from properties `old` to `new`, if they differ: property
+    /// indexes and blob. For long series see [`Self::update_node`].
+    pub(super) fn update_rel(
+        &mut self,
+        id: u64,
+        mut rec: RelRec,
+        old: &Props,
+        mut new: Props,
+    ) -> Result<()> {
+        if new == *old {
+            return Ok(());
+        }
+        self.move_out(&mut new)?;
+        if self.has_rel_index(rec.rel_type) {
+            let before = self.rel_index_entries(id, rec.rel_type, old);
+            let after = self.rel_index_entries(id, rec.rel_type, &new);
+            self.swap_index_entries(&before, &after)?;
+        }
+        let blob = self.write_blob(rec.blob, &encode_rel_props(&new)?)?;
+        if blob != rec.blob {
+            rec.blob = blob;
+            self.write_rel_rec(id, Some(&rec))?;
         }
         Ok(())
     }

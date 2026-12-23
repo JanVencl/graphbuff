@@ -51,7 +51,9 @@ pub(crate) const PAGE_SIZE: usize = 8192;
 /// The most pages one log record can hold: its length is a `u32`, and each page takes
 /// its image plus a 9-byte key. 1 MiB is left for the record's metadata header.
 pub(crate) const MAX_LOGGED_PAGES: usize = ((u32::MAX as usize) - (1 << 20)) / (PAGE_SIZE + 9);
-pub(crate) const WAL_MAGIC: &[u8; 8] = b"GBPWAL12";
+pub(crate) const WAL_MAGIC: &[u8; 8] = b"GBPWAL13";
+/// Version 12, which is only read.
+pub(crate) const WAL_MAGIC_12: &[u8; 8] = b"GBPWAL12";
 
 /// A page of one data file.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -230,8 +232,15 @@ impl Pager {
     /// the cache shared can make it (see [`Pager::load_read`]).
     pub fn read_disk(&self, key: PageKey) -> Result<Page> {
         let df = &self.files[key.file as usize];
+        let start = key.page.checked_mul(PAGE_SIZE as u64).ok_or_else(|| {
+            // From a damaged link.
+            Error::Storage(format!(
+                "page {} of {} cannot be",
+                key.page,
+                df.path.display()
+            ))
+        })?;
         let mut buf = vec![0u8; PAGE_SIZE].into_boxed_slice();
-        let start = key.page * PAGE_SIZE as u64;
         let mut filled = 0;
         while filled < PAGE_SIZE {
             match read_at(&df.file, &mut buf[filled..], start + filled as u64) {

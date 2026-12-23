@@ -11,8 +11,9 @@ use std::path::Path;
 use super::btree;
 use super::pager::{PAGE_SIZE, PageKey, PageRead};
 use super::{
-    FILE_NAMES, GROUP_REC, GROUPS, IndexMeta, NodeRec, PersistentSnapshot, Rd, WAL_FILE, WAL_MAGIC,
-    PageReader, get64, index_value_key, io, ix_entry, label_key, locate, write_meta,
+    Closed, FILE_NAMES, GROUP_REC, GROUPS, IndexMeta, LongSeries, NodeRec, PageReader,
+    PersistentSnapshot, Props, Rd, SERIES, Stored, WAL_FILE, WAL_MAGIC, get64, index_value_key, io,
+    ix_entry, label_key, locate, write_meta,
 };
 use crate::maintenance::{CheckReport, finish_backup, start_backup, write_synced};
 use crate::memory::{Token, index_key};
@@ -104,6 +105,9 @@ struct Checker<'a> {
     blocks: Vec<bool>,
     /// Group records reached so far.
     groups: Vec<bool>,
+    /// Pages of `index.db` and of `series.db` reached so far.
+    index_pages: Vec<bool>,
+    series_pages: Vec<bool>,
     /// How many outgoing / incoming lists each relationship was found on.
     on_out: Vec<u8>,
     on_in: Vec<u8>,
@@ -126,6 +130,8 @@ impl<'a> Checker<'a> {
             rep: CheckReport::default(),
             blocks: vec![false; m.blobs.next as usize],
             groups: vec![false; m.groups.next as usize],
+            index_pages: vec![false; m.index_pages.next as usize],
+            series_pages: vec![false; m.series.next as usize],
             on_out: vec![0; m.next_rel as usize],
             on_in: vec![0; m.next_rel as usize],
             label_counts: vec![0; m.label_counts.len()],
@@ -179,6 +185,52 @@ impl<'a> Checker<'a> {
         }
     }
 
+    // ---- long series ----
+
+    /// Checks the long series among the properties of `what`.
+    fn long_series(&mut self, what: &str, props: &Props) {
+        for (key, stored) in props {
+            if let Stored::Long(s) = stored {
+                let what = format!("{what}, property `{}`", self.s.meta.keys.name(*key));
+                self.series(&what, s);
+            }
+        }
+    }
+
+    /// Reads every page of a series, checking the use, order and contents of its pages.
+    fn series(&mut self, what: &str, s: &LongSeries) {
+        if let Closed::Tree(root) = s.closed
+            && self.tree(what, root).is_none()
+        {
+            return;
+        }
+        let pages = match self.read(|r| r.series_pages(s, None, None)) {
+            Ok(pages) => pages,
+            Err(e) => return self.rep.error(format!("{what}: {e}")),
+        };
+        let (mut points, mut whole) = (0, true);
+        for &page in &pages {
+            match self.series_pages.get_mut(page.page as usize) {
+                Some(used @ false) => *used = true,
+                Some(true) => self.rep.error(format!(
+                    "{what}: series page {} is also used elsewhere",
+                    page.page
+                )),
+                None => {} // Reading it is an error.
+            }
+            match self.read(|r| r.check_series_page(s, page)) {
+                Ok(n) => points += n,
+                Err(e) => {
+                    self.rep.error(format!("{what}: {e}"));
+                    whole = false;
+                }
+            }
+        }
+        if let Some(wrong) = s.check_totals(points, pages.first()).filter(|_| whole) {
+            self.rep.error(format!("{what}: {wrong}"));
+        }
+    }
+
     // ---- nodes and adjacency ----
 
     fn nodes(&mut self) {
@@ -216,6 +268,7 @@ impl<'a> Checker<'a> {
                             self.index_keys[i].push(k);
                         }
                     }
+                    self.long_series(&what, &nd.props);
                     self.constraint_node(id, &labels, &nd.props);
                 }
                 Err(e) => self.rep.error(format!("{what}: {e}")),
@@ -399,6 +452,7 @@ impl<'a> Checker<'a> {
             self.blob_blocks(rec.blob, &what);
             match self.read(|r| r.rel_props(&rec)) {
                 Ok(props) => {
+                    self.long_series(&what, &props);
                     for (i, ix) in m.indexes.iter().enumerate() {
                         if ix.def.entity == IndexEntity::Relationship
                             && ix.label == rec.rel_type
@@ -479,16 +533,18 @@ impl<'a> Checker<'a> {
             self.rep
                 .warning(format!("{lost} relationship groups are neither in use nor free"));
         }
+        // Pages of long series.
+        let mut pages = std::mem::take(&mut self.series_pages);
+        self.free_pages("series", SERIES, m.series.free, &mut pages);
     }
 
     // ---- indexes ----
 
     fn indexes(&mut self) {
         let m = &self.s.meta;
-        let mut pages = vec![false; m.index_pages.next as usize];
         let mut expected = std::mem::take(&mut self.label_keys);
         expected.sort_unstable();
-        if let Some(found) = self.tree("the label index", m.label_tree, &mut pages) {
+        if let Some(found) = self.tree("the label index", m.label_tree) {
             self.rep.index_entries += found.len() as u64;
             self.compare("the label index", &expected, &found);
         }
@@ -496,29 +552,34 @@ impl<'a> Checker<'a> {
             let what = format!("index `{}`", ix.def.name);
             let mut expected = std::mem::take(&mut self.index_keys[i]);
             expected.sort_unstable();
-            let Some(found) = self.tree(&what, ix.root, &mut pages) else { continue };
+            let Some(found) = self.tree(&what, ix.root) else { continue };
             self.rep.index_entries += found.len() as u64;
             self.compare(&what, &expected, &found);
             self.index_counts(&what, ix, &found);
         }
-        let mut p = m.index_pages.free;
+        let mut pages = std::mem::take(&mut self.index_pages);
+        self.free_pages("index", btree::INDEX_FILE, m.index_pages.free, &mut pages);
+    }
+
+    /// Walks the free list of a file from page `p`. `pages` tells which are in use.
+    fn free_pages(&mut self, kind: &str, file: u8, mut p: u64, pages: &mut [bool]) {
         while p != 0 {
             if p as usize >= pages.len() || pages[p as usize] {
-                self.rep.error(format!("free index page {p} is out of range, in use or on a cycle"));
+                self.rep.error(format!("free {kind} page {p} is out of range, in use or on a cycle"));
                 break;
             }
             pages[p as usize] = true;
-            match self.read(|r| btree::free_next(r.p, p)) {
+            match self.read(|r| btree::free_next_in(file, r.p, p)) {
                 Ok(next) => p = next,
                 Err(e) => {
-                    self.rep.error(format!("free index page {p}: {e}"));
+                    self.rep.error(format!("free {kind} page {p}: {e}"));
                     break;
                 }
             }
         }
         let lost = pages.iter().skip(1).filter(|&&u| !u).count();
         if lost > 0 {
-            self.rep.warning(format!("{lost} index pages are neither in use nor free"));
+            self.rep.warning(format!("{lost} {kind} pages are neither in use nor free"));
         }
     }
 
@@ -564,7 +625,7 @@ impl<'a> Checker<'a> {
 
     /// Walks a B+tree from `root`, checking page use, key order and leaf links. Returns
     /// its keys in order, or `None` if the tree is unreadable.
-    fn tree(&mut self, what: &str, root: u64, pages: &mut [bool]) -> Option<Vec<Vec<u8>>> {
+    fn tree(&mut self, what: &str, root: u64) -> Option<Vec<Vec<u8>>> {
         if root == 0 {
             return Some(Vec::new());
         }
@@ -574,15 +635,15 @@ impl<'a> Checker<'a> {
         // (page, depth, lower bound, upper bound), visited depth first, left to right.
         let mut stack: Vec<TreeStep> = vec![(root, 0, None, None)];
         while let Some((page, depth, low, high)) = stack.pop() {
-            if page == 0 || page as usize >= pages.len() {
+            if page == 0 || page as usize >= self.index_pages.len() {
                 self.rep.error(format!("{what}: page {page} is out of range"));
                 return None;
             }
-            if pages[page as usize] {
+            if self.index_pages[page as usize] {
                 self.rep.error(format!("{what}: page {page} is used twice"));
                 return None;
             }
-            pages[page as usize] = true;
+            self.index_pages[page as usize] = true;
             let v = match self.read(|r| btree::view(r.p, page)) {
                 Ok(v) => v,
                 Err(e) => {
@@ -630,14 +691,14 @@ impl<'a> Checker<'a> {
 
     // ---- constraints ----
 
-    fn constraint_node(&mut self, id: u64, labels: &[Token], props: &BTreeMap<Token, Value>) {
+    fn constraint_node(&mut self, id: u64, labels: &[Token], props: &Props) {
         let m = &self.s.meta;
         for (i, c) in m.constraints.iter().enumerate() {
             let (Some(label), keys) = &self.constraint_tokens[i] else { continue };
             if !labels.contains(label) {
                 continue;
             }
-            let values: Vec<Option<&Value>> = keys.iter().map(|k| k.and_then(|k| props.get(&k))).collect();
+            let values: Vec<Option<&Stored>> = keys.iter().map(|k| k.and_then(|k| props.get(&k))).collect();
             let complete = values.iter().all(Option::is_some);
             match c.kind {
                 ConstraintKind::NotNull | ConstraintKind::Key if !complete => {
@@ -649,7 +710,12 @@ impl<'a> Checker<'a> {
                 _ => {}
             }
             if c.kind != ConstraintKind::NotNull && complete {
-                let values: Vec<&Value> = values.into_iter().flatten().collect();
+                let values = values.into_iter().flatten().cloned();
+                let values = match self.read(|r| values.map(|v| r.load(v)).collect::<Result<Vec<Value>>>()) {
+                    Ok(values) => values,
+                    Err(_) => continue, // Reported by the check of the series.
+                };
+                let values: Vec<&Value> = values.iter().collect();
                 let (key, _) = index_value_key(&values);
                 let normal: Vec<Value> = values.iter().map(|v| index_key(v)).collect();
                 self.constraint_seen[i].entry(key).or_default().push((id, normal));

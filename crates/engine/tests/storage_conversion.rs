@@ -49,6 +49,7 @@ fn contents(s: &mut Session) -> Vec<String> {
     for q in [
         "MATCH (n) RETURN n.key, labels(n), properties(n) ORDER BY n.key",
         "MATCH (a)-[r]->(b) RETURN a.key, type(r), properties(r), b.key ORDER BY a.key, b.key, type(r)",
+        "MATCH (n {key: 6})-[r]->() RETURN ts.toJson(n.prices), ts.toJson(r.rate)",
         "SHOW INDEXES",
         "SHOW CONSTRAINTS",
         "MATCH (p:Person) WHERE p.name STARTS WITH 'A' RETURN p.key ORDER BY p.key",
@@ -72,6 +73,8 @@ fn fill(s: &mut Session) {
                 (c {key: 3, anon: true}),
                 (gone:Person {key: 99, name: 'Gone'}),
                 (d:`Odd Label` {key: 4, `odd key`: 'v'}),
+                (e {key: 6, prices: ts.create(range(1, 20000), [x IN range(1, 20000) | sqrt(x)], {unit: 's'})}),
+                (e)-[:SENT {rate: ts.create(range(1, 3000), [x IN range(1, 3000) | sqrt(x)], {unit: 's'})}]->(c),
                 (a)-[:KNOWS {since: 2001}]->(b), (b)-[:KNOWS {since: 1999}]->(a),
                 (a)-[:`HAS ODD`]->(c), (c)-[:SELF]->(c), (gone)-[:KNOWS]->(a)",
         // Ids with gaps: the copy gives them out anew.

@@ -19,11 +19,12 @@ use crate::value::canonical_float_bits;
 use crate::{Error, Result, Temporal, Tz};
 
 mod aggregate;
+pub(crate) mod append;
 mod changes;
 pub(crate) mod compress;
 mod gaps;
 mod join;
-mod merge;
+pub(crate) mod merge;
 mod resample;
 mod reshape;
 mod rolling;

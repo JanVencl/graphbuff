@@ -8,17 +8,23 @@
 //! <dir>/nodes.db   fixed 64-byte node records, at offset id * 64
 //! <dir>/rels.db    fixed 64-byte relationship records, at offset id * 64
 //! <dir>/blobs.db   128-byte blocks holding labels and properties, chained per entity
-//! <dir>/index.db   B+tree pages: the label index and the property indexes
+//! <dir>/index.db   B+tree pages: the label index, the property indexes, page lists of long series
 //! <dir>/groups.db  fixed 64-byte relationship group records of dense nodes, at id * 64
-//! <dir>/meta       "GBMETA12", metadata (see below), CRC-32
-//! <dir>/graph.wal  "GBPWAL12", then records: len u32 | crc u32 | metadata, page images
+//! <dir>/series.db  pages with the chunks of long series ([`series`])
+//! <dir>/meta       "GBMETA13", metadata (see below), CRC-32
+//! <dir>/graph.wal  "GBPWAL13", then records: len u32 | crc u32 | metadata, page images
 //! ```
 //!
 //! * The metadata is small and held in memory: id counters, entity counts, token tables
 //!   (labels, relationship types, property keys), per-label and per-type counts, free-space
 //!   lists, index definitions with their B+tree roots, constraint definitions.
-//! * Only format version 12 (`GBMETA12`, `GBPWAL12`) is read; older stores are rejected on
-//!   open.
+//! * Format version 13 (`GBMETA13`, `GBPWAL13`) is written. Version 12 had no `series.db`: long
+//!   series were in the blobs.
+//! * A store in version 12 becomes one in version 13 on open: its log is applied, `meta`
+//!   replaced, and the log emptied. Until `meta` is replaced, it stays a store in version 12,
+//!   and after that a log in version 12 holds nothing new. A long series moves to `series.db`
+//!   when its node or relationship is next written.
+//! * Stores in other versions are rejected on open.
 //!
 //! ## Records
 //!
@@ -68,6 +74,7 @@ mod pager;
 mod read;
 mod records;
 mod scan;
+mod series;
 #[cfg(test)]
 mod tests;
 mod write;
@@ -83,31 +90,46 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
 use btree::{MAX_KEY, PageAlloc};
-use pager::{DataFile, MAX_LOGGED_PAGES, PAGE_SIZE, PageKey, PageRead, Pager, WAL_MAGIC};
+use pager::{
+    DataFile, MAX_LOGGED_PAGES, PAGE_SIZE, PageKey, PageRead, Pager, WAL_MAGIC, WAL_MAGIC_12,
+};
 
 use crate::codec::{Decoder, Encoder, Records, crc32};
 use crate::hybrid::SyncPolicy;
-use crate::memory::{Interner, Token, check_storable, index_key, is_indexed, missing_node, missing_rel};
-use crate::store::{
-    Adjacency, ConstraintDef, Direction, Expansion, GraphStore, IndexDef, IndexEntity, IndexStats, Scan,
-    Snapshot, ValueRange,
+use crate::memory::{
+    Interner, Token, check_storable, index_key, is_indexed, missing_node, missing_rel,
 };
-use crate::{Error, NodeId, RelId, Result, Value};
+use crate::store::{
+    Adjacency, ConstraintDef, Direction, Entity, Expansion, GraphStore, IndexDef, IndexEntity,
+    IndexStats, Scan, Snapshot, ValueRange,
+};
+use crate::{Error, NodeId, RelId, Result, Series, Value};
 
 use meta::*;
 use read::*;
 use records::*;
 use scan::*;
+use series::*;
 use write::*;
 
 const NODES: u8 = 0;
 const RELS: u8 = 1;
 const BLOBS: u8 = 2;
 const GROUPS: u8 = 4;
-const FILE_NAMES: [&str; 5] = ["nodes.db", "rels.db", "blobs.db", "index.db", "groups.db"];
+const SERIES: u8 = 5;
+const FILE_NAMES: [&str; 6] = [
+    "nodes.db",
+    "rels.db",
+    "blobs.db",
+    "index.db",
+    "groups.db",
+    "series.db",
+];
 const META_FILE: &str = "meta";
 const META_TMP: &str = "meta.tmp";
-const META_MAGIC: &[u8; 8] = b"GBMETA12";
+const META_MAGIC: &[u8; 8] = b"GBMETA13";
+/// Version 12, which is only read.
+const META_MAGIC_12: &[u8; 8] = b"GBMETA12";
 /// Key layout of the property indexes (sorted keys, see [`value_key`], plus entry and
 /// distinct-value counts), recorded in the metadata; any other layout is rejected.
 const INDEX_FORMAT: u8 = 3;
@@ -251,9 +273,35 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
 }
 
 /// The error for a file written in an older, unsupported storage format.
-pub(crate) fn older_format(what: &str) -> Error {
+fn older_format(what: &str) -> Error {
     Error::Storage(format!(
         "{what} was written by an older graphbuff version; its storage format is no longer supported"
+    ))
+}
+
+/// The error for a file whose first bytes are `magic`, neither in the format `current` nor in
+/// one that is still read. All magics of its kind start with `prefix`, then the version.
+pub(crate) fn other_format(
+    magic: &[u8],
+    prefix: &[u8],
+    current: &[u8; 2],
+    path: &Path,
+    kind: &str,
+) -> Error {
+    let what = path.display().to_string();
+    match magic.strip_prefix(prefix) {
+        None => Error::Storage(format!("{what} is not a graphbuff {kind}")),
+        Some(version) if version.iter().all(u8::is_ascii_digit) && version > current => {
+            newer_format(&what)
+        }
+        Some(_) => older_format(&what),
+    }
+}
+
+/// The error for a file written in a newer storage format.
+fn newer_format(what: &str) -> Error {
+    Error::Storage(format!(
+        "{what} was written by a newer graphbuff version; this version cannot open it"
     ))
 }
 
@@ -289,7 +337,7 @@ impl PersistentGraph {
         if tmp.exists() {
             fs::remove_file(&tmp).map_err(io(&tmp, "removing"))?;
         }
-        let mut meta = load_meta(&dir.join(META_FILE))?;
+        let (mut meta, mut current) = load_meta(&dir.join(META_FILE))?;
 
         let files = FILE_NAMES
             .iter()
@@ -310,24 +358,17 @@ impl PersistentGraph {
         match bytes.get(..8) {
             None => {} // empty (or shorter than a header): a fresh log
             Some(m) if m == WAL_MAGIC => {}
-            Some(m) if m.starts_with(b"GBPWAL") => {
-                return Err(older_format(&wal_path.display().to_string()));
-            }
-            Some(_) => {
-                return Err(Error::Storage(format!(
-                    "{} is not a graphbuff redo log",
-                    wal_path.display()
-                )));
-            }
+            Some(m) if m == WAL_MAGIC_12 => current = false,
+            Some(m) => return Err(other_format(m, b"GBPWAL", b"13", &wal_path, "redo log")),
         }
 
         let mut pager = Pager::new(files, wal, wal_path, 0, opts.cache_bytes, opts.max_tx_pages());
-        if bytes.len() > WAL_MAGIC.len() {
+        if bytes.len() > WAL_MAGIC.len() || !current {
             replay(&bytes, &mut pager, &mut meta)?;
             pager.sync_files()?;
             write_meta(&dir, &meta)?;
         }
-        if bytes.len() != WAL_MAGIC.len() {
+        if bytes.len() != WAL_MAGIC.len() || !current {
             pager.reset_wal()?;
         } else {
             pager.set_wal_len(bytes.len() as u64);
@@ -497,10 +538,15 @@ impl Drop for PersistentSnapshot {
     }
 }
 
+#[cfg(feature = "fuzzing")]
+pub(crate) use series::fuzz_series;
+
 /// Metadata (see [`crate::fuzzing`]).
 #[cfg(feature = "fuzzing")]
 pub(crate) fn fuzz_meta(bytes: &[u8]) {
-    let _ = Meta::decode(&mut Decoder::new(bytes, "meta"));
+    for version in [Version::V12, Version::V13] {
+        let _ = Meta::decode(&mut Decoder::new(bytes, "meta"), version);
+    }
 }
 
 /// A node, relationship or group record (zero-padded to its size, as the pager hands it

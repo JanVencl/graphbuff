@@ -193,11 +193,7 @@ impl Encoder {
     /// by column, all uncompressed.)
     fn series(&mut self, s: &Series, check: Check<'_>) -> Result<()> {
         self.u8(13);
-        self.len(s.names().len());
-        for name in s.names() {
-            self.str(name);
-        }
-        self.str(s.zone().map_or("", |z| z.name()));
+        self.series_head(s.names(), s.zone());
         self.len(s.chunks().len());
         for chunk in s.chunks() {
             check()?;
@@ -206,10 +202,19 @@ impl Encoder {
         Ok(())
     }
 
+    /// The column names and the time zone of a series.
+    pub fn series_head(&mut self, names: &[Arc<str>], zone: Option<Tz>) {
+        self.len(names.len());
+        for name in names {
+            self.str(name);
+        }
+        self.str(zone.map_or("", |z| z.name()));
+    }
+
     /// Number of points (`u16`), a block of the times, then one per column (see
     /// [`compress`](crate::series::compress)). Needs nothing outside it to be decoded but
     /// the number of columns.
-    fn chunk(&mut self, chunk: &Chunk, columns: usize) {
+    pub fn chunk(&mut self, chunk: &Chunk, columns: usize) {
         self.u16(chunk.len() as u16);
         write_times(chunk.times(), &mut self.buf);
         for c in 0..columns {
@@ -269,6 +274,18 @@ impl<'a> Decoder<'a> {
 
     pub fn is_empty(&self) -> bool {
         self.pos == self.buf.len()
+    }
+
+    /// How many bytes were read.
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    /// Reads past the next byte if it is `tag`.
+    pub fn skip_tag(&mut self, tag: u8) -> bool {
+        let is = self.buf.get(self.pos) == Some(&tag);
+        self.pos += usize::from(is);
+        is
     }
 
     /// The next `n` raw bytes.
@@ -522,7 +539,7 @@ impl<'a> Decoder<'a> {
     }
 
     /// A series' column names and time zone.
-    fn series_head(&mut self) -> Result<SeriesHead> {
+    pub fn series_head(&mut self) -> Result<SeriesHead> {
         let n = self.len(8)?;
         let names = (0..n)
             .map(|_| self.shared_str())
@@ -563,7 +580,8 @@ impl<'a> Decoder<'a> {
         Ok(Series::from_chunks(names, zone, chunks))
     }
 
-    fn chunk(&mut self, columns: usize) -> Result<Chunk> {
+    /// A chunk of a series with `columns` columns ([`Encoder::chunk`]).
+    pub fn chunk(&mut self, columns: usize) -> Result<Chunk> {
         let points = self.chunk_points()?;
         let times = self
             .block(points)?
@@ -669,7 +687,7 @@ pub(crate) fn fuzz_value(bytes: &[u8]) {
 }
 
 /// A series' column names and time zone.
-type SeriesHead = (Arc<[Arc<str>]>, Option<Tz>);
+pub(crate) type SeriesHead = (Arc<[Arc<str>]>, Option<Tz>);
 
 /// Tables for [`crc32`]: `[0]` is the byte-at-a-time table; `[k]` advances a byte's CRC
 /// by `k` more zero bytes, so eight bytes are folded in with eight lookups at once.

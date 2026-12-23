@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::sync::Arc;
 
-use crate::{Error, NodeId, RelId, Result, Value};
+use crate::series::append::{appended, part};
+use crate::{Error, NodeId, RelId, Result, Series, Value};
 
 mod changes;
 mod constraint;
@@ -39,6 +41,23 @@ impl Direction {
             Direction::Outgoing => Direction::Incoming,
             Direction::Incoming => Direction::Outgoing,
             Direction::Both => Direction::Both,
+        }
+    }
+}
+
+/// A node or a relationship, by its id.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Entity {
+    Node(NodeId),
+    Relationship(RelId),
+}
+
+impl Entity {
+    /// Names property `key` of the entity in an error.
+    pub(crate) fn property(self, key: &str) -> String {
+        match self {
+            Entity::Node(id) => format!("property `{key}` of node {id}"),
+            Entity::Relationship(id) => format!("property `{key}` of relationship {id}"),
         }
     }
 }
@@ -115,6 +134,46 @@ pub trait GraphStore {
 
     /// Sets a property; setting `Value::Null` removes it.
     fn set_relationship_property(&mut self, id: RelId, key: &str, value: Value) -> Result<()>;
+
+    /// The points of the series in property `key` from `from` (inclusive) up to `to` (exclusive);
+    /// `None` leaves that side open. `None` if the entity does not have the property. Fails if
+    /// it holds something other than a series.
+    ///
+    /// Persistent storage reads only the parts of a long series that overlap the range.
+    fn series_range(
+        &self,
+        entity: Entity,
+        key: &str,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<Option<Arc<Series>>> {
+        let value = match entity {
+            Entity::Node(id) => self.node_property(id, key)?,
+            Entity::Relationship(id) => self.relationship_property(id, key)?,
+        };
+        value
+            .map(|v| part(v, from, to, || entity.property(key)))
+            .transpose()
+    }
+
+    /// Adds `points` to the series in property `key`, as [`Series::append`] does: a value
+    /// replaces the one at its time, a gap does not. The property becomes `points` if the
+    /// entity does not have it. Fails if it holds something other than a series, or a series
+    /// in another time zone.
+    ///
+    /// The result is that of setting the property to the longer series. Durable stores write
+    /// less for it.
+    fn append_series(&mut self, entity: Entity, key: &str, points: &Arc<Series>) -> Result<()> {
+        let old = match entity {
+            Entity::Node(id) => self.node_property(id, key)?,
+            Entity::Relationship(id) => self.relationship_property(id, key)?,
+        };
+        let new = Value::Series(appended(old.as_ref(), points, || entity.property(key))?);
+        match entity {
+            Entity::Node(id) => self.set_node_property(id, key, new),
+            Entity::Relationship(id) => self.set_relationship_property(id, key, new),
+        }
+    }
 
     /// Returns `true` if the label was newly added.
     fn add_label(&mut self, id: NodeId, label: &str) -> Result<bool>;
@@ -469,6 +528,18 @@ impl<T: GraphStore + ?Sized> GraphStore for Box<T> {
     }
     fn set_relationship_property(&mut self, id: RelId, key: &str, value: Value) -> Result<()> {
         (**self).set_relationship_property(id, key, value)
+    }
+    fn series_range(
+        &self,
+        entity: Entity,
+        key: &str,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<Option<Arc<Series>>> {
+        (**self).series_range(entity, key, from, to)
+    }
+    fn append_series(&mut self, entity: Entity, key: &str, points: &Arc<Series>) -> Result<()> {
+        (**self).append_series(entity, key, points)
     }
     fn add_label(&mut self, id: NodeId, label: &str) -> Result<bool> {
         (**self).add_label(id, label)
