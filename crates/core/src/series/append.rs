@@ -1,0 +1,205 @@
+//! Adding points to a series.
+
+use std::sync::Arc;
+
+use super::merge::Points;
+use super::{CHUNK_POINTS, Overlap, Series};
+use crate::interrupt::Check;
+use crate::tz::Tz;
+use crate::{Error, Result};
+
+impl Series {
+    /// This series with `points` added, as [`Series::merge`] gives it for the two with
+    /// [`Overlap::Last`]: at a time that both have, a value of `points` replaces the one here,
+    /// and a gap does not. A column that one of them does not have is a gap at its points.
+    ///
+    /// Chunks that end before the first of `points` are shared, but for a last one with room
+    /// in it. Fails if both have a time zone, and not the same.
+    pub fn append(&self, points: &Series, check: Check<'_>) -> Result<Series> {
+        let zone = self.zone_with(points)?;
+        let places: Option<Vec<usize>> =
+            points.names.iter().map(|n| self.column_index(n)).collect();
+        let Some(places) = places else {
+            // Every chunk gets another column.
+            return Series::merge(&[self, points], Overlap::Last, zone, check);
+        };
+        let mut kept = match points.first_time() {
+            Some(first) => self.chunks.partition_point(|c| c.last_time() < first),
+            None => self.chunks.len(),
+        };
+        let mut added = Vec::new();
+        if kept < self.chunks.len() {
+            let rest = Series::from_chunks(self.names.clone(), zone, self.chunks[kept..].to_vec());
+            added = Series::merge(&[&rest, points], Overlap::Last, zone, check)?.chunks;
+        } else if !points.is_empty() {
+            let mut all = Points::new(self.names.len());
+            if let Some(last) = self.chunks.last().filter(|c| c.len() < CHUNK_POINTS) {
+                kept -= 1;
+                let same: Vec<usize> = (0..self.names.len()).collect();
+                all.copy(last, 0..last.len(), &same);
+            }
+            for chunk in &points.chunks {
+                check()?;
+                all.copy(chunk, 0..chunk.len(), &places);
+            }
+            added = all.finish();
+        }
+        let chunks = self.chunks[..kept].iter().cloned().chain(added).collect();
+        Ok(Series::from_chunks(self.names.clone(), zone, chunks))
+    }
+
+    /// The time zone that this series and `other` have, if one of them has one.
+    pub(crate) fn zone_with(&self, other: &Series) -> Result<Option<Tz>> {
+        match (self.zone, other.zone) {
+            (Some(a), Some(b)) if a != b => Err(Error::Runtime(format!(
+                "points in time zone {} cannot be added to a series in {}",
+                b.name(),
+                a.name()
+            ))),
+            (a, b) => Ok(a.or(b)),
+        }
+    }
+}
+
+/// What a property `what` that holds `old` holds once `points` are added to it.
+pub(crate) fn appended(
+    old: Option<&crate::Value>,
+    points: &Arc<Series>,
+    what: impl Fn() -> String,
+) -> Result<Arc<Series>> {
+    match old {
+        None | Some(crate::Value::Null) => Ok(points.clone()),
+        Some(crate::Value::Series(s)) => Ok(Arc::new(s.append(points, &crate::interrupt::check)?)),
+        Some(other) => Err(not_a_series(what(), other)),
+    }
+}
+
+/// The error for points added to, or read from, property `what` that holds `value`.
+pub(crate) fn not_a_series(what: String, value: &crate::Value) -> Error {
+    Error::Type(format!("{what} is not a SERIES but {}", value.type_name()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SeriesBuilder;
+
+    const NO_CHECK: Check<'static> = &|| Ok(());
+
+    fn series(names: &[&str], times: impl IntoIterator<Item = i64>, value: f64) -> Series {
+        let mut b = SeriesBuilder::new(names.iter().copied()).unwrap();
+        for t in times {
+            b.push(t, &vec![value; names.len()]).unwrap();
+        }
+        b.finish().unwrap()
+    }
+
+    fn shared(a: &Series, b: &Series) -> usize {
+        a.chunks
+            .iter()
+            .zip(&b.chunks)
+            .take_while(|(a, b)| Arc::ptr_eq(a, b))
+            .count()
+    }
+
+    #[test]
+    fn later_points_share_all_chunks_but_the_last() {
+        let s = series(&["a", "b"], 0..2500, 1.0);
+        let grown = s
+            .append(&series(&["b"], [2500, 2600], 2.0), NO_CHECK)
+            .unwrap();
+        assert_eq!((grown.len(), shared(&s, &grown)), (2502, 2));
+        assert_eq!(s.len(), 2500);
+        let last = grown.get(2501).unwrap();
+        assert!(last.value(0).is_nan() && last.value(1) == 2.0);
+        // Point by point, chunks become full.
+        let mut one = series(&["a"], [0], 0.0);
+        for t in 1..3000 {
+            one = one
+                .append(&series(&["a"], [t], t as f64), NO_CHECK)
+                .unwrap();
+        }
+        assert_eq!(
+            one.chunks.iter().map(|c| c.len()).collect::<Vec<_>>(),
+            [1024, 1024, 952]
+        );
+        assert!(one.values(0).eq((0..3000).map(f64::from)));
+        // A full last chunk is shared too.
+        let full = series(&["a"], 0..2048, 1.0);
+        assert_eq!(
+            shared(
+                &full,
+                &full.append(&series(&["a"], [5000], 1.0), NO_CHECK).unwrap()
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn late_points_share_the_chunks_before_them() {
+        let s = series(&["a"], (0..5000).map(|t| t * 2), 1.0);
+        let grown = s
+            .append(&series(&["a"], [4097, 4098], 2.0), NO_CHECK)
+            .unwrap();
+        assert_eq!((grown.len(), shared(&s, &grown)), (5001, 2));
+        assert_eq!(grown.get(2049).unwrap().value(0), 2.0);
+        assert_eq!(grown.get(2050).unwrap().value(0), 2.0);
+        // A gap hides no value.
+        let gap = s
+            .append(&series(&["a"], [4098], f64::NAN), NO_CHECK)
+            .unwrap();
+        assert_eq!(gap, s);
+    }
+
+    #[test]
+    fn is_what_merge_gives() {
+        let mut state = 7u64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let names: [&[&str]; 4] = [&["a"], &["b"], &["b", "a"], &["c", "a"]];
+        for _ in 0..200 {
+            let mut s = series(&["a", "b"], 0..below(3000) as i64, 1.0);
+            for _ in 0..5 {
+                let from = below(4000) as i64;
+                let step = 1 + below(3) as usize;
+                let value = if below(4) == 0 {
+                    f64::NAN
+                } else {
+                    below(100) as f64
+                };
+                let times = (from..from + below(300) as i64).step_by(step);
+                let points = series(names[below(4) as usize], times, value);
+                let merged = Series::merge(&[&s, &points], Overlap::Last, None, NO_CHECK).unwrap();
+                s = s.append(&points, NO_CHECK).unwrap();
+                assert_eq!(s, merged);
+            }
+        }
+    }
+
+    #[test]
+    fn zones() {
+        let zoned = |zone| {
+            let mut b = SeriesBuilder::new(["a"]).unwrap().zone(Tz::find(zone));
+            b.push(1, &[1.0]).unwrap();
+            b.finish().unwrap()
+        };
+        let (prague, utc, none) = (
+            zoned("Europe/Prague"),
+            zoned("UTC"),
+            series(&["a"], [2], 1.0),
+        );
+        assert_eq!(
+            prague.append(&none, NO_CHECK).unwrap().zone(),
+            prague.zone()
+        );
+        assert_eq!(
+            none.append(&prague, NO_CHECK).unwrap().zone(),
+            prague.zone()
+        );
+        assert!(prague.append(&utc, NO_CHECK).is_err());
+    }
+}

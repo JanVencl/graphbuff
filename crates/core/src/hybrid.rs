@@ -3,7 +3,7 @@
 //!
 //! * Reads and writes run at [`MemoryGraph`] speed.
 //! * Each commit appends one checksummed log record of logical operations (create node, set
-//!   property, …).
+//!   property, …). Of a series that gets more points, only those are logged.
 //! * A checkpoint writes the whole graph to a snapshot and empties the log.
 //! * On open, the snapshot is loaded and the log replayed on top.
 //!
@@ -21,11 +21,14 @@
 //!
 //! ```text
 //! <dir>/LOCK            held for as long as the store is open (one process at a time)
-//! <dir>/graph.snapshot  "GBSNAPv9", last covered sequence number, graph, CRC-32
-//! <dir>/graph.wal       "GBWAL_v9", then records: len u32 | crc u32 | seq u64, ops…
+//! <dir>/graph.snapshot  "GBSNAP10", last covered sequence number, graph, CRC-32
+//! <dir>/graph.wal       "GBWAL_10", then records: len u32 | crc u32 | seq u64, ops…
 //! ```
 //!
-//! Only format version 9 is read; older snapshots and logs are rejected on open.
+//! Format version 10 is written. It is version 9 with a record for points added to a series
+//! ([`GraphStore::append_series`]). A store in version 9 is opened too: its log is replaced
+//! by one in version 10 at once, its snapshot at the next checkpoint. Other versions are
+//! rejected on open.
 //!
 //! ## Recovery
 //!
@@ -33,21 +36,27 @@
 //!   store recovers to the last fully committed transaction.
 //! * Records the snapshot already covers (a crash between writing the snapshot and emptying
 //!   the log) are skipped.
-//! * A leftover `graph.wal.tmp` or `graph.snapshot.tmp` is from an unfinished checkpoint
-//!   and is removed.
+//! * A leftover `graph.wal.tmp` or `graph.snapshot.tmp` is from an unfinished checkpoint, or
+//!   from opening a store in version 9, and is removed.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::codec::{Decoder, Encoder, FRAME_HEADER, Records, crc32, frame_in_place};
-use crate::persistent::{older_format, sync_dir};
-use crate::store::{Adjacency, ConstraintDef, Direction, GraphStore, IndexDef, Scan, Snapshot};
-use crate::{Error, MemoryGraph, NodeId, RelId, Result, Value};
+use crate::persistent::{newer_format, older_format, sync_dir};
+use crate::store::{
+    Adjacency, ConstraintDef, Direction, Entity, GraphStore, IndexDef, Scan, Snapshot,
+};
+use crate::{Error, MemoryGraph, NodeId, RelId, Result, Series, Value};
 
-const SNAPSHOT_MAGIC: &[u8; 8] = b"GBSNAPv9";
-const WAL_MAGIC: &[u8; 8] = b"GBWAL_v9";
+const SNAPSHOT_MAGIC: &[u8; 8] = b"GBSNAP10";
+const WAL_MAGIC: &[u8; 8] = b"GBWAL_10";
+/// Version 9, which is only read.
+const SNAPSHOT_MAGIC_9: &[u8; 8] = b"GBSNAPv9";
+const WAL_MAGIC_9: &[u8; 8] = b"GBWAL_v9";
 const SNAPSHOT_FILE: &str = "graph.snapshot";
 const SNAPSHOT_TMP: &str = "graph.snapshot.tmp";
 const WAL_FILE: &str = "graph.wal";
@@ -129,6 +138,12 @@ enum Op {
         key: String,
         value: Value,
     },
+    /// Points added to the series in a property ([`GraphStore::append_series`]).
+    AppendSeries {
+        entity: Entity,
+        key: String,
+        points: Arc<Series>,
+    },
     AddLabel {
         id: NodeId,
         label: String,
@@ -186,6 +201,20 @@ impl Op {
                 e.u64(id.0);
                 e.str(key);
                 e.value(value);
+            }
+            Op::AppendSeries {
+                entity,
+                key,
+                points,
+            } => {
+                let (tag, id) = match entity {
+                    Entity::Node(id) => (18, id.0),
+                    Entity::Relationship(id) => (19, id.0),
+                };
+                e.u8(tag);
+                e.u64(id);
+                e.str(key);
+                e.value(&Value::Series(points.clone()));
             }
             Op::AddLabel { id, label } => {
                 e.u8(7);
@@ -277,6 +306,20 @@ impl Op {
             10 => Op::DropIndex(d.str()?),
             11 => Op::CreateConstraint(ConstraintDef::decode(d)?),
             12 => Op::DropConstraint(d.str()?),
+            tag @ (18 | 19) => {
+                let id = d.u64()?;
+                Op::AppendSeries {
+                    entity: match tag {
+                        18 => Entity::Node(NodeId(id)),
+                        _ => Entity::Relationship(RelId(id)),
+                    },
+                    key: d.str()?,
+                    points: match d.value()? {
+                        Value::Series(s) => s,
+                        _ => return Err(d.corrupt("points that are not a series")),
+                    },
+                }
+            }
             t => return Err(d.corrupt(format!("unknown operation tag {t}"))),
         })
     }
@@ -311,6 +354,11 @@ impl Op {
             Op::DeleteRel(id) => g.delete_relationship(id).map(drop),
             Op::SetNodeProp { id, key, value } => g.set_node_property(id, &key, value),
             Op::SetRelProp { id, key, value } => g.set_relationship_property(id, &key, value),
+            Op::AppendSeries {
+                entity,
+                key,
+                points,
+            } => g.append_series(entity, &key, &points),
             Op::AddLabel { id, label } => g.add_label(id, &label).map(drop),
             Op::RemoveLabel { id, label } => g.remove_label(id, &label).map(drop),
             Op::CreateIndex(def) => g.create_index(def),
@@ -412,17 +460,24 @@ impl HybridGraph {
                 .map_err(io(&wal_path, "initializing"))?;
             WAL_MAGIC.len() as u64
         } else {
-            if bytes[..8].starts_with(b"GBWAL_") && &bytes[..8] != WAL_MAGIC {
-                return Err(older_format(&wal_path.display().to_string()));
-            }
-            if &bytes[..8] != WAL_MAGIC {
-                return Err(Error::Storage(format!(
-                    "{} is not a graphbuff write-ahead log",
-                    wal_path.display()
-                )));
+            let current = &bytes[..8] == WAL_MAGIC;
+            if !current && &bytes[..8] != WAL_MAGIC_9 {
+                return Err(other_format(
+                    &bytes[..8],
+                    b"GBWAL_",
+                    &wal_path,
+                    "write-ahead log",
+                ));
             }
             let valid = Self::replay(&bytes, &mut mem, &mut seq)?;
-            if valid < bytes.len() {
+            if !current {
+                // An older version must not open the store from now on: it would take a
+                // record of this one for damage.
+                let mut log = bytes;
+                log.truncate(valid);
+                log[..8].copy_from_slice(WAL_MAGIC);
+                wal = replace_log(&dir, &log)?;
+            } else if valid < bytes.len() {
                 // Cut off a torn tail left by a crash in the middle of a commit.
                 wal.set_len(valid as u64)
                     .and_then(|_| wal.sync_all())
@@ -454,12 +509,15 @@ impl HybridGraph {
         };
         let what = path.display().to_string();
         match bytes.get(..8) {
-            Some(m) if bytes.len() >= 8 + 8 + 4 && m == SNAPSHOT_MAGIC => {}
-            Some(m) if m.starts_with(b"GBSNAP") => return Err(older_format(&what)),
-            _ => {
-                return Err(Error::Storage(format!(
-                    "{what} is not a graphbuff snapshot"
-                )));
+            Some(m)
+                if bytes.len() >= 8 + 8 + 4 && (m == SNAPSHOT_MAGIC || m == SNAPSHOT_MAGIC_9) => {}
+            m => {
+                return Err(other_format(
+                    m.unwrap_or_default(),
+                    b"GBSNAP",
+                    path,
+                    "snapshot",
+                ));
             }
         }
         let (body, tail) = bytes.split_at(bytes.len() - 4);
@@ -673,6 +731,44 @@ impl HybridGraph {
     }
 }
 
+/// The error for a file whose first bytes are `magic`, neither in this format nor in one
+/// that is still read. All magics of its kind start with `prefix`.
+fn other_format(magic: &[u8], prefix: &[u8], path: &Path, kind: &str) -> Error {
+    let what = path.display().to_string();
+    match magic.strip_prefix(prefix) {
+        // Up to version 9: a `v` and the number.
+        Some([b'v', _]) => older_format(&what),
+        Some([a, b]) if a.is_ascii_digit() && b.is_ascii_digit() && [*a, *b] > *b"10" => {
+            newer_format(&what)
+        }
+        _ => Error::Storage(format!("{what} is not a graphbuff {kind}")),
+    }
+}
+
+/// Puts a log of the bytes `log` in the place of the one in `dir`, and gives its file. A crash
+/// leaves either the old one or the new one.
+fn replace_log(dir: &Path, log: &[u8]) -> Result<File> {
+    let (tmp, path) = (dir.join(WAL_TMP), dir.join(WAL_FILE));
+    let written = (|| {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(log)?;
+        f.sync_all()?;
+        fs::rename(&tmp, &path)?;
+        Ok(f)
+    })();
+    let f = written.map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        io(&path, "replacing")(e)
+    })?;
+    sync_dir(dir)?;
+    Ok(f)
+}
+
 /// Writes the snapshot of `mem`, which covers the log up to transaction `seq`, into `dir`.
 fn write_snapshot(dir: &Path, mem: &MemoryGraph, seq: u64) -> Result<()> {
     let mut e = Encoder::new();
@@ -801,6 +897,19 @@ impl GraphStore for HybridGraph {
                     id,
                     key: key.to_string(),
                     value: logged,
+                })
+            },
+        )
+    }
+
+    fn append_series(&mut self, entity: Entity, key: &str, points: &Arc<Series>) -> Result<()> {
+        self.logged(
+            |g| g.append_series(entity, key, points),
+            |_| {
+                Some(Op::AppendSeries {
+                    entity,
+                    key: key.to_string(),
+                    points: points.clone(),
                 })
             },
         )

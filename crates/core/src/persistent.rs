@@ -257,6 +257,13 @@ pub(crate) fn older_format(what: &str) -> Error {
     ))
 }
 
+/// The error for a file written in a newer storage format.
+pub(crate) fn newer_format(what: &str) -> Error {
+    Error::Storage(format!(
+        "{what} was written by a newer graphbuff version; this version cannot open it"
+    ))
+}
+
 impl PersistentGraph {
     /// Opens (or creates) the store in `opts.dir` and recovers its committed state.
     pub fn open(opts: PersistentOptions) -> Result<PersistentGraph> {

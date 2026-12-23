@@ -19,6 +19,7 @@ use crate::value::canonical_float_bits;
 use crate::{Error, Result, Temporal, Tz};
 
 mod aggregate;
+pub(crate) mod append;
 mod changes;
 pub(crate) mod compress;
 mod gaps;

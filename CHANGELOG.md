@@ -44,6 +44,12 @@ the same notes.
   - In Rust: `Value::Series` and `ResultValue::Series` hold a `Series`, made with `SeriesBuilder` point by
     point or from whole columns, and passed as a parameter. `Series` has methods for what the
     functions do, such as `filter`, `merge`, `resample` and `rolling`.
+- `GraphStore::append_series` (Rust) adds points to a series in a property. Hybrid storage logs the new
+  points only, whatever the length of the series.
+- **Upgrading hybrid databases:** the log and the snapshots have a new format (10). Databases of version
+  0.7.1 (format 9) are opened, and their log is converted at once. There is no way back: older versions
+  refuse the converted files (their message says that an *older* version wrote them). Make a
+  backup first if you may want to return.
 - `tsbench` (example) compares prices kept as a series, as lists and as JSON text: time to write,
   extend and read them, and size on disk. See
   [Size and speed](docs/TimeSeries.md#size-and-speed).

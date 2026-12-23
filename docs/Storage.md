@@ -41,7 +41,9 @@ checkpoint (`db.checkpoint()`, or automatically once the log
 passes `checkpoint_after_bytes`) writes a snapshot by temp-file + rename and empties the
 log. On open, the snapshot is loaded and the log replayed. A torn last record from a crash
 is cut off, and records already covered by the snapshot are skipped. A `LOCK` file keeps a
-second process from opening the same directory. If a log write fails and cannot be undone,
+second process from opening the same directory. Stores written before the log had a record for
+points added to a series (format 9) are opened and get a new log, in format 10, at once; from then
+on, older versions refuse them. If a log write fails and cannot be undone,
 the store refuses further writes until it is reopened.
 
 **Persistent storage** (`crates/core/src/persistent.rs`) keeps the graph in paged files:
@@ -113,5 +115,10 @@ Reading back gives the same bits, NaN payloads and `-0.0` included. Series that 
 development build stored uncompressed are still read, and are written compressed when
 their node or relationship is next written.
 
-A series is one value: a change to it writes all of it to the log, and persistent storage reads all of it
+From Rust, `GraphStore::append_series` adds points to the series in a property. Points later than
+the last one share all full chunks with the series before, and hybrid storage logs the new points
+only: about 120 bytes for one point of two columns, whatever the length. Late points and points at
+times that the series has already are put in their place, and a new value replaces the old one.
+
+In Cypher, a series is one value: a change to it writes all of it to the log, and persistent storage reads all of it
 for any part. For how much that is, see [Size and speed](TimeSeries.md#size-and-speed).
