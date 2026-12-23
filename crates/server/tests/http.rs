@@ -1139,3 +1139,28 @@ fn show_settings() {
     let rows = c.rows("/query", "SHOW SETTING WHERE value IS NOT NULL", "{}");
     assert_eq!(rows.len(), 1);
 }
+
+/// The request with `curl` in docs/TimeSeries.md gets the answer below it.
+#[test]
+fn time_series_guide() {
+    let guide = include_str!("../../../docs/TimeSeries.md").replace("\r\n", "\n");
+    let (_, rest) = guide
+        .split_once("-H 'Content-Type: application/json' -d '")
+        .unwrap();
+    let (body, rest) = rest.split_once("'\n```\n```json\n").unwrap();
+    let (answer, _) = rest.split_once("```").unwrap();
+    let server = start(ServerConfig::default());
+    let mut c = Client::connect(server.local_addr());
+    let r = c.request("POST", "/query", Some(body), &[]);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let Json::Object(mut got) = r.json() else {
+        panic!()
+    };
+    got.remove("stats").expect("stats");
+    assert_eq!(
+        Json::Object(got),
+        json::parse(answer).unwrap(),
+        "{}",
+        r.body
+    );
+}

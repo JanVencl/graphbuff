@@ -75,6 +75,7 @@ accepts); fetch sizes and partly read results; summary counters, query types,
 transactions, commit, rollback, several open results in one transaction, metadata and
 timeouts; bookmarks; concurrent sessions; syntax, constraint and runtime errors and
 recovering from them; other databases, and database commands on the `system` database.
+Python and JavaScript also run the examples of [Time series](../../docs/TimeSeries.md).
 Java also runs the async API. JavaScript also checks `Integer` and `BigInt` results,
 that a plain JS number is sent as a float, named time zones, async iteration, the
 bookmark manager and the reactive (`rxSession`) API. .NET also checks named time zones,

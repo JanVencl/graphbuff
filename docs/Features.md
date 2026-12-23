@@ -185,6 +185,7 @@ connection (`TERMINATE CONNECTIONS`). The embedded engine reports the same with
 | node | `{"$type":"node","id":0,"labels":["Person"],"properties":{...}}` |
 | relationship | `{"$type":"relationship","id":0,"type":"KNOWS","start":0,"end":1,"properties":{...}}` |
 | path | `{"$type":"path","nodes":[...],"relationships":[...]}` |
+| time series | `{"$type":"series","zone":"Europe/Prague","times":[...],"columns":{"close":[...]}}`: times in UTC, gaps as `null`, no `zone` if it has none ([Time series](TimeSeries.md#over-http-and-bolt)) |
 
 Numbers convert the same way in both directions.
 

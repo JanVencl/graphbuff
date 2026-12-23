@@ -28,6 +28,9 @@ follows.csv         :START_ID(Person),:END_ID(Person),since:date
   plus `import_csv` for a bare store. `BulkLoader` can also be filled directly
   (`create_node`, `create_relationship`, `create_index`, `finish`).
 
+Time series are not a type of this format. `LOAD CSV` makes them from rows
+([Time series](TimeSeries.md#from-csv)).
+
 Nothing is durable until the import finishes. While it runs, the store directory holds an
 `IMPORTING` marker, and opening a directory that still has one fails: delete it and import
 again. Import ids are kept in memory (one map per id space), as are the label index and

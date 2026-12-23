@@ -37,7 +37,8 @@ with GraphDatabase.driver("bolt://127.0.0.1:7687", auth=("neo4j", "s3cret")) as 
 * **Values:** nodes, relationships (with element ids from Bolt 5, the strings
   `elementId()` returns) and paths,
   dates, times, date-times with offsets or named time zones, durations and points, in both
-  directions. Byte arrays are refused.
+  directions. Byte arrays are refused. A time series arrives as a map with `times`, `columns`
+  and `zone` ([examples in Python and JavaScript](TimeSeries.md#over-http-and-bolt)).
 * **Authentication:** `basic` with a user's name and password; with `security.token`, also
   `basic` with the token as the password (any user name) or `bearer` with the token. A
   user's [API token](Users.md) logs in with `bearer`.
