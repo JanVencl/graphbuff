@@ -162,6 +162,7 @@ pub(crate) const FUNCTIONS: &[Entry] = &[
     ("ts.fromRows", "Time series", "ts.fromRows(rows :: LIST<MAP>, options = null :: MAP) :: SERIES", "A time series of maps, one per point, with a time and a key per column."),
     ("ts.gaps", "Time series", "ts.gaps(series :: SERIES, step :: DURATION) :: LIST<MAP>", "Where points are missing in a time series: neighbours further apart than the step."),
     ("ts.info", "Time series", "ts.info(series :: SERIES) :: MAP", "The number of points, first and last time, columns, time zone and gaps per column of a time series."),
+    ("ts.join", "Time series", "ts.join(series :: LIST<SERIES>, options = null :: MAP) :: SERIES", "One time series with the columns of several, side by side at equal times."),
     ("ts.last", "Time series", "ts.last(series :: SERIES, options = null :: MAP) :: MAP", "The last point of a time series: its time and a key per column."),
     ("ts.logReturn", "Time series", "ts.logReturn(series :: SERIES, points = 1 :: INTEGER) :: SERIES", "The natural logarithm of each value of a time series over the one so many points before."),
     ("ts.merge", "Time series", "ts.merge(series :: LIST<SERIES>, options = null :: MAP) :: SERIES", "One time series with the points of several."),

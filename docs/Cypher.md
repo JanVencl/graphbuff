@@ -681,16 +681,57 @@ RETURN ts.merge([january, february])
 | `duplicates` | `'last'` | what a column gets when several series have a value at the same time: that of the `'last'` or the `'first'` of them in the list; their `'sum'`, `'avg'`, `'min'` or `'max'`; or `'error'` |
 | `timezone` | that of the series | the time zone of the new series |
 
-* **Gaps** never hide a value. Each column is settled for itself, among the series that have a value
-  there: `'last'` takes the last one, and `'avg'` divides by their number. It is a gap only if all have
-  one. `ts.create` and `ts.fromRows` differ: their `duplicates` keeps whole points
+Gaps never hide a value. Each column is settled for itself, among the series that have a value there:
+`'last'` takes the last one, and `'avg'` divides by their number. It is a gap only if all have one.
+`ts.create` and `ts.fromRows` differ: their `duplicates` keeps whole points.
+
+`ts.join(list, options)` puts the columns of all series side by side, at the same times. It joins
+prices with volumes, say, or a series with something computed from it:
+
+```cypher
+WITH ts.create([1, 2, 4], {close: [100, 104, 103]}, {unit: 's'}) AS prices,
+     ts.create([2, 3], {volume: [7, 9]}, {unit: 's'}) AS volumes
+RETURN {
+  outer: ts.toRows(ts.join([prices, volumes])),
+  filled: ts.toRows(ts.join([prices, volumes], {how: 'left', fill: 'previous'})),
+  change: ts.last(ts.join([prices, ts.diff(prices)], {prefixes: ['', 'diff_']}))
+}
+```
+```json
+{"change":{"close":103.0,"diff_close":-1.0,"time":"1970-01-01T00:00:04Z"},
+ "filled":[{"close":100.0,"time":"1970-01-01T00:00:01Z","volume":null},
+           {"close":104.0,"time":"1970-01-01T00:00:02Z","volume":7.0},
+           {"close":103.0,"time":"1970-01-01T00:00:04Z","volume":9.0}],
+ "outer":[{"close":100.0,"time":"1970-01-01T00:00:01Z","volume":null},
+          {"close":104.0,"time":"1970-01-01T00:00:02Z","volume":7.0},
+          {"close":null,"time":"1970-01-01T00:00:03Z","volume":9.0},
+          {"close":103.0,"time":"1970-01-01T00:00:04Z","volume":null}]}
+```
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `how` | `'outer'` | the times to keep: those of any series (`'outer'`), those that all have (`'inner'`), or those of the first (`'left'`) |
+| `fill` | gaps | what a series gets at a time where it has no point: `'previous'`, `'next'`, `'linear'` or a number, as in `ts.fill` |
+| `prefixes` | none | a list with a string for each series, which is put before its column names. It may be empty |
+| `timezone` | that of the series | the time zone of the new series |
+
+* **Equal times** are needed for a match: a second apart is not one. `fill` helps there
+* **`fill`** looks at the series' own points before and after the time, as `ts.at` does, also at those
+  whose times are not in the result. Gaps that were in a series stay, and a gap in the point it takes
+  the value from gives a gap. To fill those too, use `ts.fill` first
+* **Columns** of the same name in two series are an error, unless `prefixes` makes them differ
+
+For both functions:
+
 * **Time zones:** a series without one takes that of the others. Two different ones are an error,
   unless the option `timezone` names one. Points are at the same time if the instants are equal,
   whatever the zones
-* **Null** in the list is left out. Null instead of the list, or a list without any series, gives null
-* **Empty series** add no points, but their columns
-* **Memory:** long stretches without points of other series are shared, not copied, so putting months
-  together is cheap
+* **Null** instead of the list, and an empty list, give null. In the list, `ts.merge` leaves nulls out,
+  and gives null if there is nothing else. `ts.join` gives null, as the columns of a missing series are
+  not known
+* **Empty series** add their columns, but no points. An `'inner'` join with one is empty
+* **Memory:** `ts.merge` shares long stretches without points of other series, so putting months
+  together is cheap. `ts.join` shares times and values where series have the same times
 
 ## Not supported
 

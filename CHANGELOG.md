@@ -47,9 +47,12 @@ the same notes.
   Values at the same time are settled by `duplicates`: the last or first of them, their sum,
   average, minimum or maximum, or an error. See
   [Combining time series](docs/Cypher.md#combining-time-series).
+- `ts.join([a, b, …], options)` puts the columns of several time series side by side, at the
+  times of any, all or the first of them. `fill` fills in where one has no point, and `prefixes`
+  keeps column names apart. Series with the same times are shared, not copied.
 - In Rust: `SeriesBuilder::from_columns` starts from whole columns, and `Series` has `select`,
-  `rename`, `filter`, `shift_values`, `move_times`, `fill`, `drop_gaps`, `changes`, `cumulate` and
-  `merge`, which share what does not change.
+  `rename`, `filter`, `shift_values`, `move_times`, `fill`, `drop_gaps`, `changes`, `cumulate`,
+  `merge` and `join`, which share what does not change.
 - A query's timeout, cancelling and memory limit hold during every long step on a time
   series: while its points are sorted, compressed, read from disk and written into HTTP and
   Bolt results, and before lists and texts such as those of `ts.toRows`, `ts.times` and

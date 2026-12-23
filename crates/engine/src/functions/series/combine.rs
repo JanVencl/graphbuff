@@ -4,14 +4,16 @@
 //!   as no series tells the columns.
 //! * The new series has the time zone of those given, or the one of the option `timezone`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use graphbuff_core::interrupt::Check;
 use graphbuff_core::tz::Tz;
-use graphbuff_core::{Error, Overlap, Result, Series, Value};
+use graphbuff_core::{Error, Join, Overlap, Result, Series, Value};
 
 use super::super::arity;
 use super::super::options::Options;
+use super::gaps::{FILLINGS, filling};
 use super::reader::zone_option;
 use super::reshape::{made, named, wrong_type};
 
@@ -80,6 +82,62 @@ pub(super) fn merge(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
         [] => Ok(Value::Null),
         [one] if one.zone() == zone => Ok(Value::Series(one.clone())),
         _ => Series::merge(&series, overlap, zone, interrupt)
+            .map(made)
+            .map_err(|e| named(NAME, e)),
+    }
+}
+
+/// `ts.join([series, …], options)`.
+pub(super) fn join(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
+    const NAME: &str = "ts.join";
+    const HOW: &[(&str, Join)] = &[
+        ("outer", Join::Outer),
+        ("inner", Join::Inner),
+        ("left", Join::Left),
+    ];
+    arity(NAME, args, 1, 2)?;
+    let options = Options::new(NAME, &["how", "fill", "prefixes", "timezone"], args.get(1))?;
+    let how = options.choice("how", HOW)?.unwrap_or_default();
+    let fill = options.converted("fill", FILLINGS, filling)?;
+    let prefixes = options.strings("prefixes")?;
+    let zone = zone_option(&options)?;
+    let Some(series) = list_arg(NAME, &args[0])? else {
+        return Ok(Value::Null);
+    };
+    if let Some(prefixes) = &prefixes
+        && prefixes.len() != series.len()
+    {
+        return Err(Error::Runtime(format!(
+            "{NAME}(): option `prefixes` must have one string per series, but there are {} for {}",
+            prefixes.len(),
+            series.len()
+        )));
+    }
+    // Nothing tells the columns of a series that is not there.
+    let Some(shared) = series.into_iter().collect::<Option<Vec<_>>>() else {
+        return Ok(Value::Null);
+    };
+    let series: Vec<&Series> = shared.iter().map(|s| &***s).collect();
+    let zone = common_zone(NAME, &series, zone)?;
+
+    let mut names: Vec<Arc<str>> = Vec::new();
+    for (i, s) in series.iter().enumerate() {
+        match prefixes.as_ref().map_or("", |p| p[i]) {
+            "" => names.extend(s.names().iter().cloned()),
+            prefix => names.extend(s.names().iter().map(|n| format!("{prefix}{n}").into())),
+        }
+    }
+    let mut seen = HashSet::with_capacity(names.len());
+    if let Some(name) = names.iter().find(|name| !seen.insert(*name)) {
+        return Err(Error::Runtime(format!(
+            "{NAME}(): two columns would be called `{name}`: option `prefixes` takes a string per \
+             series to put before its column names, such as ['', 'b_']"
+        )));
+    }
+    match shared[..] {
+        [] => Ok(Value::Null),
+        [one] if one.zone() == zone && one.names() == names => Ok(Value::Series(one.clone())),
+        _ => Series::join(&series, names, how, fill, zone, interrupt)
             .map(made)
             .map_err(|e| named(NAME, e)),
     }

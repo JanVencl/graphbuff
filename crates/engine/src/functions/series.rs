@@ -3,7 +3,7 @@
 //! * `ts.create` and `ts.fromRows` make a series from Cypher values.
 //! * [`collect`]: the aggregate `ts.collect`.
 //! * [`changes`]: changes between points and totals so far, such as `ts.diff`.
-//! * [`combine`]: the functions that make one series of several, such as `ts.merge`.
+//! * [`combine`]: the functions that make one series of several, `ts.merge` and `ts.join`.
 //! * [`gaps`]: the functions about gaps, such as `ts.fill`.
 //! * [`json`]: `ts.fromJson` and `ts.toJson`.
 //! * [`read`]: the functions that read a series, such as `ts.toRows` and `ts.at`.
@@ -74,6 +74,7 @@ pub(super) fn series_function(
         "ts.dropgaps" => gaps::drop_gaps(args, interrupt).map(Some),
         "ts.gaps" => gaps::gaps(args, interrupt).map(Some),
         "ts.merge" => combine::merge(args, interrupt).map(Some),
+        "ts.join" => combine::join(args, interrupt).map(Some),
         "ts.diff" => changes::diff(args, interrupt).map(Some),
         "ts.pctchange" => changes::pct_change(args, interrupt).map(Some),
         "ts.logreturn" => changes::log_return(args, interrupt).map(Some),
@@ -261,6 +262,8 @@ mod tests {
             ..Duration::default()
         }));
         let pair = Value::list(vec![series.clone(), series.clone()]);
+        let prefixes = Value::list(vec!["a".into(), "b".into()]);
+        let prefixes = Value::map([("prefixes".to_string(), prefixes)].into());
         // Of three parts: one call before each but the first while points are read, and while
         // they are put into chunks; twice as many while reading rows whose columns must be
         // found first, and times and values in lists of their own. One more before memory is
@@ -283,6 +286,7 @@ mod tests {
             ("ts.shift", vec![series.clone(), Value::Int(1)], 3),
             ("ts.shift", vec![series.clone(), day], 3),
             ("ts.merge", vec![pair.clone()], 6),
+            ("ts.join", vec![pair, prefixes], 7),
             ("ts.diff", vec![series.clone()], 3),
             ("ts.cumsum", vec![series.clone()], 3),
             ("ts.fill", vec![series.clone(), "linear".into()], 3),
