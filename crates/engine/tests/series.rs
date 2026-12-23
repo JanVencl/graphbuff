@@ -176,7 +176,17 @@ fn operators_and_functions() {
     );
     assert_eq!(shown("UNWIND [$s, $t, $s] AS x RETURN count(DISTINCT x), min(x) = $s, max(x) = $t"), ["2", "true", "true"]);
     assert_eq!(shown("RETURN size($s)"), ["3"]);
-    for q in ["RETURN $s.close", "RETURN $s + 1", "RETURN toString($s)", "RETURN $s[0]", "RETURN length($s)"] {
+    assert_eq!(
+        shown("RETURN $s + 1 = $s, $s * 2 / 2 = $s, $s + $t = $t + $s"),
+        ["false", "true", "true"]
+    );
+    for q in [
+        "RETURN $s.close",
+        "RETURN $s + 'x'",
+        "RETURN toString($s)",
+        "RETURN $s[0]",
+        "RETURN length($s)",
+    ] {
         assert!(query(&db, q, &params).is_err(), "{q}");
     }
     run(&db, "CREATE (:N {p: $s})", &params);

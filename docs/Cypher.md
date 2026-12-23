@@ -667,6 +667,52 @@ RETURN {
   times 0.1 is 100000.0. The other functions round once per step
 * **Null** instead of the series or `n` gives null. An empty series works
 
+### Arithmetic on time series
+
+`+`, `-`, `*`, `/`, `%` and `^` work between a series and a number, in both orders, and between two
+series. `-s` changes every sign. These functions work on each value by itself:
+
+| Function | Gives |
+|----------|-------|
+| `ts.abs(s)` | the absolute values |
+| `ts.log(s, base)` | the logarithms, natural ones without `base` |
+| `ts.round(s, digits)` | the values rounded to so many decimal places, as `round()` does; whole numbers without `digits` |
+| `ts.clip(s, lower, upper)` | the values, but `lower` for those below it and `upper` for those above. Null leaves a side open |
+
+```cypher
+WITH ts.create([1, 2, 3], {close: [100, 104, 102], open: [98, 100, null]}, {unit: 's'}) AS prices,
+     ts.create([2, 3, 4], [0.5, 0.25, 1], {unit: 's'}) AS rate
+RETURN {
+  number: ts.values(prices * 2 + 1, 'close'),
+  factor: ts.toRows(prices * rate),
+  columns: ts.values(ts.select(prices, 'close') - ts.select(prices, 'open')),
+  zero: ts.values(1 / (prices - 100), 'close'),
+  clipped: ts.values(ts.clip(prices, null, 103), 'close')
+}
+```
+```json
+{"clipped":[100.0,103.0,102.0],
+ "columns":[2.0,4.0,null],
+ "factor":[{"close":52.0,"open":50.0,"time":"1970-01-01T00:00:02Z"},
+           {"close":25.5,"open":null,"time":"1970-01-01T00:00:03Z"}],
+ "number":[201.0,209.0,205.0],
+ "zero":[null,0.25,0.5]}
+```
+
+* **Times:** the result of two series has the times that both have. To keep others too, put both into one
+  with `ts.join` and its option `fill`, and compute with its columns
+* **Columns** of the same name go together, in the order of the series on the left. A series with one
+  column goes with every column of the other, whatever it is called. If both have one, the result has
+  the name on the left. Any other column that only one of them has is an error; `ts.select` and
+  `ts.rename` help
+* **Gaps:** a gap in either gives a gap. So does a division by zero, and any result that is no number,
+  such as the logarithm of zero or the root of a negative number. `s % 0` and `0 ^ -1` divide by zero too
+* **Values are floats,** so `s / 2` never cuts off, and numbers too large become infinite, not an error
+* **Time zones:** a series without one takes that of the other. Two different ones are an error
+* **Null** as an operand gives null. A list plus a series still appends it to the list. Other types are
+  an error
+* **Memory:** the result shares its times with the series on the left if both have the same
+
 ### Combining time series
 
 `ts.merge(list, options)` makes one series with the points of all in the list, such as one per month.

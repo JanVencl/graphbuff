@@ -676,8 +676,6 @@ await driver.close()
 * **No index** looks into a series. `WHERE ts.last(s.prices).close > 100` reads every series that
   `MATCH` finds. If you search for such a value often, keep it as a property of its own as well
 * **Not in lists:** a property holds a series, but no list of them. Use a property or a node for each
-* **No arithmetic:** `s.prices * 2` is an error. Go through rows as for the
-  [portfolios](#series-in-a-graph)
 
 ## Size and speed
 

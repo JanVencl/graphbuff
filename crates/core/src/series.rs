@@ -20,6 +20,7 @@ use crate::{Error, Result, Temporal, Tz};
 
 mod aggregate;
 pub(crate) mod append;
+mod arithmetic;
 mod changes;
 pub(crate) mod compress;
 mod gaps;
@@ -124,7 +125,12 @@ impl Series {
                 Some(*end)
             })
             .collect();
-        Series { names, zone, chunks, ends }
+        Series {
+            names,
+            zone,
+            chunks,
+            ends,
+        }
     }
 
     /// The number of points.
@@ -169,7 +175,10 @@ impl Series {
     pub fn get(&self, index: usize) -> Option<SeriesPoint<'_>> {
         let c = self.ends.partition_point(|&end| end <= index);
         let chunk = self.chunks.get(c)?;
-        Some(SeriesPoint { chunk, at: index - self.start(c) })
+        Some(SeriesPoint {
+            chunk,
+            at: index - self.start(c),
+        })
     }
 
     /// The times, ascending.
@@ -179,13 +188,21 @@ impl Series {
 
     /// The values of column `column`, in time order. Panics if there is no such column.
     pub fn values(&self, column: usize) -> impl DoubleEndedIterator<Item = f64> + '_ {
-        assert!(column < self.names.len(), "column {column} of {}", self.names.len());
-        self.chunks.iter().flat_map(move |c| c.columns[column].iter().copied())
+        assert!(
+            column < self.names.len(),
+            "column {column} of {}",
+            self.names.len()
+        );
+        self.chunks
+            .iter()
+            .flat_map(move |c| c.columns[column].iter().copied())
     }
 
     /// The points, in time order.
     pub fn points(&self) -> impl DoubleEndedIterator<Item = SeriesPoint<'_>> + '_ {
-        self.chunks.iter().flat_map(|chunk| (0..chunk.len()).map(move |at| SeriesPoint { chunk, at }))
+        self.chunks
+            .iter()
+            .flat_map(|chunk| (0..chunk.len()).map(move |at| SeriesPoint { chunk, at }))
     }
 
     /// The index of the point at `time`, or (`Err`) the index of the first point after it,
@@ -194,7 +211,11 @@ impl Series {
         let c = self.chunks.partition_point(|c| c.last_time() < time);
         let start = self.start(c);
         match self.chunks.get(c) {
-            Some(chunk) => chunk.times.binary_search(&time).map(|i| start + i).map_err(|i| start + i),
+            Some(chunk) => chunk
+                .times
+                .binary_search(&time)
+                .map(|i| start + i)
+                .map_err(|i| start + i),
             None => Err(start),
         }
     }
@@ -325,7 +346,12 @@ impl Hash for Series {
 impl fmt::Display for Series {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let points = if self.len() == 1 { "point" } else { "points" };
-        write!(f, "series({}: {} {points}", self.names.join(", "), self.len())?;
+        write!(
+            f,
+            "series({}: {} {points}",
+            self.names.join(", "),
+            self.len()
+        )?;
         if let (Some(first), Some(last)) = (self.first_time(), self.last_time()) {
             // Every `i64` of nanoseconds is a date-time.
             let time = |t: i64| Temporal::from_epoch_nanos(t.into()).map_err(|_| fmt::Error);
@@ -408,7 +434,14 @@ impl SeriesBuilder {
         let names: Arc<[Arc<str>]> = names.into_iter().map(Into::into).collect();
         check_names(&names)?;
         let columns = vec![Vec::new(); names.len()];
-        Ok(SeriesBuilder { names, zone: None, duplicates: Duplicates::default(), times: Vec::new(), columns, ascending: true })
+        Ok(SeriesBuilder {
+            names,
+            zone: None,
+            duplicates: Duplicates::default(),
+            times: Vec::new(),
+            columns,
+            ascending: true,
+        })
     }
 
     /// A builder that has the points of `times` already, with `columns` of values in the
@@ -500,7 +533,10 @@ impl SeriesBuilder {
             let chunk = match &order {
                 None => Chunk::new(
                     self.times[range.clone()].to_vec(),
-                    self.columns.iter().map(|c| c[range.clone()].to_vec()).collect(),
+                    self.columns
+                        .iter()
+                        .map(|c| c[range.clone()].to_vec())
+                        .collect(),
                 ),
                 Some(order) => {
                     let order = &order[range];
@@ -634,7 +670,9 @@ mod tests {
         for times in [vec![1, 2, 3], vec![2, 1, 2]] {
             let mut pushed = SeriesBuilder::new(["a", "b"]).unwrap();
             for (i, t) in times.iter().enumerate() {
-                pushed.push(*t, &[columns()[0][i], columns()[1][i]]).unwrap();
+                pushed
+                    .push(*t, &[columns()[0][i], columns()[1][i]])
+                    .unwrap();
             }
             let whole = SeriesBuilder::from_columns(["a", "b"], times, columns()).unwrap();
             assert_eq!(whole.finish().unwrap(), pushed.finish().unwrap());
@@ -678,7 +716,10 @@ mod tests {
     #[test]
     fn one_point() {
         let s = build(&[(i64::MIN, 1.5)], Duplicates::Last).unwrap();
-        assert_eq!((s.len(), s.first_time(), s.last_time()), (1, Some(i64::MIN), Some(i64::MIN)));
+        assert_eq!(
+            (s.len(), s.first_time(), s.last_time()),
+            (1, Some(i64::MIN), Some(i64::MIN))
+        );
         assert_eq!(s.position(i64::MIN), Ok(0));
         assert_eq!(s.position(i64::MAX), Err(1));
         assert_eq!(pairs(&s), [(i64::MIN, 1.5)]);
@@ -686,7 +727,13 @@ mod tests {
 
     #[test]
     fn chunk_borders() {
-        for len in [CHUNK_POINTS - 1, CHUNK_POINTS, CHUNK_POINTS + 1, 2 * CHUNK_POINTS, 2 * CHUNK_POINTS + 1] {
+        for len in [
+            CHUNK_POINTS - 1,
+            CHUNK_POINTS,
+            CHUNK_POINTS + 1,
+            2 * CHUNK_POINTS,
+            2 * CHUNK_POINTS + 1,
+        ] {
             let s = ramp(len);
             assert_eq!(s.len(), len);
             assert_eq!(s.chunks().len(), len.div_ceil(CHUNK_POINTS));
@@ -694,7 +741,10 @@ mod tests {
             assert!(s.values(0).rev().eq((0..len).rev().map(|i| i as f64)));
             for i in 0..len {
                 let t = i as i64 * 10;
-                assert_eq!(s.get(i).map(|p| (p.time(), p.value(0))), Some((t, i as f64)));
+                assert_eq!(
+                    s.get(i).map(|p| (p.time(), p.value(0))),
+                    Some((t, i as f64))
+                );
                 assert_eq!(s.position(t), Ok(i));
                 assert_eq!(s.position(t - 1), Err(i));
             }
@@ -723,7 +773,10 @@ mod tests {
             let first = build(&points, Duplicates::First).unwrap();
             assert_eq!(pairs(&first), [(1, 1.0), (2, 2.0), (3, 5.0)]);
             let e = build(&points, Duplicates::Error).unwrap_err().to_string();
-            assert!(e.contains("two points at 1970-01-01T00:00:00.000000002Z"), "{e}");
+            assert!(
+                e.contains("two points at 1970-01-01T00:00:00.000000002Z"),
+                "{e}"
+            );
         }
         assert!(build(&[(2, 0.0), (1, 0.0)], Duplicates::Error).is_ok());
 
@@ -851,8 +904,17 @@ mod tests {
             assert_eq!(cut.position((i as i64 + 10) * 10), Ok(i));
             assert_eq!(cut.get(i).unwrap().value(0), (i + 10) as f64);
         }
-        for range in [0..1, 5..CHUNK_POINTS + 5, CHUNK_POINTS - 10..CHUNK_POINTS, CHUNK_POINTS..CHUNK_POINTS] {
-            assert_eq!(cut.slice(range.clone()), s.slice(range.start + 10..range.end + 10), "{range:?}");
+        for range in [
+            0..1,
+            5..CHUNK_POINTS + 5,
+            CHUNK_POINTS - 10..CHUNK_POINTS,
+            CHUNK_POINTS..CHUNK_POINTS,
+        ] {
+            assert_eq!(
+                cut.slice(range.clone()),
+                s.slice(range.start + 10..range.end + 10),
+                "{range:?}"
+            );
         }
         assert_eq!(s.slice(0..usize::MAX), s);
         assert!(s.slice(s.len()..usize::MAX).is_empty());
@@ -886,7 +948,13 @@ mod tests {
         assert_ne!(gap(f64::NAN), gap(0.0));
         assert_ne!(ramp(3), ramp(4));
 
-        let zoned = |name| SeriesBuilder::new(["v"]).unwrap().zone(Tz::find(name)).finish().unwrap();
+        let zoned = |name| {
+            SeriesBuilder::new(["v"])
+                .unwrap()
+                .zone(Tz::find(name))
+                .finish()
+                .unwrap()
+        };
         assert_eq!(zoned("Europe/Prague").zone(), Tz::find("Europe/Prague"));
         assert_ne!(zoned("Europe/Prague"), zoned("America/New_York"));
     }
@@ -911,7 +979,10 @@ mod tests {
         assert!(b.push(2, &[1.0]).is_err());
         b.push(2, &[3.0, 4.0]).unwrap(); // the refused point left nothing behind
         let s = b.finish().unwrap();
-        assert_eq!((s.column_index("close"), s.column_index("Close")), (Some(1), None));
+        assert_eq!(
+            (s.column_index("close"), s.column_index("Close")),
+            (Some(1), None)
+        );
         assert!(s.values(1).eq([2.0, 4.0]));
         assert!(s.get(1).unwrap().values().eq([3.0, 4.0]));
 
