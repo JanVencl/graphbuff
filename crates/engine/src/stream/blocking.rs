@@ -196,10 +196,16 @@ impl<'a> Stream<'a> for DistinctStream<'a> {
             };
             let k = self.input.scope().len();
             // A key is copied only when it is new: repeats are looked up in place.
-            let out: Vec<Row> = batch
-                .into_iter()
-                .filter(|r| !self.seen.contains(&r[..k]) && self.seen.insert(r[..k].to_vec()))
-                .collect();
+            let mut out = Vec::new();
+            for r in batch {
+                ex.check_long(&r[..k])?;
+                if !self.seen.contains(&r[..k]) {
+                    // Hashed again.
+                    ex.check_long(&r[..k])?;
+                    self.seen.insert(r[..k].to_vec());
+                    out.push(r);
+                }
+            }
             if !out.is_empty() {
                 return Ok(Some(out));
             }

@@ -6,14 +6,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use graphbuff_core::interrupt::{Check, checked, room};
+use graphbuff_core::interrupt::{Check, list};
 use graphbuff_core::temporal::Temporal;
 use graphbuff_core::{Error, Result, Series, Value};
 
 use super::super::arity;
 use super::super::options::Options;
-use super::reader::Reader;
 use super::TIME_KEY;
+use super::reader::Reader;
 
 /// The series in `v`, the first argument of `function`; `None` for null.
 pub(super) fn series_arg<'v>(function: &str, v: &'v Value) -> Result<Option<&'v Arc<Series>>> {
@@ -65,22 +65,6 @@ fn row(s: &Series, time_key: &str, time: i64, values: impl Iterator<Item = f64>)
             .map(|(name, v)| (name.to_string(), number(v))),
     );
     Ok(Value::map(row))
-}
-
-/// The `len` values of `items` as a list.
-fn list(
-    len: usize,
-    items: impl Iterator<Item = Result<Value>>,
-    interrupt: Check<'_>,
-) -> Result<Value> {
-    room::<Value>(len, interrupt)?;
-    // Filled in place: `Value::list` would copy the values from a `Vec`.
-    let mut list: Arc<[Value]> = (0..len).map(|_| Value::Null).collect();
-    let slots = Arc::get_mut(&mut list).expect("only one owner");
-    for (slot, item) in slots.iter_mut().zip(checked(items, interrupt)) {
-        *slot = item??;
-    }
-    Ok(Value::List(list))
 }
 
 /// `ts.toRows(series, options)`.
@@ -178,8 +162,8 @@ pub(super) fn info(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
         return Ok(Value::Null);
     };
     let mut gaps = vec![0; s.names().len()];
-    for chunk in checked(s.chunks(), interrupt) {
-        let chunk = chunk?;
+    for chunk in s.chunks() {
+        interrupt()?;
         for (c, gaps) in gaps.iter_mut().enumerate() {
             *gaps += chunk.column(c).iter().filter(|v| v.is_nan()).count() as i64;
         }

@@ -4,8 +4,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
-use graphbuff_core::interrupt::{check, checked, room};
-use graphbuff_core::{GraphStore, NodeId, Point, RelId, Result, Series, Temporal, Value, format_float, write_quoted};
+use graphbuff_core::interrupt::{CHECK_EVERY, check, checked, discard, room};
+use graphbuff_core::{
+    GraphStore, NodeId, Point, RelId, Result, Series, Temporal, Value, format_float, write_quoted,
+};
 
 /// A node with its labels and properties, captured when the query finished.
 #[derive(Debug, Clone, PartialEq)]
@@ -66,17 +68,18 @@ impl ResultValue {
             Value::List(mut items) => {
                 room::<ResultValue>(items.len(), &check)?;
                 let mut out = Vec::with_capacity(items.len());
-                match std::sync::Arc::get_mut(&mut items) {
+                let mut push = |v| Self::materialize(v, store).map(|v| out.push(v));
+                let made = match std::sync::Arc::get_mut(&mut items) {
                     Some(unique) => {
-                        for v in checked(unique, &check) {
-                            out.push(Self::materialize(std::mem::take(v?), store)?);
-                        }
+                        checked(unique, &check).try_for_each(|v| push(std::mem::take(v?)))
                     }
-                    None => {
-                        for v in checked(items.iter(), &check) {
-                            out.push(Self::materialize(v?.clone(), store)?);
-                        }
+                    None => checked(items.iter(), &check).try_for_each(|v| push(v?.clone())),
+                };
+                if let Err(e) = made {
+                    if items.len() > CHECK_EVERY {
+                        discard((items, out), &e);
                     }
+                    return Err(e);
                 }
                 ResultValue::List(out)
             }

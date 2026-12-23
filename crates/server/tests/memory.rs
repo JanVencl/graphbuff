@@ -106,3 +106,31 @@ fn large_results_stream_in_chunks() {
     assert_eq!(status, 400, "{body}");
     assert!(body.starts_with(r#"{"error":"#), "{body}");
 }
+
+/// A row that goes over the limit while it is written leaves no part of it in the answer.
+#[test]
+fn a_row_over_the_limit_is_not_sent_in_part() {
+    let databases = DatabaseManager::in_memory();
+    let q = "WITH range(1, 600000) AS n CREATE (:S {p: ts.create(n, n, {unit: 's'})})";
+    databases.database("graphbuff").unwrap().execute(q).unwrap();
+    let server = Server::start(
+        Arc::new(databases),
+        ServerConfig {
+            bind: "127.0.0.1:0".into(),
+            query_max_memory: Some(8 << 20),
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
+    let addr = server.local_addr();
+    let (status, body) = post(addr, "/query", r#"{"query": "MATCH (s:S) RETURN s.p"}"#);
+    assert_eq!(status, 413, "{}", &body[..200.min(body.len())]);
+    let q = r#"{"query": "MATCH (s:S) UNWIND range(1, 20001) AS i RETURN CASE WHEN i < 20001 THEN i ELSE s.p END AS x"}"#;
+    let (status, body) = post(addr, "/query", q);
+    assert_eq!(status, 200);
+    assert!(
+        body.contains(r#"[20000]],"error":{"code":"MemoryLimit""#),
+        "{}",
+        &body[body.len().saturating_sub(300)..]
+    );
+}

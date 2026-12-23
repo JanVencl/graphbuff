@@ -430,7 +430,9 @@ impl SeriesBuilder {
     pub fn reserve(&mut self, points: usize, check: Check<'_>) -> Result<()> {
         room::<f64>(points.saturating_mul(1 + self.columns.len()), check)?;
         self.times.reserve_exact(points);
-        self.columns.iter_mut().for_each(|c| c.reserve_exact(points));
+        self.columns
+            .iter_mut()
+            .for_each(|c| c.reserve_exact(points));
         Ok(())
     }
 
@@ -475,7 +477,11 @@ impl SeriesBuilder {
             let chunk = match &order {
                 None => Chunk {
                     times: self.times[range.clone()].to_vec(),
-                    columns: self.columns.iter().map(|c| c[range.clone()].to_vec()).collect(),
+                    columns: self
+                        .columns
+                        .iter()
+                        .map(|c| c[range.clone()].to_vec())
+                        .collect(),
                 },
                 Some(order) => {
                     let order = &order[range];
@@ -702,6 +708,105 @@ mod tests {
             assert!(e.contains("two points at 1970-01-01T00:00:00.000000002Z"), "{e}");
         }
         assert!(build(&[(2, 0.0), (1, 0.0)], Duplicates::Error).is_ok());
+
+        // Newest first, with two points at one time.
+        let newest_first = [(3, 5.0), (2, 2.0), (2, 4.0), (1, 1.0)];
+        let last = build(&newest_first, Duplicates::Last).unwrap();
+        assert_eq!(pairs(&last), [(1, 1.0), (2, 4.0), (3, 5.0)]);
+        let first = build(&newest_first, Duplicates::First).unwrap();
+        assert_eq!(pairs(&first), [(1, 1.0), (2, 2.0), (3, 5.0)]);
+        assert!(build(&newest_first, Duplicates::Error).is_err());
+    }
+
+    /// `len` numbers in no order, with repeats.
+    fn mixed(len: usize) -> Vec<i64> {
+        let mut x = 1u64;
+        std::iter::repeat_with(|| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % len as u64) as i64
+        })
+        .take(len)
+        .collect()
+    }
+
+    #[test]
+    fn long_input_is_sorted_as_std_does() {
+        for len in [
+            SORT_RUN,
+            SORT_RUN + 1,
+            2 * SORT_RUN,
+            3 * SORT_RUN + 7,
+            5 * SORT_RUN - 1,
+        ] {
+            let mixed = mixed(len);
+            let ascending: Vec<i64> = (0..len as i64).collect();
+            // Two sorted halves, the later one first.
+            let halves = [&ascending[len / 2..], &ascending[..len / 2]].concat();
+            for times in [mixed, halves] {
+                let mut want: Vec<_> = times.iter().copied().zip(0..len).collect();
+                want.sort();
+                let mut got: Vec<_> = times.into_iter().zip(0..len).collect();
+                sort(&mut got, &|| Ok(())).unwrap();
+                assert!(got == want, "{len}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_input_keeps_the_rule_for_duplicates() {
+        let times = mixed(2 * SORT_RUN + 5);
+        let points: Vec<_> = times
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| (t, i as f64))
+            .collect();
+        let (mut first, mut last) = (
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::new(),
+        );
+        for &(t, v) in &points {
+            first.entry(t).or_insert(v);
+            last.insert(t, v);
+        }
+        for (rule, want) in [(Duplicates::First, first), (Duplicates::Last, last)] {
+            assert!(pairs(&build(&points, rule).unwrap()).into_iter().eq(want));
+        }
+        assert!(build(&points, Duplicates::Error).is_err());
+    }
+
+    /// Whichever call of the check fails, building ends with its error, and there is one at
+    /// least every [`SORT_RUN`] points of each pass.
+    #[test]
+    fn building_can_be_stopped() {
+        const LEN: usize = 2 * SORT_RUN + 5;
+        let mut newest_first: Vec<i64> = (0..LEN as i64).collect();
+        newest_first.reverse();
+        for (times, least) in [(mixed(LEN), 3 + 2 * 3), (newest_first, LEN / CHUNK_POINTS)] {
+            let build = |at: usize| {
+                let calls = std::cell::Cell::new(0);
+                let r = SeriesBuilder::from_columns(["v"], times.clone(), vec![vec![0.0; LEN]])
+                    .unwrap()
+                    .finish_with(&|| {
+                        calls.set(calls.get() + 1);
+                        match calls.get() == at {
+                            true => Err(Error::Cancelled("stop".into())),
+                            false => Ok(()),
+                        }
+                    });
+                (r, calls.get())
+            };
+            let (whole, calls) = build(0);
+            assert!(whole.is_ok() && calls >= least, "{calls}");
+            for at in [1, 2, 3, calls / 2, calls - 1, calls] {
+                let (stopped, made) = build(at);
+                assert!(
+                    matches!(stopped, Err(Error::Cancelled(_))) && made == at,
+                    "{at}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -746,6 +851,16 @@ mod tests {
         assert_ne!(cut.chunks()[0].len(), packed.chunks()[0].len());
         assert_eq!(cut, packed);
         assert_eq!(hash(&cut), hash(&packed));
+
+        // Cut elsewhere, but the last point or a time between differs.
+        for (i, time, value) in [(cut.len() - 1, 0, 1.0), (600, 1, 0.0)] {
+            let mut b = SeriesBuilder::new(["v"]).unwrap();
+            for (j, p) in cut.points().enumerate() {
+                let (time, value) = if i == j { (time, value) } else { (0, 0.0) };
+                b.push(p.time() + time, &[p.value(0) + value]).unwrap();
+            }
+            assert_ne!(cut, b.finish().unwrap());
+        }
 
         let gap = |v: f64| build(&[(1, v)], Duplicates::Last).unwrap();
         assert_eq!(gap(f64::NAN), gap(-f64::NAN));

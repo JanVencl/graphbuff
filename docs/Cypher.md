@@ -306,7 +306,7 @@ and one that no row has gives a column of gaps.
 * **Empty lists** give a series without points. `ts.fromRows([])` gives null, as nothing tells its
   columns, unless `columns` does
 * **Options** that are null, or a null map, take the defaults. Unknown ones are an error
-* **Long lists:** the query's timeout, cancelling and memory limit hold while they are read, but not
+* **Long lists:** the query's timeout, cancelling and memory limit hold while they are read, and
   while the points are then sorted. `ts.create` makes a series of a million points in about 0.1 s
   from lists that are there, and the series takes 8 bytes per point for the time and for each
   column. The maps for `ts.fromRows` take far more: a million with two columns about 0.8 GB
@@ -360,7 +360,8 @@ RETURN ts.fromJson('[[1704186000.5, "ACME", "101.5", 7, true], [1704186060, "ACM
   deeper than 127 levels is refused
 * **Long texts** are read without making maps: a million objects with a time and a value (31 MB of
   text) take about 0.15 s, and 32 MB of memory besides the text. The query's timeout, cancelling and
-  memory limit hold while they are read
+  memory limit hold in all `ts.*` functions: a call that would take far more memory than the
+  query may hold fails before it has taken it
 
 `ts.toJson(series, options)` writes a series as JSON text, with times in UTC and gaps as null:
 

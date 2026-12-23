@@ -441,7 +441,11 @@ fn write_value(out: &mut String, v: &Value, check: Check<'_>) -> Result<(), Erro
     Ok(())
 }
 
-fn write_props(out: &mut String, m: &BTreeMap<String, Value>, check: Check<'_>) -> Result<(), Error> {
+fn write_props(
+    out: &mut String,
+    m: &BTreeMap<String, Value>,
+    check: Check<'_>,
+) -> Result<(), Error> {
     out.push('{');
     for (i, (k, v)) in m.iter().enumerate() {
         if i > 0 {
@@ -649,6 +653,33 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn long_rows_can_be_stopped() {
+        const LEN: usize = 3 * interrupt::CHECK_EVERY;
+        let mut b = graphbuff_core::SeriesBuilder::new(["v"]).unwrap();
+        (0..LEN as i64).for_each(|i| b.push(i, &[1.0]).unwrap());
+        let list = ResultValue::List(vec![ResultValue::Int(1); LEN]);
+        for v in [ResultValue::Series(b.finish().unwrap().into()), list] {
+            let row = [v];
+            let (mut plain, mut same) = (String::new(), String::new());
+            write_row(&mut plain, &row);
+            write_row_checked(&mut same, &row).unwrap();
+            assert_eq!(plain, same);
+
+            let _checks = interrupt::enter(|| Err(Error::Cancelled("stop".into())));
+            let mut part = String::new();
+            assert!(matches!(
+                write_row_checked(&mut part, &row),
+                Err(Error::Cancelled(_))
+            ));
+            assert!(part.len() < plain.len() / 2);
+            // Rows of a query that has ended are written whole.
+            plain.clear();
+            write_row(&mut plain, &row);
+            assert_eq!(plain, same);
+        }
+    }
 
     #[test]
     fn parses_all_kinds() {

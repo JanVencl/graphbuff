@@ -276,3 +276,21 @@ fn constraints_hold_for_series() {
         }
     });
 }
+
+/// Series that differ only in a time between the first and the last are not the same.
+#[test]
+fn distinct_and_grouping_tell_times_apart() {
+    let series = |middle: i64| {
+        let mut b = SeriesBuilder::new(["v"]).unwrap();
+        for t in [0, middle, 100] {
+            b.push(t, &[1.0]).unwrap();
+        }
+        Value::from(b.finish().unwrap())
+    };
+    let list = Value::list(vec![series(5), series(6), series(5)]);
+    let params = std::collections::BTreeMap::from([("l".to_string(), list)]);
+    let db = graphbuff::Database::in_memory();
+    let count = |q: &str| db.execute_with_params(q, &params).unwrap().rows.len();
+    assert_eq!(count("UNWIND $l AS s RETURN DISTINCT s"), 2);
+    assert_eq!(count("UNWIND $l AS s RETURN s, count(*)"), 2);
+}

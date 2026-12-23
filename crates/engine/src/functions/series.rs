@@ -31,8 +31,9 @@ const TIME_KEY: &str = "time";
 ///
 /// Functions that go over points take `interrupt`, which fails when the query must stop
 /// ([`graphbuff_core::interrupt`]): they read input through [`checked`], call [`room`] before
-/// they take memory for all of it at once, and end series with
-/// [`SeriesBuilder::finish_with`](graphbuff_core::SeriesBuilder::finish_with).
+/// they take memory for all of it at once, end series with
+/// [`SeriesBuilder::finish_with`](graphbuff_core::SeriesBuilder::finish_with), and make lists
+/// with [`list`](graphbuff_core::interrupt::list).
 pub(super) fn series_function(
     name: &str,
     args: &[Value],
@@ -221,19 +222,20 @@ mod tests {
         let series = series_function("ts.fromjson", &arrays, &|| Ok(()))
             .unwrap()
             .unwrap();
-        // One call per part and one before the points are sorted; twice the parts for rows
-        // whose columns must be found first, and for times and values in lists of their own.
-        // JSON takes one more for each new column, and to end the lists.
+        // Of three parts: one call before each but the first while points are read, and while
+        // they are put into chunks; twice as many while reading rows whose columns must be
+        // found first, and times and values in lists of their own. One more before memory is
+        // taken for all points at once.
         for (name, args, calls) in [
             (
                 "ts.create",
                 vec![numbers.clone(), numbers, options.clone()],
-                4,
+                5,
             ),
             ("ts.fromrows", vec![rows, options], 7),
-            ("ts.fromjson", arrays, 5),
-            ("ts.fromjson", lists, 9),
-            ("ts.tojson", vec![series.clone()], 6),
+            ("ts.fromjson", arrays, 7),
+            ("ts.fromjson", lists, 11),
+            ("ts.tojson", vec![series.clone()], 4),
             ("ts.torows", vec![series.clone()], 3),
             ("ts.times", vec![series.clone()], 3),
             ("ts.values", vec![series.clone()], 3),

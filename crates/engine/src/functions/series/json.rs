@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 
-use graphbuff_core::interrupt::{CHECK_EVERY, Check, checked, room};
+use graphbuff_core::interrupt::{self, CHECK_EVERY, Check, checked, room};
 use graphbuff_core::temporal::{Temporal, TemporalKind};
 use graphbuff_core::{Error, Result, Series, SeriesBuilder, Tz, Value};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -1109,9 +1109,7 @@ pub(super) fn to_json(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
         Error::Runtime(m) => Error::Runtime(format!("{NAME}(): {m}")),
         e => e,
     })?;
-    // The value takes a copy.
-    room::<u8>(out.len(), interrupt)?;
-    Ok(Value::string(out))
+    interrupt::string(out, interrupt)
 }
 
 /// `[{"time":"2024-01-02T09:00Z","close":101.5}]`.

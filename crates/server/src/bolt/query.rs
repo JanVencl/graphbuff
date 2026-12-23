@@ -1,5 +1,7 @@
 //! Running queries: `RUN`, `PULL`/`DISCARD` streaming, `BEGIN`/`COMMIT`/`ROLLBACK`, summaries and plans.
 
+use graphbuff::checks::discard;
+
 use super::*;
 
 impl Conn<'_> {
@@ -643,8 +645,13 @@ impl RowSink for Streamer<'_, '_> {
         let request = self.request.as_mut().expect("opening waited for a request");
         request.left -= 1;
         if request.send {
-            let r = self.conn.send_record(&row)?;
-            self.io(r)?;
+            match self.conn.send_record(&row) {
+                Ok(r) => self.io(r)?,
+                Err(e) => {
+                    discard(row, &e);
+                    return Err(e);
+                }
+            }
         }
         Ok(())
     }

@@ -593,14 +593,19 @@ impl Executor<'_> {
 
     /// A property as read from the store.
     fn stored(&self, v: Option<Value>) -> Result<Value> {
-        // Work on a long series, such as comparing or hashing it, takes far longer than on
-        // the values that `check_interrupt` counts on.
-        if let (Some(Value::Series(s)), Some(interrupt)) = (&v, &self.interrupt)
-            && s.len() >= CHECK_EVERY
-        {
-            interrupt.check_now()?;
+        let v = v.unwrap_or_default();
+        self.check_long(std::slice::from_ref(&v))?;
+        Ok(v)
+    }
+
+    /// Fails if the query must stop and `values` have a long series: to compare or hash one
+    /// takes far longer than the values that `check_interrupt` counts on.
+    pub fn check_long(&self, values: &[Value]) -> Result<()> {
+        let long = |v: &Value| matches!(v, Value::Series(s) if s.len() >= CHECK_EVERY);
+        match &self.interrupt {
+            Some(interrupt) if values.iter().any(long) => interrupt.check_now(),
+            _ => Ok(()),
         }
-        Ok(v.unwrap_or_default())
     }
 
     pub fn property_of(&self, v: &Value, key: &str) -> Result<Value> {

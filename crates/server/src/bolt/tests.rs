@@ -101,12 +101,44 @@ fn series_are_maps() {
 }
 
 #[test]
+fn long_records_can_be_stopped() {
+    const LEN: usize = 3000;
+    let mut b = graphbuff::SeriesBuilder::new(["v"]).unwrap();
+    (0..LEN as i64).for_each(|i| b.push(i, &[1.0]).unwrap());
+    let series = std::sync::Arc::new(b.finish().unwrap());
+    let enc = Encoder {
+        element_ids: true,
+        utc: true,
+    };
+    let _checks = graphbuff::checks::enter(|| Err(Error::Cancelled("stop".into())));
+    for v in [
+        ResultValue::Series(series.clone()),
+        ResultValue::List(vec![ResultValue::Series(series)]),
+        ResultValue::List(vec![ResultValue::Int(1); LEN]),
+    ] {
+        assert!(matches!(
+            enc.write_result(&mut Vec::new(), &v),
+            Err(Error::Cancelled(_))
+        ));
+    }
+    assert!(
+        enc.write_result(
+            &mut Vec::new(),
+            &ResultValue::List(vec![ResultValue::Int(1); 100])
+        )
+        .is_ok()
+    );
+}
+
+#[test]
 fn records_are_written_as_their_values_encode() {
     let db = graphbuff::Database::in_memory();
     let long: String = "é".repeat(40_000);
-    let mut b = graphbuff::SeriesBuilder::new(["v"]).unwrap();
-    b.push(0, &[1.5]).unwrap();
-    b.push(1, &[f64::NAN]).unwrap();
+    let mut b = graphbuff::SeriesBuilder::new(["z", "a"])
+        .unwrap()
+        .zone(graphbuff::Tz::find("Europe/Prague"));
+    b.push(0, &[1.5, 2.5]).unwrap();
+    b.push(1, &[f64::NAN, 3.5]).unwrap();
     let series = Value::from(b.finish().unwrap());
     let params = BTreeMap::from([("long".to_string(), Value::string(long)), ("series".to_string(), series)]);
     db.execute_with_params(

@@ -1,5 +1,7 @@
 //! `POST /query`: runs a query and streams its rows.
 
+use graphbuff::checks::discard;
+
 use super::*;
 
 /// `POST /query`. Rows are written as the query produces them: a result that grows past
@@ -128,6 +130,7 @@ impl RowSink for Rows<'_, '_> {
         if let Err(e) = json::write_row_checked(&mut self.json, &row) {
             // No part of a row before the error.
             self.json.truncate(before);
+            discard(row, &e);
             return Err(e);
         }
         self.rows += 1;

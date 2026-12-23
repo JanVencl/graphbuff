@@ -8,10 +8,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::interrupt::{self, Check};
 use crate::series::compress::{BLOCK_HEADER, Block, write_times, write_values};
 use crate::series::{CHUNK_POINTS, Chunk, check_names};
 use crate::spatial::{Crs, Point};
-use crate::interrupt::{self, Check};
 use crate::{Error, NodeId, Path, RelId, Result, Series, SeriesBuilder, Temporal, Tz, Value};
 
 #[derive(Default)]
