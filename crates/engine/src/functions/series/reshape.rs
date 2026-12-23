@@ -20,7 +20,7 @@ pub(super) fn made(s: Series) -> Value {
 }
 
 /// `e`, an error of the core, with the function's name.
-fn named(function: &str, e: Error) -> Error {
+pub(super) fn named(function: &str, e: Error) -> Error {
     match e {
         Error::Runtime(m) => Error::Runtime(format!("{function}(): {m}")),
         e => e,

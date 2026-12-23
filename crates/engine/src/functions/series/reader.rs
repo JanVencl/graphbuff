@@ -34,16 +34,18 @@ pub(super) const DUPLICATES: &[(&str, Duplicates)] = &[
     ("error", Duplicates::Error),
 ];
 
+/// The option `timezone`.
+pub(super) fn zone_option(options: &Options<'_>) -> Result<Option<Tz>> {
+    let expected = "a named time zone such as 'Europe/Prague'";
+    options.parsed("timezone", expected, Tz::find)
+}
+
 impl Reader {
     pub fn new(function: &'static str, options: &Options<'_>) -> Result<Reader> {
         Ok(Reader {
             function,
             unit: options.choice("unit", UNITS)?,
-            zone: options.parsed(
-                "timezone",
-                "a named time zone such as 'Europe/Prague'",
-                Tz::find,
-            )?,
+            zone: zone_option(options)?,
             duplicates: options
                 .choice("duplicates", DUPLICATES)?
                 .unwrap_or_default(),

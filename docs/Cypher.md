@@ -660,6 +660,38 @@ RETURN {
   times 0.1 is 100000.0. The other functions round once per step
 * **Null** instead of the series or `n` gives null. An empty series works
 
+### Combining time series
+
+`ts.merge(list, options)` makes one series with the points of all in the list, such as one per month.
+Its columns are all that any of them has. A column that a series does not have is a gap at its points:
+
+```cypher
+WITH ts.create([date('2024-01-30'), date('2024-01-31')], {close: [100, 104]}) AS january,
+     ts.create([date('2024-01-31'), date('2024-02-01')], {close: [105, 103], volume: [7, 9]}) AS february
+RETURN ts.merge([january, february])
+```
+```json
+{"$type":"series",
+ "times":["2024-01-30T00:00Z","2024-01-31T00:00Z","2024-02-01T00:00Z"],
+ "columns":{"close":[100.0,105.0,103.0],"volume":[null,7.0,9.0]}}
+```
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `duplicates` | `'last'` | what a column gets when several series have a value at the same time: that of the `'last'` or the `'first'` of them in the list; their `'sum'`, `'avg'`, `'min'` or `'max'`; or `'error'` |
+| `timezone` | that of the series | the time zone of the new series |
+
+* **Gaps** never hide a value. Each column is settled for itself, among the series that have a value
+  there: `'last'` takes the last one, and `'avg'` divides by their number. It is a gap only if all have
+  one. `ts.create` and `ts.fromRows` differ: their `duplicates` keeps whole points
+* **Time zones:** a series without one takes that of the others. Two different ones are an error,
+  unless the option `timezone` names one. Points are at the same time if the instants are equal,
+  whatever the zones
+* **Null** in the list is left out. Null instead of the list, or a list without any series, gives null
+* **Empty series** add no points, but their columns
+* **Memory:** long stretches without points of other series are shared, not copied, so putting months
+  together is cheap
+
 ## Not supported
 
 What is missing fails rather than giving a wrong result. Features graphbuff knows about
