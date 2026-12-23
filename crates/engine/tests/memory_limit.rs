@@ -292,3 +292,35 @@ fn storing_a_long_series_stops_at_the_limit() {
         .unwrap();
     assert_eq!(r.rows[0][0], ResultValue::Bool(true));
 }
+
+/// Windows take memory for the result, for their starts if they are of time, and for what they
+/// hold, also when they are longer than the series.
+#[test]
+fn rolling_windows_stop_at_the_limit() {
+    let db = Database::open(StorageMode::InMemory).unwrap();
+    let mut b = graphbuff::SeriesBuilder::new(["v"]).unwrap();
+    for i in 0..500_000 {
+        b.push(i * 1_000_000_000, &[(i * 7919 % 1000) as f64])
+            .unwrap();
+    }
+    let params = BTreeMap::from([("s".to_string(), Value::from(b.finish().unwrap()))]);
+    // The result alone takes 4 MB.
+    for call in [
+        "ts.rolling($s, 10, 'avg')",
+        "ts.rolling($s, 200000, 'stdev')",
+        "ts.rolling($s, 100000000, 'median')",
+        "ts.rolling($s, '1h', 'max')",
+        "ts.rolling($s, '1mo', 'sum')",
+        "ts.expanding($s, 'min')",
+        "ts.expanding($s, 'median')",
+    ] {
+        let run = |mib: u64| {
+            let options = QueryOptions::default().with_max_memory(mib * MIB);
+            db.execute_with_options(&format!("RETURN size({call})"), &params, &options)
+        };
+        let before = accounting::thread_bytes();
+        assert!(matches!(run(2), Err(Error::MemoryLimit(_))), "{call}");
+        assert!(accounting::thread_bytes() - before < MIB as i64, "{call}");
+        assert_eq!(run(100).unwrap().rows[0][0], ResultValue::Int(500_000));
+    }
+}
