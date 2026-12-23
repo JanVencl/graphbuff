@@ -596,7 +596,8 @@ fn from_collected_nodes_to_a_property() {
     assert!(matches!(db.execute(q), Err(Error::Type(m)) if m.contains("`rows[0].time`")));
 }
 
-/// Every `cypher` block of the section in docs/Cypher.md gives the `json` block after it.
+/// Every `cypher` block of the section in docs/Cypher.md gives the `json` block after it, as
+/// a value or as text.
 #[test]
 fn documented_examples() {
     let doc = include_str!("../../../docs/Cypher.md").replace("\r\n", "\n");
@@ -621,6 +622,9 @@ fn documented_examples() {
         let mut row = String::new();
         json::write_row(&mut row, &result.rows[0]);
         let compact: String = expected.split_whitespace().collect();
-        assert_eq!(row, format!("[{compact}]"), "{query}");
+        match result.rows[0][0].as_str() {
+            Some(text) => assert_eq!(text, compact, "{query}"),
+            None => assert_eq!(row, format!("[{compact}]"), "{query}"),
+        }
     }
 }

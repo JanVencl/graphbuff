@@ -356,6 +356,32 @@ impl SeriesBuilder {
         Ok(SeriesBuilder { names, zone: None, duplicates: Duplicates::default(), times: Vec::new(), columns, ascending: true })
     }
 
+    /// A builder that has the points of `times` already, with `columns` of values in the
+    /// order of `names`, each as long as `times`.
+    pub fn from_columns<I>(
+        names: I,
+        times: Vec<i64>,
+        columns: Vec<Vec<f64>>,
+    ) -> Result<SeriesBuilder>
+    where
+        I: IntoIterator,
+        I::Item: Into<Arc<str>>,
+    {
+        let builder = SeriesBuilder::new(names)?;
+        if columns.len() != builder.names.len() || columns.iter().any(|c| c.len() != times.len()) {
+            return Err(Error::Runtime(
+                "a series needs a value per time in every column".into(),
+            ));
+        }
+        let ascending = times.is_sorted_by(|a, b| a < b);
+        Ok(SeriesBuilder {
+            times,
+            columns,
+            ascending,
+            ..builder
+        })
+    }
+
     /// Sets the series' time zone ([`Series::zone`]).
     pub fn zone(mut self, zone: Option<Tz>) -> Self {
         self.zone = zone;
@@ -453,6 +479,23 @@ mod tests {
             b.push(i as i64 * 10, &[i as f64]).unwrap();
         }
         b.finish().unwrap()
+    }
+
+    #[test]
+    fn whole_columns_make_the_same_series() {
+        let gap = f64::NAN;
+        let columns = || vec![vec![1.0, 2.0, 3.0], vec![gap, 5.0, 6.0]];
+        for times in [vec![1, 2, 3], vec![2, 1, 2]] {
+            let mut pushed = SeriesBuilder::new(["a", "b"]).unwrap();
+            for (i, t) in times.iter().enumerate() {
+                pushed.push(*t, &[columns()[0][i], columns()[1][i]]).unwrap();
+            }
+            let whole = SeriesBuilder::from_columns(["a", "b"], times, columns()).unwrap();
+            assert_eq!(whole.finish().unwrap(), pushed.finish().unwrap());
+        }
+        assert!(SeriesBuilder::from_columns(["a"], vec![1, 2, 3], columns()).is_err());
+        assert!(SeriesBuilder::from_columns(["a", "b"], vec![1, 2], columns()).is_err());
+        assert!(SeriesBuilder::from_columns(["a", "a"], vec![1, 2, 3], columns()).is_err());
     }
 
     fn build(points: &[(i64, f64)], rule: Duplicates) -> Result<Series> {

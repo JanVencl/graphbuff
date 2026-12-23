@@ -87,20 +87,42 @@ impl<'a> Options<'a> {
     /// Option `key`, a list of strings.
     pub fn strings(&self, key: &str) -> Result<Option<Vec<&'a str>>> {
         const EXPECTED: &str = "a list of strings";
+        let Some(items) = self.list(key, EXPECTED)? else {
+            return Ok(None);
+        };
+        let strings = items.iter().map(|v| self.element(key, EXPECTED, v));
+        strings.collect::<Result<_>>().map(Some)
+    }
+
+    /// Option `key`, a list of strings and nulls.
+    pub fn strings_or_nulls(&self, key: &str) -> Result<Option<Vec<Option<&'a str>>>> {
+        const EXPECTED: &str = "a list of strings or nulls";
+        let Some(items) = self.list(key, EXPECTED)? else {
+            return Ok(None);
+        };
+        let strings = items.iter().map(|v| match v {
+            Value::Null => Ok(None),
+            v => self.element(key, EXPECTED, v).map(Some),
+        });
+        strings.collect::<Result<_>>().map(Some)
+    }
+
+    fn list(&self, key: &str, expected: &str) -> Result<Option<&'a [Value]>> {
         match self.get(key) {
             None => Ok(None),
-            Some(Value::List(items)) => items
-                .iter()
-                .map(|v| match v {
-                    Value::String(s) => Ok(&**s),
-                    o => Err(Error::Type(self.message(&format!(
-                        "option `{key}` must be {EXPECTED}, not one with {}",
-                        o.type_name()
-                    )))),
-                })
-                .collect::<Result<_>>()
-                .map(Some),
-            Some(o) => Err(self.wrong(key, EXPECTED, o)),
+            Some(Value::List(items)) => Ok(Some(items)),
+            Some(o) => Err(self.wrong(key, expected, o)),
+        }
+    }
+
+    /// The string `v` in the list of option `key`.
+    fn element(&self, key: &str, expected: &str, v: &'a Value) -> Result<&'a str> {
+        match v {
+            Value::String(s) => Ok(s),
+            o => Err(Error::Type(self.message(&format!(
+                "option `{key}` must be {expected}, not one with {}",
+                o.type_name()
+            )))),
         }
     }
 

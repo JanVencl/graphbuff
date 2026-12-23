@@ -13,6 +13,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+graphbuff = { path = "../crates/engine", features = ["fuzzing"] }
 graphbuff-cypher = { path = "../crates/cypher" }
 graphbuff-core = { path = "../crates/core", features = ["fuzzing"] }
 graphbuff-server = { path = "../crates/server", features = ["fuzzing"] }
@@ -58,6 +59,13 @@ bench = false
 [[bin]]
 name = "storage"
 path = "fuzz_targets/storage.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "series_json"
+path = "fuzz_targets/series_json.rs"
 test = false
 doc = false
 bench = false

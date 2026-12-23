@@ -18,6 +18,7 @@ pub(super) fn list_function(name: &str, args: &[Value]) -> Result<Option<Value>>
                 Value::List(l) => Value::Int(l.len() as i64),
                 Value::String(s) => Value::Int(s.chars().count() as i64),
                 Value::Path(p) => Value::Int(p.rels.len() as i64),
+                Value::Series(s) if name == "size" => Value::Int(s.len() as i64),
                 o => return Err(wrong_type(name, o)),
             }
         }

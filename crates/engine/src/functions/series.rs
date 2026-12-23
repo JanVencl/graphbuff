@@ -1,13 +1,24 @@
-//! Time series functions, `ts.*`: `ts.create` and `ts.fromRows` make a series.
+//! Time series functions, `ts.*`.
+//!
+//! * `ts.create` and `ts.fromRows` make a series from Cypher values.
+//! * [`json`]: `ts.fromJson` and `ts.toJson`.
+//! * [`read`]: the functions that read a series, such as `ts.toRows` and `ts.at`.
+//! * [`reader`]: the options, times and values that all functions making a series read alike.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
-use graphbuff_core::temporal::{NANOS_PER_DAY, Temporal};
-use graphbuff_core::{Duplicates, Error, Result, SeriesBuilder, Tz, Value};
+use graphbuff_core::{Result, Value};
 
 use super::arity;
 use super::options::Options;
+use reader::Reader;
+
+mod json;
+mod read;
+mod reader;
+
+#[cfg(feature = "fuzzing")]
+pub(crate) use json::fuzz as fuzz_json;
 
 /// The column of a series made from a single list of values.
 const VALUE_COLUMN: &str = "value";
@@ -28,6 +39,16 @@ pub(super) fn series_function(
     match name {
         "ts.create" => create(args, interrupt).map(Some),
         "ts.fromrows" => from_rows(args, interrupt).map(Some),
+        "ts.fromjson" => json::from_json(args, interrupt).map(Some),
+        "ts.tojson" => json::to_json(args, interrupt).map(Some),
+        "ts.torows" => read::to_rows(args, interrupt).map(Some),
+        "ts.times" => read::times(args, interrupt).map(Some),
+        "ts.values" => read::values(args, interrupt).map(Some),
+        "ts.columns" => read::columns(args).map(Some),
+        "ts.first" => read::end(args, false).map(Some),
+        "ts.last" => read::end(args, true).map(Some),
+        "ts.info" => read::info(args, interrupt).map(Some),
+        "ts.at" => read::at(args).map(Some),
         _ => Ok(None),
     }
 }
@@ -64,15 +85,8 @@ fn create(args: &[Value], interrupt: &dyn Fn() -> Result<()>) -> Result<Value> {
     let Some(times) = times else {
         return Ok(Value::Null);
     };
-    if let Some((name, values)) = columns
-        .iter()
-        .find(|(_, values)| values.len() != times.len())
-    {
-        return Err(reader.error(format!(
-            "column `{name}` has {} value(s) for {} time(s)",
-            values.len(),
-            times.len()
-        )));
+    for (name, values) in &columns {
+        reader.same_length(name, values.len(), times.len())?;
     }
 
     let mut builder = reader.builder(columns.iter().map(|(name, _)| *name))?;
@@ -163,148 +177,11 @@ fn from_rows(args: &[Value], interrupt: &dyn Fn() -> Result<()>) -> Result<Value
     reader.finish(builder)
 }
 
-/// Reads the times and values of a new series, by the options that all functions making
-/// one take.
-struct Reader {
-    /// The function, for errors.
-    function: &'static str,
-    /// Nanoseconds per unit of integer times.
-    unit: Option<i64>,
-    zone: Option<Tz>,
-    duplicates: Duplicates,
-}
-
-impl Reader {
-    fn new(function: &'static str, options: &Options<'_>) -> Result<Reader> {
-        const UNITS: &[(&str, i64)] = &[
-            ("s", 1_000_000_000),
-            ("ms", 1_000_000),
-            ("us", 1_000),
-            ("ns", 1),
-        ];
-        const DUPLICATES: &[(&str, Duplicates)] = &[
-            ("last", Duplicates::Last),
-            ("first", Duplicates::First),
-            ("error", Duplicates::Error),
-        ];
-        Ok(Reader {
-            function,
-            unit: options.choice("unit", UNITS)?,
-            zone: options.parsed(
-                "timezone",
-                "a named time zone such as 'Europe/Prague'",
-                Tz::find,
-            )?,
-            duplicates: options
-                .choice("duplicates", DUPLICATES)?
-                .unwrap_or_default(),
-        })
-    }
-
-    fn builder<'a>(&self, names: impl Iterator<Item = &'a str>) -> Result<SeriesBuilder> {
-        let builder = SeriesBuilder::new(names.map(Arc::<str>::from)).map_err(|e| self.named(e))?;
-        Ok(builder.zone(self.zone).duplicates(self.duplicates))
-    }
-
-    fn finish(&self, builder: SeriesBuilder) -> Result<Value> {
-        Ok(Value::Series(Arc::new(
-            builder.finish().map_err(|e| self.named(e))?,
-        )))
-    }
-
-    /// The time `v` in nanoseconds since the epoch. `place` names it in errors.
-    fn time(&self, v: &Value, place: impl Fn() -> String) -> Result<i64> {
-        let nanos = match v {
-            Value::Int(n) => match self.unit {
-                Some(unit) => i128::from(*n) * i128::from(unit),
-                None => {
-                    return Err(self.error(format!(
-                        "`{}` is an integer: option `unit` must tell its unit ('s', 'ms', 'us' or 'ns')",
-                        place()
-                    )));
-                }
-            },
-            Value::Temporal(t @ Temporal::DateTime { .. }) => utc_nanos(t),
-            Value::Temporal(Temporal::LocalDateTime { days, nanos }) => {
-                self.local(*days, *nanos)?
-            }
-            Value::Temporal(Temporal::Date(days)) => self.local(*days, 0)?,
-            Value::String(_) => {
-                return Err(Error::Type(format!(
-                    "{}(): `{}` is a string; convert it with datetime()",
-                    self.function,
-                    place()
-                )));
-            }
-            o => {
-                let expected = "a date-time, a date or an integer";
-                return Err(self.wrong_type(&format!("`{}`", place()), expected, o));
-            }
-        };
-        i64::try_from(nanos).map_err(|_| {
-            self.error(format!(
-                "`{}` is outside the times of a series (years 1677 to 2262)",
-                place()
-            ))
-        })
-    }
-
-    /// The instant of a local time in the series' time zone, UTC without one. As in
-    /// `datetime({…, timezone: …})`, a time that the clocks skip moves on by the gap, and
-    /// of one that comes twice it is the earlier.
-    fn local(&self, days: i64, nanos: i64) -> Result<i128> {
-        Ok(match self.zone {
-            Some(zone) => utc_nanos(&Temporal::in_zone(days, nanos, zone, None)?),
-            None => epoch_nanos(days, nanos),
-        })
-    }
-
-    /// The number `v`, NaN for null. `place` names it in errors.
-    fn value(&self, v: &Value, place: impl Fn() -> String) -> Result<f64> {
-        match v {
-            Value::Null => Ok(f64::NAN),
-            Value::Int(n) => Ok(*n as f64),
-            Value::Float(f) => Ok(*f),
-            o => Err(self.wrong_type(&format!("`{}`", place()), "a number or null", o)),
-        }
-    }
-
-    fn error(&self, message: String) -> Error {
-        Error::Runtime(format!("{}(): {message}", self.function))
-    }
-
-    fn wrong_type(&self, what: &str, expected: &str, got: &Value) -> Error {
-        Error::Type(format!(
-            "{}(): {what} must be {expected}, not {}",
-            self.function,
-            got.type_name()
-        ))
-    }
-
-    /// `e`, an error of the builder, with the function's name.
-    fn named(&self, e: Error) -> Error {
-        match e {
-            Error::Runtime(m) => self.error(m),
-            e => e,
-        }
-    }
-}
-
-fn epoch_nanos(days: i64, nanos: i64) -> i128 {
-    i128::from(days) * i128::from(NANOS_PER_DAY) + i128::from(nanos)
-}
-
-/// The instant of a zoned date-time.
-fn utc_nanos(t: &Temporal) -> i128 {
-    match t.canonical() {
-        Temporal::DateTime { days, nanos, .. } => epoch_nanos(days, nanos),
-        _ => unreachable!("a zoned date-time"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+
+    use graphbuff_core::Error;
 
     use super::*;
 
@@ -339,8 +216,19 @@ mod tests {
                 .collect(),
         );
         let options = Value::map([("unit".to_string(), Value::from("s"))].into());
+        let list: Vec<String> = (0..POINTS).map(|i| i.to_string()).collect();
+        let list = list.join(",");
+        let texts = [
+            format!("[[{}]]", list.replace(',', "],[")),
+            format!(r#"{{"time":[{list}],"v":[{list}]}}"#),
+        ];
+        let [arrays, lists] = texts.map(|t| vec![Value::from(t), options.clone()]);
+        let series = series_function("ts.fromjson", &arrays, &|| Ok(()))
+            .unwrap()
+            .unwrap();
         // One call per part and one before the points are sorted; twice the parts for rows
-        // whose columns must be found first.
+        // whose columns must be found first, and for times and values in lists of their own.
+        // JSON takes one more for each new column, and to end the lists.
         for (name, args, calls) in [
             (
                 "ts.create",
@@ -348,6 +236,13 @@ mod tests {
                 4,
             ),
             ("ts.fromrows", vec![rows, options], 7),
+            ("ts.fromjson", arrays, 5),
+            ("ts.fromjson", lists, 9),
+            ("ts.tojson", vec![series.clone()], 6),
+            ("ts.torows", vec![series.clone()], 3),
+            ("ts.times", vec![series.clone()], 3),
+            ("ts.values", vec![series.clone()], 3),
+            ("ts.info", vec![series], 3),
         ] {
             for at in 1..=calls {
                 assert!(

@@ -18,6 +18,8 @@ on:
       - ".github/workflows/fuzz.yml"
       - "crates/core/src/**"
       - "crates/cypher/src/**"
+      - "crates/engine/src/functions/series/**"
+      - "crates/engine/src/json.rs"
       - "crates/server/src/bolt.rs"
       - "crates/server/src/fetch.rs"
       - "crates/server/src/http.rs"
@@ -38,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [parse_statement, bolt_message, http_request, fetch_response, mcp_message, storage]
+        target: [parse_statement, bolt_message, http_request, fetch_response, mcp_message, storage, series_json]
     steps:
       - uses: actions/checkout@v4
       - name: Install nightly Rust and cargo-fuzz

@@ -56,10 +56,7 @@ impl std::fmt::Display for ParseError {
 /// nesting deeper than 127 levels; the size is limited by the caller (the server's
 /// `max_body_bytes` for request bodies).
 pub fn parse(text: &str) -> Result<Json, ParseError> {
-    let err = |e: serde_json::Error| ParseError {
-        message: message(&e),
-        offset: offset(text, e.line(), e.column()),
-    };
+    let err = |e| parse_error(text, &e);
     let mut de = serde_json::Deserializer::from_str(text);
     let v = serde::Deserializer::deserialize_any(&mut de, JsonVisitor).map_err(err)?;
     de.end().map_err(err)?; // nothing but whitespace after the value
@@ -130,6 +127,14 @@ impl<'de> serde::de::DeserializeSeed<'de> for JsonSeed {
 
     fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Json, D::Error> {
         d.deserialize_any(JsonVisitor)
+    }
+}
+
+/// `e`, met in `text`, with its byte offset.
+pub(crate) fn parse_error(text: &str, e: &serde_json::Error) -> ParseError {
+    ParseError {
+        message: message(e),
+        offset: offset(text, e.line(), e.column()),
     }
 }
 
@@ -528,22 +533,48 @@ fn write_point(out: &mut String, p: &Point) {
 /// A series as `{"$type":"series","times":["1970-01-01T00:00Z"],"columns":{"close":[1.5]}}`,
 /// and `"zone"` if it has one. A gap is `null`.
 fn write_series(out: &mut String, s: &Series) {
+    let written = write_series_in(out, s, None, &|| Ok(()));
+    debug_assert!(written.is_ok(), "only an interrupt or a unit fails");
+}
+
+/// How many values of a series are written between two calls of `interrupt`.
+const INTERRUPT_EVERY: usize = 1024;
+
+/// [`write_series`] with calls of `interrupt`. With a `unit` (its name and nanoseconds), the
+/// times are integers in it and it is written as `"unit"`; a time that is not a whole
+/// number of them is an error.
+pub(crate) fn write_series_in(
+    out: &mut String,
+    s: &Series,
+    unit: Option<(&str, i64)>,
+    interrupt: &dyn Fn() -> Result<(), Error>,
+) -> Result<(), Error> {
     out.push_str(r#"{"$type":"series","#);
     if let Some(z) = s.zone() {
         out.push_str(r#""zone":"#);
         write_str(out, z.name());
         out.push(',');
     }
-    out.push_str(r#""times":["#);
-    for (i, t) in s.times().enumerate() {
+    if let Some((name, _)) = unit {
+        out.push_str(r#""unit":"#);
+        write_str(out, name);
+        out.push(',');
+    }
+    // The comma before element `i`, and a call of `interrupt` now and then.
+    let next = |out: &mut String, i: usize| {
         if i > 0 {
             out.push(',');
         }
-        // Every `i64` of nanoseconds is a date-time.
-        match Temporal::from_epoch_nanos(t.into()) {
-            Ok(t) => write_str(out, &t.to_string()),
-            Err(_) => out.push_str("null"),
+        if i.is_multiple_of(INTERRUPT_EVERY) {
+            interrupt()
+        } else {
+            Ok(())
         }
+    };
+    out.push_str(r#""times":["#);
+    for (i, t) in s.times().enumerate() {
+        next(out, i)?;
+        write_series_time(out, t, unit)?;
     }
     out.push_str(r#"],"columns":{"#);
     for (c, name) in s.names().iter().enumerate() {
@@ -553,14 +584,43 @@ fn write_series(out: &mut String, s: &Series) {
         write_str(out, name);
         out.push_str(":[");
         for (i, v) in s.values(c).enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            if v.is_nan() { out.push_str("null") } else { write_float(out, v) }
+            next(out, i)?;
+            write_series_value(out, v);
         }
         out.push(']');
     }
     out.push_str("}}");
+    Ok(())
+}
+
+/// The time `t` of a series: a UTC date-time, or an integer in `unit`.
+pub(crate) fn write_series_time(
+    out: &mut String,
+    t: i64,
+    unit: Option<(&str, i64)>,
+) -> Result<(), Error> {
+    match unit {
+        None => write_str(out, &Temporal::from_epoch_nanos(t.into())?.to_string()),
+        Some((_, nanos)) if t % nanos == 0 => {
+            let _ = write!(out, "{}", t / nanos);
+        }
+        Some((name, _)) => {
+            let t = Temporal::from_epoch_nanos(t.into())?;
+            return Err(Error::Runtime(format!(
+                "the time {t} is not a whole number of '{name}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A value of a series; a gap is `null`.
+pub(crate) fn write_series_value(out: &mut String, v: f64) {
+    if v.is_nan() {
+        out.push_str("null")
+    } else {
+        write_float(out, v)
+    }
 }
 
 #[cfg(test)]
