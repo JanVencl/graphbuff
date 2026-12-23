@@ -2,6 +2,7 @@
 //!
 //! * `ts.create` and `ts.fromRows` make a series from Cypher values.
 //! * [`collect`]: the aggregate `ts.collect`.
+//! * [`gaps`]: the functions about gaps, such as `ts.fill`.
 //! * [`json`]: `ts.fromJson` and `ts.toJson`.
 //! * [`read`]: the functions that read a series, such as `ts.toRows` and `ts.at`.
 //! * [`reshape`]: the functions that make a series of another, such as `ts.slice`.
@@ -17,6 +18,7 @@ use super::options::Options;
 use reader::Reader;
 
 mod collect;
+mod gaps;
 mod json;
 mod read;
 mod reader;
@@ -64,6 +66,9 @@ pub(super) fn series_function(
         "ts.rename" => reshape::rename(args).map(Some),
         "ts.shift" => reshape::shift(args, interrupt).map(Some),
         "ts.filter" => reshape::filter(args, interrupt).map(Some),
+        "ts.fill" => gaps::fill(args, interrupt).map(Some),
+        "ts.dropgaps" => gaps::drop_gaps(args, interrupt).map(Some),
+        "ts.gaps" => gaps::gaps(args, interrupt).map(Some),
         _ => Ok(None),
     }
 }
@@ -239,10 +244,15 @@ mod tests {
             days: 1,
             ..Duration::default()
         }));
+        let step = Value::Temporal(Temporal::Duration(Duration {
+            nanos: 1,
+            ..Duration::default()
+        }));
         // Of three parts: one call before each but the first while points are read, and while
         // they are put into chunks; twice as many while reading rows whose columns must be
         // found first, and times and values in lists of their own. One more before memory is
-        // taken for all points at once.
+        // taken for all points at once. `ts.gaps` finds a gap after each point but the last, and
+        // makes a list of them.
         for (name, args, calls) in [
             (
                 "ts.create",
@@ -259,6 +269,9 @@ mod tests {
             ("ts.info", vec![series.clone()], 3),
             ("ts.shift", vec![series.clone(), Value::Int(1)], 3),
             ("ts.shift", vec![series.clone(), day], 3),
+            ("ts.fill", vec![series.clone(), "linear".into()], 3),
+            ("ts.dropgaps", vec![series.clone()], 3),
+            ("ts.gaps", vec![series.clone(), step], 6),
             (
                 "ts.filter",
                 vec![series, "value".into(), ">".into(), Value::Int(5)],

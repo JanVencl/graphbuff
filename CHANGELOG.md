@@ -35,8 +35,13 @@ the same notes.
   of its points, `ts.select`, `ts.drop` and `ts.rename` change its columns, and `ts.shift` moves
   its values by points or its times by a duration. See
   [Cutting and reshaping time series](docs/Cypher.md#cutting-and-reshaping-time-series).
+- Functions for gaps in a time series: `ts.fill` fills them with the value before or after, on the
+  line between the two or with a number, `ts.dropGaps` drops points with gaps, and `ts.gaps` finds
+  where whole points are missing. See
+  [Gaps and missing points](docs/Cypher.md#gaps-and-missing-points).
 - In Rust: `SeriesBuilder::from_columns` starts from whole columns, and `Series` has `select`,
-  `rename`, `filter`, `shift_values` and `move_times`, which share what does not change.
+  `rename`, `filter`, `shift_values`, `move_times`, `fill` and `drop_gaps`, which share what does not
+  change.
 - A query's timeout, cancelling and memory limit hold during every long step on a time
   series: while its points are sorted, compressed, read from disk and written into HTTP and
   Bolt results, and before lists and texts such as those of `ts.toRows`, `ts.times` and

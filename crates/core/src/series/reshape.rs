@@ -138,6 +138,15 @@ impl Series {
         keep: impl Fn(f64) -> bool,
         check: Check<'_>,
     ) -> Result<Series> {
+        self.keep(|chunk, i| keep(chunk.columns[column][i]), check)
+    }
+
+    /// The points that pass `keep`, given as their chunk and place in it.
+    pub(super) fn keep(
+        &self,
+        keep: impl Fn(&Chunk, usize) -> bool,
+        check: Check<'_>,
+    ) -> Result<Series> {
         let mut chunks = Vec::new();
         // Copied points that do not fill a chunk yet.
         let mut times = Vec::new();
@@ -152,8 +161,7 @@ impl Series {
         for chunk in &self.chunks {
             check()?;
             kept.clear();
-            let values = chunk.column(column).iter().enumerate();
-            kept.extend(values.filter(|&(_, &v)| keep(v)).map(|(i, _)| i));
+            kept.extend((0..chunk.len()).filter(|&i| keep(chunk, i)));
             if kept.len() == chunk.len() {
                 chunks.extend(flush(&mut times, &mut columns));
                 chunks.push(chunk.clone());

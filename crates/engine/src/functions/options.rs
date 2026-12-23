@@ -84,6 +84,19 @@ impl<'a> Options<'a> {
         }
     }
 
+    /// Option `key`, an integer above zero.
+    pub fn positive(&self, key: &str) -> Result<Option<usize>> {
+        const EXPECTED: &str = "an integer above zero";
+        match self.get(key) {
+            None => Ok(None),
+            Some(Value::Int(n @ 1..)) => Ok(Some(usize::try_from(*n).unwrap_or(usize::MAX))),
+            Some(Value::Int(n)) => Err(Error::Semantic(
+                self.message(&format!("option `{key}` must be {EXPECTED}, not {n}")),
+            )),
+            Some(o) => Err(self.wrong(key, EXPECTED, o)),
+        }
+    }
+
     /// Option `key`, a list of strings.
     pub fn strings(&self, key: &str) -> Result<Option<Vec<&'a str>>> {
         const EXPECTED: &str = "a list of strings";

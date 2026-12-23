@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use graphbuff_core::interrupt::{Check, list};
 use graphbuff_core::temporal::Temporal;
-use graphbuff_core::{Error, Result, Series, Value};
+use graphbuff_core::{Error, Result, Series, Value, series};
 
 use super::super::arity;
 use super::super::options::Options;
@@ -40,7 +40,7 @@ pub(super) fn time_key<'a>(function: &str, options: &Options<'a>, s: &Series) ->
 }
 
 /// The time `t` as a date-time.
-fn date_time(s: &Series, t: i64) -> Result<Value> {
+pub(super) fn date_time(s: &Series, t: i64) -> Result<Value> {
     Ok(Value::Temporal(match s.zone() {
         Some(zone) => Temporal::at_instant_in(t.into(), zone)?,
         None => Temporal::from_epoch_nanos(t.into())?,
@@ -283,14 +283,7 @@ fn between(s: &Series, key: &str, time: i128, a: usize, b: usize) -> Result<Valu
     let (a, b) = (s.get(a).expect("a point"), s.get(b).expect("a point"));
     let (from, to) = (i128::from(a.time()), i128::from(b.time()));
     let share = (time - from) as f64 / (to - from) as f64;
-    let values = a.values().zip(b.values()).map(|(a, b)| {
-        let step = b - a;
-        // The difference of two very large numbers may not be one.
-        if step.is_finite() {
-            a + step * share
-        } else {
-            a * (1.0 - share) + b * share
-        }
-    });
+    let values = a.values().zip(b.values());
+    let values = values.map(|(a, b)| series::between(a, b, share));
     row(s, key, time as i64, values)
 }

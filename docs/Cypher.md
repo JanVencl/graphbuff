@@ -561,6 +561,59 @@ RETURN ts.rename(ts.create([0], {bid: [2], ask: [1]}, {unit: 's'}), {bid: 'ask',
 * **Memory:** what does not change is shared with the series given, so that slices and other columns of
   a long series are cheap. Stored in a property, each is a series of its own
 
+### Gaps and missing points
+
+Two things can be missing in a time series:
+
+* **a value**, where a point is there but has null in a column. That is a gap, for `ts.fill` and
+  `ts.dropGaps`
+* **a whole point**, where a time that you would expect is not in the series at all. `ts.gaps` finds
+  those
+
+| Function | Gives |
+|----------|-------|
+| `ts.fill(s, 'previous', options)` | the series with each gap filled with the value before it |
+| `ts.fill(s, 'next', options)` | with the value after it |
+| `ts.fill(s, 'linear', options)` | with values on the line between the two, by time as in `ts.at` |
+| `ts.fill(s, number, options)` | with this number |
+| `ts.dropGaps(s, options)` | the points without a gap |
+| `ts.gaps(s, step)` | a list of maps, one for each two neighbours further apart than the duration `step`: their times `from` and `to`, and how many points are `missing` between them |
+
+```cypher
+WITH ts.create([date('2024-01-02'), date('2024-01-03'), date('2024-01-04'), date('2024-01-08')], {close: [100, null, null, 106], volume: [null, 7, 9, 8]}) AS s
+RETURN {
+  previous: ts.values(ts.fill(s, 'previous'), 'close'),
+  linear: ts.values(ts.fill(s, 'linear'), 'close'),
+  one: ts.values(ts.fill(s, 'next', {limit: 1}), 'close'),
+  zero: ts.values(ts.fill(s, 0, {columns: ['volume']}), 'volume'),
+  whole: ts.times(ts.dropGaps(s)),
+  missing: ts.gaps(s, duration('P1D'))
+}
+```
+```json
+{"linear":[100.0,101.0,102.0,106.0],
+ "missing":[{"from":"2024-01-04T00:00Z","missing":3,"to":"2024-01-08T00:00Z"}],
+ "one":[100.0,null,106.0,106.0],
+ "previous":[100.0,100.0,100.0,106.0],
+ "whole":["2024-01-08T00:00Z"],
+ "zero":[0.0,7.0,9.0,8.0]}
+```
+
+* **Ends:** a gap at the start has no value before it, and one at the end none after it. They stay
+  gaps if the filling needs that value, `'linear'` both. A number fills them too
+* **Option `limit`** of `ts.fill` is the most points to fill in one gap. A longer gap is filled in
+  part: the points next to the value they get, so the last ones for `'next'`, and otherwise the first
+  ones. The rest stay gaps
+* **Option `columns`** of `ts.fill` and `ts.dropGaps` is a list of the columns to look at; all without
+  it
+* **Option `when`** of `ts.dropGaps` is `'any'` (default), which drops a point with a gap in any of the
+  columns, or `'all'`, which drops it only if all of them have one
+* **Missing points** are the times one step, two steps and so on after `from` that are before `to`.
+  Steps with months or days follow the calendar of the series' zone, or UTC without one. `ts.gaps`
+  knows no weekends or holidays, and does not see what is missing before the first point or after the
+  last
+* **Null** instead of the series, the filling or the step gives null. An empty series works
+
 ## Not supported
 
 What is missing fails rather than giving a wrong result. Features graphbuff knows about
