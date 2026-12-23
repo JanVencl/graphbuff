@@ -7,79 +7,48 @@ the same notes.
 
 ### Added
 
-- Time series as values: `Value::Series` holds a `Series` (points in time order with named
-  float columns), made in Cypher (below) or in Rust with `SeriesBuilder` and passed as a
-  query parameter. It can be stored with `SET n.p = $s` and read back (`ResultValue::Series`),
-  compared with `=`, sorted, and checked by constraints; `valueType` gives
-  `SERIES NOT NULL`. Property indexes skip series, so a search for one scans. HTTP and Bolt
-  return its times and columns. See [Cypher support](docs/Cypher.md).
-- `ts.create(times, values, options)` and `ts.fromRows(rows, options)` make a time series in
-  Cypher: from a list of times and one list of numbers or a map of them, and from a list of
-  maps such as `collect({time: b.at, close: b.close})` gives. Times are date-times, dates or
-  integers (with `unit`); `timezone`, `duplicates`, `time` and `columns` are the other
-  options. See [Creating time series](docs/Cypher.md#creating-time-series).
-- `ts.collect(time, value, options)`, an aggregate, makes a time series of the rows of each
-  group: `MATCH (b:Bar) RETURN b.symbol, ts.collect(b.at, {close: b.close})`. It takes far
-  less memory than `ts.fromRows(collect({…}))`. See
-  [Time series from rows](docs/Cypher.md#time-series-from-rows).
-- `ts.fromJson(text, options)` reads a time series from JSON text: a list of objects or of
-  arrays, an object of lists, or the form in query results. It turns properties with JSON
-  text into series: `SET s.prices = ts.fromJson(s.pricesJson, {time: 't', unit: 'ms'})`.
-  `ts.toJson(series, options)` writes one, whole or as a list of rows. See
-  [Time series from and to JSON](docs/Cypher.md#time-series-from-and-to-json).
-- Functions that read a time series: `ts.at` (the point at a time, or the one before or
-  after, the nearest, or one on the line between the two), `ts.toRows`, `ts.times`,
-  `ts.values`, `ts.columns`, `ts.first`, `ts.last` and `ts.info`. `size` gives the number of
-  points. See [Reading time series](docs/Cypher.md#reading-time-series).
-- Functions that cut and reshape a time series: `ts.slice`, `ts.tail` and `ts.filter` keep some
-  of its points, `ts.select`, `ts.drop` and `ts.rename` change its columns, and `ts.shift` moves
-  its values by points or its times by a duration. See
-  [Cutting and reshaping time series](docs/Cypher.md#cutting-and-reshaping-time-series).
-- Functions for gaps in a time series: `ts.fill` fills them with the value before or after, on the
-  line between the two or with a number, `ts.dropGaps` drops points with gaps, and `ts.gaps` finds
-  where whole points are missing. See
-  [Gaps and missing points](docs/Cypher.md#gaps-and-missing-points).
-- Functions for changes along a time series: `ts.diff`, `ts.pctChange` and `ts.logReturn` compare
-  each value with one before, and `ts.cumSum`, `ts.cumProd`, `ts.cumMax` and `ts.cumMin` give
-  totals so far. See
-  [Changes and running totals](docs/Cypher.md#changes-and-running-totals).
-- `ts.merge([a, b, …], options)` makes one time series with the points and columns of several.
-  Values at the same time are settled by `duplicates`: the last or first of them, their sum,
-  average, minimum or maximum, or an error. See
-  [Combining time series](docs/Cypher.md#combining-time-series).
-- `ts.join([a, b, …], options)` puts the columns of several time series side by side, at the
-  times of any, all or the first of them. `fill` fills in where one has no point, and `prefixes`
-  keeps column names apart. Series with the same times are shared, not copied.
-- `ts.bucket(time, period, options)` gives the start of the hour, day, month or other period that a
-  time is in, to group rows by: `WITH ts.bucket(t.at, '1h') AS hour, avg(t.price) AS price`. Periods
-  are strings such as `'5m'`, `'1d'` and `'1mo'` or durations, and follow the calendar of a time
-  zone. `ts.gaps` takes them too. See [Periods](docs/Cypher.md#periods).
-- `ts.resample(series, period, options)` gives one point per hour, day, month or other period:
-  the first, last, smallest or largest value of a column, the sum, average, median, count or
-  deviation. Columns called open, high, low, close and volume get the right one without asking.
-  See [Resampling time series](docs/Cypher.md#resampling-time-series).
-- `ts.ohlc(series, period, options)` makes bars of a time series of prices, such as trades: open,
-  high, low, close and volume per minute, day or other period.
-- `ts.rolling(series, window, agg, options)` gives moving averages and other aggregates over the last
-  points, hours or days at each point, and `ts.expanding(series, agg, options)` over all so far. The
-  time does not grow with the window. See [Rolling windows](docs/Cypher.md#rolling-windows).
-- In Rust: `SeriesBuilder::from_columns` starts from whole columns, and `Series` has `select`,
-  `rename`, `filter`, `shift_values`, `move_times`, `fill`, `drop_gaps`, `changes`, `cumulate`,
-  `merge`, `join`, `resample` and `rolling`, which share what does not change.
-- A query's timeout, cancelling and memory limit hold during every long step on a time
-  series: while its points are sorted, compressed, read from disk and written into HTTP and
-  Bolt results, and before lists and texts such as those of `ts.toRows`, `ts.times` and
-  `ts.toJson` are made. The same holds for long lists in results. Sorting points that come in
-  no order, and comparing series, is faster.
-- Series are stored compressed: times as changes of their steps, values as their XOR with
-  an earlier one. One-minute prices with two decimals (open, high, low, close, volume) take
-  about 9 bytes per point instead of 48, and data that does not compress is stored as it
-  is. Series stored uncompressed by earlier development builds are still read. See
-  [Storage modes](docs/Storage.md#time-series).
-- Long series are shown as summaries (number of points, first and last time, columns, time
-  zone): over MCP those of more than 16 values, and in the tables of `graphbuff-cli` all of
-  them. The CLI's `plain`, `csv` and `json` output, HTTP and Bolt keep every point. See
-  [MCP](docs/MCP.md) and [Command-line client](docs/CLI.md).
+- **Time series:** a value with many points in time order and named columns of numbers, kept in a
+  property of a node or relationship. The new guide [Time series](docs/TimeSeries.md) shows how to use
+  them, also how to move prices kept as JSON text, and
+  [Supported Cypher](docs/Cypher.md#creating-time-series) lists every function and option:
+  - **Making one:** `ts.create` from lists, `ts.fromRows` from maps, `ts.fromJson` from JSON text, and the
+    aggregate `ts.collect` from the rows of each group, with far less memory than
+    `ts.fromRows(collect({…}))`. `ts.toJson` writes JSON text again.
+  - **Reading:** `ts.at` (at a time, or the point before, after or nearest, or a value on the line
+    between two), `ts.first`, `ts.last`, `ts.toRows`, `ts.times`, `ts.values`, `ts.columns`, `ts.info`, and
+    `size` for the number of points.
+  - **Parts and columns:** `ts.slice`, `ts.tail`, `ts.filter`, `ts.select`, `ts.drop`, `ts.rename`, and
+    `ts.shift`, which moves values by points or times by a duration.
+  - **Gaps:** `ts.fill`, `ts.dropGaps`, and `ts.gaps`, which finds where whole points are missing.
+  - **Changes and totals:** `ts.diff`, `ts.pctChange`, `ts.logReturn`, `ts.cumSum`, `ts.cumProd`,
+    `ts.cumMax`, `ts.cumMin`.
+  - **Periods** such as `'5m'`, `'1d'` and `'1mo'`, which follow the calendar of a time zone:
+    `ts.resample` makes one point of each, `ts.ohlc` bars of prices, and `ts.bucket` groups rows by them.
+  - **Windows:** `ts.rolling` gives moving averages and other aggregates over the last points or time, and
+    `ts.expanding` over all so far. The time per point does not grow with the window, except a little
+    for the median.
+  - **Several series:** `ts.merge` puts their points into one, which also adds points to a stored
+    series, and `ts.join` puts their columns side by side.
+- **Time series outside Cypher functions:**
+  - They can be compared with `=`, sorted and checked by constraints. `valueType` gives `SERIES NOT NULL`.
+    Property indexes skip them, so a search for one scans.
+  - HTTP and Bolt return their times and columns. Over MCP series of more than 16 values are shown as
+    summaries, and in the tables of `graphbuff-cli` all are; its `plain`, `csv` and `json` output keeps every
+    point. See [MCP](docs/MCP.md) and [Command-line client](docs/CLI.md).
+  - They are stored compressed: one-minute prices with two decimals (open, high, low, close, volume)
+    take about 9 bytes per point instead of 48. Adding a point writes the whole series anew.
+    Series stored uncompressed by earlier development builds are still read. See
+    [Storage modes](docs/Storage.md#time-series).
+  - A query's timeout, cancelling and memory limit hold during every long step on them, from sorting
+    and compressing to writing results.
+  - In Rust: `Value::Series` and `ResultValue::Series` hold a `Series`, made with `SeriesBuilder` point by
+    point or from whole columns, and passed as a parameter. `Series` has methods for what the
+    functions do, such as `filter`, `merge`, `resample` and `rolling`.
+- `tsbench` (example) compares prices kept as a series, as lists and as JSON text: time to write,
+  extend and read them, and size on disk. See
+  [Size and speed](docs/TimeSeries.md#size-and-speed).
+- The timeout, cancelling and memory limit of a query also hold while long lists in results are
+  written.
 - Env `GRAPHBUFF_MCP_BIND` overrides `mcp.bind`, so a container turns on the MCP endpoint
   without a config file of its own: `docker run -e GRAPHBUFF_MCP_BIND=0.0.0.0:7476 -p
   127.0.0.1:7476:7476 …`. Empty, it leaves the file's setting. See [MCP](docs/MCP.md).

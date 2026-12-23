@@ -1,6 +1,8 @@
 """Smoke suite: the official Neo4j Python driver against graphbuff-server over Bolt."""
 
 import datetime
+import os
+import re
 import threading
 
 import pytest
@@ -408,3 +410,28 @@ def test_system_database_rejects_queries(driver):
     with driver.session(database="system") as s:
         with pytest.raises(ex.ClientError):
             s.run("MATCH (n) RETURN n").consume()
+
+
+# --- the guide --------------------------------------------------------------
+
+def test_time_series_guide(driver, session, server, capsys):
+    """The Python example of docs/TimeSeries.md prints what the guide shows."""
+    guide = os.path.join(os.path.dirname(__file__), "..", "..", "..", "docs", "TimeSeries.md")
+    with open(guide, encoding="utf-8") as f:
+        code, shown = re.search(r"```python\n(.*?)```\n```text\n(.*?)```", f.read(), re.S).groups()
+    code = code.replace("bolt://127.0.0.1:7687", server["bolt"])
+    code = code.replace('("admin", "change-me")', repr(server["auth"]))
+    exec(compile(code, guide, "exec"), {})
+    assert capsys.readouterr().out == shown
+
+    # A map that the driver got makes the same series.
+    stored = "MATCH (s:Stock {symbol: 'PY'}) RETURN "
+    prices = session.run(stored + "s.prices").single()[0]
+    again = stored + "ts.create($p.times, $p.columns, {timezone: $p.zone}) = s.prices"
+    assert session.run(again, p={"zone": None, **prices}).single()[0] is True
+
+    # Batches run as auto-commit queries only.
+    batches = "MATCH (s:Stock) CALL (s) { SET s.seen = true } IN TRANSACTIONS OF 1 ROWS RETURN count(*)"
+    assert session.run(batches).single()[0] == 1
+    with pytest.raises(ex.Neo4jError):
+        driver.execute_query(batches)

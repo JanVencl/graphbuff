@@ -65,6 +65,8 @@ Questions and ideas are welcome in [Discussions](https://github.com/JanVencl/gra
 * **bulk CSV import** ([details](./docs/Import.md))
 * **vector search** ([details](./docs/Vectors.md)) and **text embeddings** with local models ([details](./docs/Embeddings.md))
 * **full-text search** ([details](./docs/FullText.md))
+* **time series** as values: prices or sensor readings on a node, with resampling, bars, rolling
+  windows and joins in Cypher ([guide](./docs/TimeSeries.md))
 * [More features](./docs/Features.md)
 
 ## Quick start
@@ -111,6 +113,7 @@ More in [Command-line client](./docs/CLI.md).
 | [Vector search](./docs/Vectors.md) | similarity functions and vector indexes |
 | [Text embeddings](./docs/Embeddings.md) | `vector.embed` with local models, the model folder |
 | [Full-text search](./docs/FullText.md) | full-text indexes, query syntax, analyzers |
+| [Time series](./docs/TimeSeries.md) | creating, storing and computing with series, moving from JSON |
 | [Supported Cypher](./docs/Cypher.md) | clauses, functions, procedures, what is missing |
 | [Layout](./docs/Architecture.md) | crates, storage internals, concurrency, execution |
 

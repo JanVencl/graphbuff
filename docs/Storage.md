@@ -112,3 +112,6 @@ most 1,024 points. Each chunk decodes without the others.
 Reading back gives the same bits, NaN payloads and `-0.0` included. Series that a
 development build stored uncompressed are still read, and are written compressed when
 their node or relationship is next written.
+
+A series is one value: a change to it writes all of it to the log, and persistent storage reads all of it
+for any part. For how much that is, see [Size and speed](TimeSeries.md#size-and-speed).

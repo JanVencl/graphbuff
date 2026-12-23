@@ -37,6 +37,8 @@ BENCHMARKS = {
                 [], ["20000"]),
     "valuebench": ("queries moving strings, lists and maps through operators", [],
                    [], ["--people", "10000", "--reps", "3"]),
+    "tsbench": ("time series as series, lists and JSON on a node", [],
+                ["--lengths", "1000,10000,100000,1000000"], ["--lengths", "1000,10000", "--reps", "3"]),
     "gpubench": ("GPU kernels vs CPU kernels", ["gpu"],
                  [], ["--people", "50000", "--reps", "3"]),
     "vecbench": ("vector index queries vs ORDER BY similarity, CPU and GPU", ["gpu"],

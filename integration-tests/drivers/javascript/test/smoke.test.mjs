@@ -1,6 +1,7 @@
 // Smoke suite: the official Neo4j JavaScript driver against graphbuff-server over Bolt.
 
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import { after, before, beforeEach, describe, test } from 'node:test'
 import neo4j from 'neo4j-driver'
 import { startServer, TOKEN } from './server.mjs'
@@ -559,5 +560,22 @@ describe('reactive', () => {
     } finally {
       await new Promise((resolve, reject) => rx.close().subscribe({ complete: resolve, error: reject }))
     }
+  })
+})
+
+describe('the guide', () => {
+  test('the JavaScript example of docs/TimeSeries.md prints what the guide shows', async () => {
+    const guide = fs.readFileSync(new URL('../../../../docs/TimeSeries.md', import.meta.url), 'utf8')
+      .replaceAll('\r\n', '\n')
+    const [, code, shown] = /```javascript\n(.*?)```\n```text\n(.*?)```/s.exec(guide)
+    const body = code
+      .replace("import neo4j from 'neo4j-driver'\n", '')
+      .replace('bolt://127.0.0.1:7687', server.bolt)
+      .replace("neo4j.auth.basic('admin', 'change-me')", 'auth')
+    const lines = []
+    const console = { log: (...values) => lines.push(values.join(' ')) }
+    const AsyncFunction = (async () => {}).constructor
+    await new AsyncFunction('neo4j', 'auth', 'console', body)(neo4j, auth, console)
+    assert.equal(lines.join('\n') + '\n', shown)
   })
 })

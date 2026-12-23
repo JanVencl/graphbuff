@@ -195,7 +195,7 @@ feature are in [`integration-tests/tck`](../integration-tests/tck/README.md).
   coordinate system, sized to the points, is kept in memory for the last commit and updated
   with each commit's changes; inside a transaction, and in queries that write, the query
   scans the label instead
-* **Time series:** a series (`valueType` gives `SERIES NOT NULL`) is points in time order with
+* **Time series** ([guide](TimeSeries.md)): a series (`valueType` gives `SERIES NOT NULL`) is points in time order with
   named columns of floats. `ts.create` makes one from lists, `ts.fromRows` from maps and
   `ts.fromJson` from JSON text ([Creating time series](#creating-time-series)), which `ts.toJson`
   writes. `ts.at`, `ts.toRows` and others read one ([Reading time series](#reading-time-series)),
@@ -240,6 +240,9 @@ feature are in [`integration-tests/tck`](../integration-tests/tck/README.md).
   is kept in memory and updated with each commit. More in [Full-text search](FullText.md).
 
 ## Creating time series
+
+This section and those below are the reference of all `ts.*` functions. The guide
+[Time series](TimeSeries.md) shows how they go together, from the first series to a graph of them.
 
 `ts.create(times, values, options)` takes a list of times and a list of numbers as long. The
 column is named `value`:

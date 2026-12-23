@@ -45,6 +45,7 @@ so the page can read them), and `OPTIONS` preflights are answered without creden
 origins get no CORS headers, so the browser keeps their pages from reading responses. Send
 credentials as an `Authorization` header from the page; the server sets no cookies.
 
+How time series are sent and received is in [Time series](TimeSeries.md#over-http-and-bolt).
 Transactions, timeouts, how values and errors look, security and the implementation are
 described in [Features](Features.md).
 
