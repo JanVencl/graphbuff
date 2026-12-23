@@ -21,7 +21,10 @@ pub(crate) const FUNCTIONS: &[Entry] = &[
     ("stDev", "Aggregating", "stDev(input :: FLOAT) :: FLOAT", "The standard deviation of a sample."),
     ("stDevP", "Aggregating", "stDevP(input :: FLOAT) :: FLOAT", "The standard deviation of a whole population."),
     ("sum", "Aggregating", "sum(input :: INTEGER | FLOAT | DURATION) :: INTEGER | FLOAT | DURATION", "The sum of numbers or durations."),
+    ("ts.avgAll", "Aggregating", "ts.avgAll(series :: SERIES, options = null :: MAP) :: SERIES", "The average of time series, per time and column. Where one of them has no value, it is a gap, or what the option `missing` says."),
     ("ts.collect", "Aggregating", "ts.collect(time :: ZONED DATETIME | LOCAL DATETIME | DATE | INTEGER, value :: INTEGER | FLOAT | MAP, options = null :: MAP) :: SERIES", "A time series with a point per row: a number, or a map with a key per column."),
+    ("ts.mergeAll", "Aggregating", "ts.mergeAll(series :: SERIES, options = null :: MAP) :: SERIES", "One time series with the points of all."),
+    ("ts.sumAll", "Aggregating", "ts.sumAll(series :: SERIES, options = null :: MAP) :: SERIES", "The sum of time series, per time and column. Where one of them has no value, it is a gap, or what the option `missing` says."),
     // ---- graph ----
     ("degree", "Graph", "degree(node :: NODE) :: INTEGER", "The number of relationships of a node (graphbuff)."),
     ("elementId", "Graph", "elementId(input :: NODE | RELATIONSHIP) :: STRING", "The element id of a node or relationship."),

@@ -7,7 +7,7 @@ use graphbuff_core::series::{percentile_cont, stdev};
 use graphbuff_core::{Error, Result, Value};
 use graphbuff_cypher::ast::{Expr, MapProjectionItem};
 
-use crate::functions::Collector;
+use crate::functions::{Collector, GatherKind, Gatherer};
 use crate::ops::order_cmp;
 
 /// One aggregate call found in a projection.
@@ -36,6 +36,7 @@ pub(crate) fn extract_aggregates(e: &Expr, aggs: &mut Vec<AggSpec>) -> Result<Ex
                 let several = match name.as_str() {
                     "percentilecont" | "percentiledisc" => Some((2..=2, "exactly two")),
                     "ts.collect" => Some((2..=3, "two or three")),
+                    "ts.mergeall" | "ts.sumall" | "ts.avgall" => Some((1..=2, "one or two")),
                     _ => None,
                 };
                 if let Some((count, expected)) = several {
@@ -218,6 +219,8 @@ enum Acc {
     },
     /// `ts.collect`.
     Series(Box<Collector>),
+    /// `ts.mergeAll`, `ts.sumAll` and `ts.avgAll`.
+    Gather(Box<Gatherer>),
 }
 
 pub(crate) struct Accumulator {
@@ -259,6 +262,9 @@ impl Accumulator {
                 cont: spec.name == "percentilecont",
             },
             "ts.collect" => Acc::Series(Box::default()),
+            "ts.mergeall" => Acc::Gather(Box::new(Gatherer::new(GatherKind::Merge))),
+            "ts.sumall" => Acc::Gather(Box::new(Gatherer::new(GatherKind::Sum))),
+            "ts.avgall" => Acc::Gather(Box::new(Gatherer::new(GatherKind::Avg))),
             other => {
                 return Err(Error::Semantic(format!(
                     "unknown aggregate function '{other}'"
@@ -330,6 +336,18 @@ impl Accumulator {
             }
             return points.add(time, value, args.get(2).unwrap_or(&Value::Null));
         }
+        if let Acc::Gather(result) = &mut self.acc {
+            let Value::List(args) = &v else {
+                unreachable!("planned as a list")
+            };
+            if let Some(seen) = &mut self.seen
+                && !args[0].is_null()
+                && !insert_new(seen, &args[0])
+            {
+                return Ok(());
+            }
+            return result.add(&args[0], args.get(1).unwrap_or(&Value::Null));
+        }
         if let Some(seen) = &mut self.seen
             && !insert_new(seen, &v)
         {
@@ -389,7 +407,9 @@ impl Accumulator {
                 }
             }
             Acc::Collect(items) => items.push(v),
-            Acc::Percentile { .. } | Acc::Series(_) => unreachable!("handled above"),
+            Acc::Percentile { .. } | Acc::Series(_) | Acc::Gather(_) => {
+                unreachable!("handled above")
+            }
             Acc::Stdev { values, .. } => match v.as_float() {
                 Some(f) => values.push(f),
                 None => {
@@ -406,6 +426,7 @@ impl Accumulator {
     pub fn finish(self) -> Result<Value> {
         Ok(match self.acc {
             Acc::Series(points) => points.finish()?,
+            Acc::Gather(result) => result.finish()?,
             Acc::Count(n) => Value::Int(n),
             Acc::Sum {
                 int,

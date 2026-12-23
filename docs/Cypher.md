@@ -136,7 +136,7 @@ feature are in [`integration-tests/tck`](../integration-tests/tck/README.md).
   `COLLECT { … }` subqueries (a pattern with an optional `WHERE`, or a full read-only query; they
   see every outer variable)
 * **Aggregates:** `count`, `count(*)`, `sum`, `avg`, `min`, `max`, `collect`, `stdev`, `stdevp`,
-  `percentileCont`, `percentileDisc`, [`ts.collect`](#time-series-from-rows) (with `DISTINCT`), implicit grouping by the items without
+  `percentileCont`, `percentileDisc`, [`ts.collect`](#time-series-from-rows), [`ts.sumAll`, `ts.avgAll`, `ts.mergeAll`](#combining-the-time-series-of-many-rows) (with `DISTINCT`), implicit grouping by the items without
   aggregates. Next to an aggregate, only grouping keys, their properties, literals and
   parameters may appear (`RETURN me.age + count(*)` without `me` as a key is an error, as in
   Neo4j); a map projection groups by its own variable (`RETURN p {.name, friends:
@@ -785,6 +785,60 @@ For both functions:
 * **Empty series** add their columns, but no points. An `'inner'` join with one is empty
 * **Memory:** `ts.merge` shares long stretches without points of other series, so putting months
   together is cheap. `ts.join` shares times and values where series have the same times
+
+### Combining the time series of many rows
+
+These aggregates make one series of those in the rows of a group, like `sum()` does of numbers:
+
+| Function | Gives |
+|----------|-------|
+| `ts.sumAll(s, options)` | per time and column, the sum |
+| `ts.avgAll(s, options)` | the average |
+| `ts.mergeAll(s, options)` | the points of all, as `ts.merge` with a list and the same options |
+
+```cypher
+UNWIND [ts.create([1, 2, 3], [10, 11, 12], {unit: 's'}),
+        ts.create([1, 3, 4], [100, 110, 120], {unit: 's'})] AS s
+RETURN {
+  gap: ts.values(ts.sumAll(s)),
+  drop: ts.values(ts.sumAll(s, {missing: 'drop'})),
+  previous: ts.values(ts.sumAll(s, {missing: 'previous'})),
+  skip: ts.values(ts.sumAll(s, {missing: 'skip'})),
+  average: ts.values(ts.avgAll(s, {missing: 'skip'}))
+}
+```
+```json
+{"average":[55.0,11.0,61.0,120.0],
+ "drop":[110.0,122.0],
+ "gap":[110.0,null,122.0,null],
+ "previous":[110.0,111.0,122.0,132.0],
+ "skip":[110.0,11.0,122.0,120.0]}
+```
+
+The option `missing` of `ts.sumAll` and `ts.avgAll` says what happens at a time where a series of the group
+has no value, be it a gap or no point at all:
+
+| `missing` | Meaning |
+|-----------|---------|
+| `'gap'` (default) | the result is a gap there, but keeps the time. So a total never leaves out a part of it unseen |
+| `'drop'` | only times that all series have are in the result, as with `+`. A gap in one is a gap |
+| `'previous'` | the last value of that series goes on, also after its last point. Before its first value the result is a gap |
+| `'skip'` | what is there counts: a sum of fewer series, and an average divided by their number |
+
+* **Columns:** `ts.sumAll` and `ts.avgAll` need the same column names in all series, in any order. Choose
+  some with `ts.select`. `ts.mergeAll` takes any
+* **Order of the columns:** that of the series if all have the same columns in the same order, otherwise by
+  name
+* **Order of the rows** does not matter, with two exceptions: the last digits of a sum may differ, as
+  floats are rounded at each step, and in `ts.mergeAll` the values `'last'` (the default) and `'first'` of
+  `duplicates` follow the rows. `WITH s ORDER BY …` before it sets their order
+* **Null** instead of the series skips the row. A group without any series gives null. An empty series
+  counts as one without a value at any time
+* **Options** must be the same in all rows of a group. `timezone` is the zone of the result, and needed if
+  the series have different ones
+* **`DISTINCT`** counts equal series once. Two stocks with the same prices are equal, so it is seldom right
+  for a total
+* **Memory:** the aggregates keep a running result, not the series of all rows, except with `DISTINCT`
 
 ### Reading a part of a stored time series
 

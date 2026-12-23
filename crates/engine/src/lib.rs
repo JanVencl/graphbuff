@@ -113,11 +113,11 @@ pub use graphbuff_core::sllpa::{self, LabelMemory, SllpaSettings};
 pub use graphbuff_core::{
     Aggregate, Appended, BackupInfo, Borders, BoxedStore, BulkLoader, CheckReport,
     CommunityWeights, Crs, Csr, CsrAdjacency, DEFAULT_MAX_TRANSACTION_BYTES, Direction, Duplicates,
-    Entity, Error, Fill, GraphStore, HybridGraph, HybridOptions, IndexDef, IndexEntity, IndexKind,
-    Join, MemoryGraph, NodeId, Overlap, Path, PersistentGraph, PersistentOptions, Point, RelId,
-    RelWeights, Result, Scan, Series, SeriesBuilder, SeriesPoint, Snapshot, StorageMode,
-    SyncPolicy, Temporal, Total, UndirectedGraph, Value, ValueRange, Window, open_store, temporal,
-    tz, tz::Tz,
+    Entity, Error, Fill, Gather, Gathering, GraphStore, HybridGraph, HybridOptions, IndexDef,
+    IndexEntity, IndexKind, Join, MemoryGraph, Missing, NodeId, Overlap, Path, PersistentGraph,
+    PersistentOptions, Point, RelId, RelWeights, Result, Scan, Series, SeriesBuilder, SeriesPoint,
+    Snapshot, StorageMode, SyncPolicy, Temporal, Total, UndirectedGraph, Value, ValueRange, Window,
+    open_store, temporal, tz, tz::Tz,
 };
 pub use graphbuff_cypher as cypher;
 pub use graphbuff_cypher::ast::{ExistingDatabase, QueryMode};

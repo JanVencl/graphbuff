@@ -25,6 +25,9 @@
 //! A second table has the series again, written and read from Rust with the methods of
 //! `GraphStore`, without Cypher.
 //!
+//! A third table computes with whole series: one times a number, one plus another, and the sum of
+//! those of [`ROWS`] nodes, with `ts.sumAll` and by way of rows.
+//!
 //! Each time is the median, from the data in the program to the commit, or from the query to
 //! the answer in the program. There is no network: a server also has to send the texts and
 //! lists that a client reads whole. All answers are checked.
@@ -49,6 +52,11 @@ const FIRST: i64 = 1_704_153_600_000;
 const RANGE: usize = 100;
 /// Points of the rolling average.
 const WINDOW: usize = 20;
+/// Nodes with a series each, whose sum is computed, and the most points they may have together: in
+/// series, and as rows.
+const ROWS: usize = 100;
+const MAX_POINTS: usize = 10_000_000;
+const MAX_ROWS: usize = 1_000_000;
 /// Larger than any log here, so that no checkpoint falls into a measurement.
 const NO_CHECKPOINT: u64 = 1 << 40;
 
@@ -656,6 +664,67 @@ fn measure_api(store: &str, sync: SyncPolicy, n: usize, reps: usize) -> Column {
     [&times[..], &[log_one, log_batch, pages_one, pages_batch]].concat()
 }
 
+const COMPUTE_STEPS: [&str; 4] = [
+    "series * number, ms",
+    "series + series, ms",
+    "ts.sumAll of 100 series, ms",
+    "the same by way of rows, ms",
+];
+
+/// Measures computing with series of `n` prices, in the order of [`COMPUTE_STEPS`].
+fn measure_compute(store: &str, sync: SyncPolicy, n: usize, reps: usize) -> Column {
+    let kit = Kit::open(store, sync);
+    let points = prices(n);
+    kit.write(Kept::Series, &points);
+    let none = BTreeMap::new();
+    // Each with values and times of its own, as if written one by one.
+    let other = "ts.shift(ts.shift(ts.select(p.s, 'c'), duration('PT1M')), duration('PT-1M'))";
+    let copy = |nodes: usize| {
+        let query =
+            format!("MATCH (p:P) UNWIND range(1, {nodes}) AS i CREATE (:Q {{s: {other} + i}})");
+        kit.run(&query, &none);
+    };
+    // The last value, and the number of points.
+    let run = |query: &str, last: f64| {
+        median(reps, |_| {
+            let row = kit.run(query, &none).remove(0);
+            let got = row[0].as_float().expect("a value");
+            assert!(
+                (got - last).abs() < 1e-6 * last,
+                "{query}: {got}, not {last}"
+            );
+            assert_eq!(row[1].as_int(), Some(n as i64), "{query}");
+        })
+    };
+    let result = "RETURN ts.last(x).c, size(x)";
+    let last = points[n - 1].close;
+    copy(1);
+    let number = run(
+        &format!("MATCH (p:P) WITH ts.select(p.s, 'c') * 2.5 AS x {result}"),
+        last * 2.5,
+    );
+    let plus = run(
+        &format!("MATCH (p:P), (q:Q) WITH ts.select(p.s, 'c') + q.s AS x {result}"),
+        2.0 * last + 1.0,
+    );
+    let (mut sum, mut rows) = (None, None);
+    let total = ROWS as f64 * last + (ROWS * (ROWS + 1) / 2) as f64;
+    if n * ROWS <= MAX_POINTS {
+        kit.run("MATCH (q:Q) DELETE q", &none);
+        copy(ROWS);
+        let query = format!("MATCH (q:Q) WITH ts.sumAll(q.s) AS x {result}");
+        sum = Some(run(&query, total));
+    }
+    if n * ROWS <= MAX_ROWS {
+        let query = format!(
+            "MATCH (q:Q) UNWIND ts.toRows(q.s) AS r WITH r.time AS t, sum(r.c) AS c \
+             WITH ts.collect(t, {{c: c}}) AS x {result}"
+        );
+        rows = Some(run(&query, total));
+    }
+    vec![Some(number), Some(plus), sum, rows]
+}
+
 /// `v` with three digits that count, and commas between thousands.
 fn number(v: f64) -> String {
     let decimals = match v {
@@ -741,6 +810,12 @@ fn main() {
                 &["Rust API"],
                 &API_STEPS,
                 &[measure_api(store, sync, n, reps)],
+            );
+            println!();
+            table(
+                &["Cypher"],
+                &COMPUTE_STEPS,
+                &[measure_compute(store, sync, n, reps)],
             );
         }
     }

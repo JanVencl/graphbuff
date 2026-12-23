@@ -31,6 +31,9 @@ the same notes.
     `s.prices * 1.1` or `a - b`, and `ts.abs`, `ts.log`, `ts.round` and `ts.clip`.
   - **Several series:** `ts.merge` puts their points into one, and `ts.join` puts their columns side by
     side.
+  - **The series of many rows:** the aggregates `ts.sumAll`, `ts.avgAll` and `ts.mergeAll` make one series of
+    each group, such as the value of a portfolio day by day, without holding all of them. Where a series has
+    no value, a total is a gap unless the option `missing` says otherwise.
   - **Changing a stored series:** the procedures `ts.append` (adds and corrects points) and
     `ts.deleteRange` (removes those between two times) do not write the whole series, so their cost does
     not grow with its length. Adding a point to a million takes 0.05 ms in hybrid storage and 0.3 ms

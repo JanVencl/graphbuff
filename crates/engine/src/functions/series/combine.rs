@@ -17,6 +17,17 @@ use super::gaps::{FILLINGS, filling};
 use super::reader::zone_option;
 use super::reshape::{made, named, wrong_type};
 
+/// What the option `duplicates` takes.
+pub(super) const OVERLAPS: &[(&str, Overlap)] = &[
+    ("last", Overlap::Last),
+    ("first", Overlap::First),
+    ("sum", Overlap::Sum),
+    ("avg", Overlap::Avg),
+    ("min", Overlap::Min),
+    ("max", Overlap::Max),
+    ("error", Overlap::Error),
+];
+
 /// The series in the list `arg`, with `None` for a null among them. `None` for null.
 fn list_arg<'v>(function: &str, arg: &'v Value) -> Result<Option<Vec<Option<&'v Arc<Series>>>>> {
     const EXPECTED: &str = "a list of SERIES";
@@ -45,28 +56,24 @@ fn common_zone(function: &str, series: &[&Series], chosen: Option<Tz>) -> Result
     let mut zones = series.iter().filter_map(|s| s.zone());
     let first = zones.next();
     match zones.find(|zone| Some(*zone) != first) {
-        Some(other) => Err(Error::Runtime(format!(
-            "{function}(): the series have different time zones, {} and {}: option `timezone` must \
-             name the one to use",
-            first.map_or("", |zone| zone.name()),
-            other.name()
-        ))),
+        Some(other) => Err(zones_differ(function, first.unwrap_or(other), other)),
         None => Ok(first),
     }
+}
+
+/// The error for series with the time zones `a` and `b`.
+pub(super) fn zones_differ(function: &str, a: Tz, b: Tz) -> Error {
+    Error::Runtime(format!(
+        "{function}(): the series have different time zones, {} and {}: option `timezone` must \
+         name the one to use",
+        a.name(),
+        b.name()
+    ))
 }
 
 /// `ts.merge([series, …], options)`.
 pub(super) fn merge(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
     const NAME: &str = "ts.merge";
-    const OVERLAPS: &[(&str, Overlap)] = &[
-        ("last", Overlap::Last),
-        ("first", Overlap::First),
-        ("sum", Overlap::Sum),
-        ("avg", Overlap::Avg),
-        ("min", Overlap::Min),
-        ("max", Overlap::Max),
-        ("error", Overlap::Error),
-    ];
     arity(NAME, args, 1, 2)?;
     let options = Options::new(NAME, &["duplicates", "timezone"], args.get(1))?;
     let overlap = options.choice("duplicates", OVERLAPS)?.unwrap_or_default();

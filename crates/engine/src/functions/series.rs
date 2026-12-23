@@ -7,6 +7,7 @@
 //! * [`changes`]: changes between points and totals so far, such as `ts.diff`.
 //! * [`combine`]: the functions that make one series of several, `ts.merge` and `ts.join`.
 //! * [`gaps`]: the functions about gaps, such as `ts.fill`.
+//! * [`gather`]: the aggregates that make one series of many, such as `ts.sumAll`.
 //! * [`period`]: periods such as `'5m'`, and `ts.bucket`.
 //! * [`json`]: `ts.fromJson` and `ts.toJson`.
 //! * [`read`]: the functions that read a series, such as `ts.toRows` and `ts.at`.
@@ -30,6 +31,7 @@ mod collect;
 mod combine;
 mod edit;
 mod gaps;
+mod gather;
 mod json;
 mod period;
 mod range;
@@ -42,6 +44,7 @@ mod rolling;
 pub(crate) use arithmetic::{arithmetic, negated};
 pub(crate) use collect::Collector;
 pub(crate) use edit::{append, delete_range};
+pub(crate) use gather::{GatherKind, Gatherer};
 #[cfg(feature = "fuzzing")]
 pub(crate) use json::fuzz as fuzz_json;
 
