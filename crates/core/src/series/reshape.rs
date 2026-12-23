@@ -57,7 +57,7 @@ impl Series {
 
     /// `len` values of `column` from point `from` on, with gaps before the first point and
     /// after the last. Shared if they are those of one chunk.
-    fn window(&self, column: usize, from: i128, len: usize) -> Arc<Vec<f64>> {
+    pub(super) fn window(&self, column: usize, from: i128, len: usize) -> Arc<Vec<f64>> {
         let points = self.len() as i128;
         let gaps = (-from).clamp(0, len as i128) as usize;
         let start = from.clamp(0, points) as usize;

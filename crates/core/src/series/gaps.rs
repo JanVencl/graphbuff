@@ -132,7 +132,7 @@ impl Series {
 
     /// The series with other values: those of each column, chunk by chunk. Chunks whose
     /// columns are all the same are shared.
-    fn with_columns(&self, columns: Vec<Vec<Arc<Vec<f64>>>>) -> Series {
+    pub(super) fn with_columns(&self, columns: Vec<Vec<Arc<Vec<f64>>>>) -> Series {
         let mut parts: Vec<_> = columns.into_iter().map(Vec::into_iter).collect();
         let chunks = self.chunks.iter().map(|old| {
             let columns: Vec<_> = parts.iter_mut().filter_map(Iterator::next).collect();

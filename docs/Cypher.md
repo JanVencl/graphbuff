@@ -614,6 +614,52 @@ RETURN {
   last
 * **Null** instead of the series, the filling or the step gives null. An empty series works
 
+### Changes and running totals
+
+These functions work on every column and keep the times. `n` is a number of points, 1 without it:
+
+| Function | Gives at each point |
+|----------|---------------------|
+| `ts.diff(s, n)` | the value minus the one `n` points before |
+| `ts.pctChange(s, n)` | that difference divided by the value before. A fraction, not percent: `0.05` is 5 % |
+| `ts.logReturn(s, n)` | the natural logarithm of the value divided by the one before |
+| `ts.cumSum(s)` | the sum of all values so far |
+| `ts.cumProd(s)` | their product |
+| `ts.cumMax(s)`, `ts.cumMin(s)` | the largest and the smallest of them |
+
+```cypher
+WITH ts.create([1, 2, 3, 4, 5], [100, 125, null, 150, 75], {unit: 's'}) AS s
+RETURN {
+  diff: ts.values(ts.diff(s)),
+  two: ts.values(ts.diff(s, 2)),
+  change: ts.values(ts.pctChange(s)),
+  sum: ts.values(ts.cumSum(s)),
+  max: ts.values(ts.cumMax(s))
+}
+```
+```json
+{"change":[null,0.25,null,null,-0.5],
+ "diff":[null,25.0,null,null,-75.0],
+ "max":[100.0,125.0,null,150.0,150.0],
+ "sum":[100.0,225.0,null,375.0,450.0],
+ "two":[null,null,null,25.0,null]}
+```
+
+* **Points, not time:** `n` counts the points that are there. After a weekend, `ts.diff` compares
+  Monday with Friday
+* **The first `n` points** have none to compare with, and are gaps. `n` must be above zero; to look at
+  later points, move the values with `ts.shift(s, -n)`
+* **Gaps:** a change from or to a gap is a gap, and others are not affected. A total is a gap where the
+  value is one, and goes on after it with the total so far. To compare with the last value there is,
+  fill gaps first with `ts.fill(s, 'previous')`
+* **No result:** a change relative to zero, and the logarithm of a ratio that is zero, negative or
+  relative to zero, are gaps, not errors or infinite values. So they do not spoil a sum of changes.
+  Between two negative values both functions work, but a loss that shrinks from -2 to -1 is a change of
+  `-0.5`
+* **Accuracy:** `ts.cumSum` carries rounding errors along, so that long sums do not drift: a million
+  times 0.1 is 100000.0. The other functions round once per step
+* **Null** instead of the series or `n` gives null. An empty series works
+
 ## Not supported
 
 What is missing fails rather than giving a wrong result. Features graphbuff knows about

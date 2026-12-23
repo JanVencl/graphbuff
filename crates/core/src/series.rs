@@ -18,10 +18,12 @@ use crate::interrupt::{CHECK_EVERY, Check, room};
 use crate::value::canonical_float_bits;
 use crate::{Error, Result, Temporal, Tz};
 
+mod changes;
 pub(crate) mod compress;
 mod gaps;
 mod reshape;
 
+pub use changes::Total;
 pub use gaps::{Fill, between};
 
 /// The most points in one [`Chunk`].
