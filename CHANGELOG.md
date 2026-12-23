@@ -18,6 +18,10 @@ the same notes.
   maps such as `collect({time: b.at, close: b.close})` gives. Times are date-times, dates or
   integers (with `unit`); `timezone`, `duplicates`, `time` and `columns` are the other
   options. See [Creating time series](docs/Cypher.md#creating-time-series).
+- `ts.collect(time, value, options)`, an aggregate, makes a time series of the rows of each
+  group: `MATCH (b:Bar) RETURN b.symbol, ts.collect(b.at, {close: b.close})`. It takes far
+  less memory than `ts.fromRows(collect({…}))`. See
+  [Time series from rows](docs/Cypher.md#time-series-from-rows).
 - `ts.fromJson(text, options)` reads a time series from JSON text: a list of objects or of
   arrays, an object of lists, or the form in query results. It turns properties with JSON
   text into series: `SET s.prices = ts.fromJson(s.pricesJson, {time: 't', unit: 'ms'})`.

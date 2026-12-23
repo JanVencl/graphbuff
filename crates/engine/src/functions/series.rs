@@ -1,6 +1,7 @@
 //! Time series functions, `ts.*`.
 //!
 //! * `ts.create` and `ts.fromRows` make a series from Cypher values.
+//! * [`collect`]: the aggregate `ts.collect`.
 //! * [`json`]: `ts.fromJson` and `ts.toJson`.
 //! * [`read`]: the functions that read a series, such as `ts.toRows` and `ts.at`.
 //! * [`reader`]: the options, times and values that all functions making a series read alike.
@@ -14,10 +15,12 @@ use super::arity;
 use super::options::Options;
 use reader::Reader;
 
+mod collect;
 mod json;
 mod read;
 mod reader;
 
+pub(crate) use collect::Collector;
 #[cfg(feature = "fuzzing")]
 pub(crate) use json::fuzz as fuzz_json;
 

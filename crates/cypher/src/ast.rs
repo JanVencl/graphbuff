@@ -675,7 +675,7 @@ pub const IS_NORMALIZED: &str = "is normalized";
 /// Aggregating function names.
 pub const AGGREGATE_FUNCTIONS: &[&str] = &[
     "count", "sum", "avg", "min", "max", "collect", "stdev", "stdevp", "percentilecont",
-    "percentiledisc",
+    "percentiledisc", "ts.collect",
 ];
 
 impl Expr {

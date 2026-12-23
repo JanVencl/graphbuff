@@ -21,6 +21,7 @@ pub(crate) const FUNCTIONS: &[Entry] = &[
     ("stDev", "Aggregating", "stDev(input :: FLOAT) :: FLOAT", "The standard deviation of a sample."),
     ("stDevP", "Aggregating", "stDevP(input :: FLOAT) :: FLOAT", "The standard deviation of a whole population."),
     ("sum", "Aggregating", "sum(input :: INTEGER | FLOAT | DURATION) :: INTEGER | FLOAT | DURATION", "The sum of numbers or durations."),
+    ("ts.collect", "Aggregating", "ts.collect(time :: ZONED DATETIME | LOCAL DATETIME | DATE | INTEGER, value :: INTEGER | FLOAT | MAP, options = null :: MAP) :: SERIES", "A time series with a point per row: a number, or a map with a key per column."),
     // ---- graph ----
     ("degree", "Graph", "degree(node :: NODE) :: INTEGER", "The number of relationships of a node (graphbuff)."),
     ("elementId", "Graph", "elementId(input :: NODE | RELATIONSHIP) :: STRING", "The element id of a node or relationship."),

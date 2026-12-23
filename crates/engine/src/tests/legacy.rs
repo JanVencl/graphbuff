@@ -224,7 +224,12 @@ impl Executor<'_> {
     }
 
 
-    fn legacy_projection(&mut self, proj: &Projection, frame: Frame, cap: Option<usize>) -> Result<Frame> {
+    fn legacy_projection(
+        &mut self,
+        proj: &Projection,
+        frame: Frame,
+        cap: Option<usize>,
+    ) -> Result<Frame> {
         let mut items: Vec<(String, Expr)> = Vec::new();
         if proj.star {
             // `*` lists the variables in alphabetical order.
@@ -297,7 +302,7 @@ impl Executor<'_> {
                 groups.push((Vec::new(), vec![Value::Null; frame.scope.len()], accs));
             }
             for (key, first_row, accs) in groups {
-                let agg_values: Vec<Value> = accs.into_iter().map(Accumulator::finish).collect();
+                let agg_values = accs.into_iter().map(Accumulator::finish).collect::<Result<Vec<_>>>()?;
                 let mut vals = Vec::with_capacity(rewritten.len());
                 let mut keys = key.into_iter();
                 for (i, e) in rewritten.iter().enumerate() {
