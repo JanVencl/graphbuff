@@ -32,6 +32,7 @@ pub mod idhash;
 pub mod interrupt;
 pub mod maintenance;
 mod memory;
+pub mod period;
 pub mod persistent;
 pub mod rng;
 pub mod series;

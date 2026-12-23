@@ -146,6 +146,7 @@ pub(crate) const FUNCTIONS: &[Entry] = &[
     ("point.withinBBox", "Spatial", "point.withinBBox(point :: POINT, lowerLeft :: POINT, upperRight :: POINT) :: BOOLEAN", "Whether a point lies within a box."),
     // ---- time series ----
     ("ts.at", "Time series", "ts.at(series :: SERIES, time :: ZONED DATETIME | LOCAL DATETIME | DATE | INTEGER, mode = previous :: [exact, previous, next, nearest, linear], options = null :: MAP) :: MAP", "The point of a time series at a time, or by the mode the one before or after it, the nearest, or one on the line between the two."),
+    ("ts.bucket", "Time series", "ts.bucket(time :: ZONED DATETIME | LOCAL DATETIME | DATE | INTEGER, period :: STRING | DURATION, options = null :: MAP) :: ZONED DATETIME", "The start of the period that a time is in, such as its hour or month, to group rows by."),
     ("ts.columns", "Time series", "ts.columns(series :: SERIES) :: LIST<STRING>", "The names of the columns of a time series."),
     ("ts.create", "Time series", "ts.create(times :: LIST<ZONED DATETIME | LOCAL DATETIME | DATE | INTEGER>, values :: LIST<INTEGER | FLOAT> | MAP, options = null :: MAP) :: SERIES", "A time series of the times and their values: a list for one column named value, or a map of column names to lists."),
     ("ts.cumMax", "Time series", "ts.cumMax(series :: SERIES) :: SERIES", "The largest value so far at each point of a time series, per column."),
@@ -160,7 +161,7 @@ pub(crate) const FUNCTIONS: &[Entry] = &[
     ("ts.first", "Time series", "ts.first(series :: SERIES, options = null :: MAP) :: MAP", "The first point of a time series: its time and a key per column."),
     ("ts.fromJson", "Time series", "ts.fromJson(text :: STRING, options = null :: MAP) :: SERIES", "A time series of JSON text: a list of objects or arrays, an object of lists, or the form ts.toJson writes."),
     ("ts.fromRows", "Time series", "ts.fromRows(rows :: LIST<MAP>, options = null :: MAP) :: SERIES", "A time series of maps, one per point, with a time and a key per column."),
-    ("ts.gaps", "Time series", "ts.gaps(series :: SERIES, step :: DURATION) :: LIST<MAP>", "Where points are missing in a time series: neighbours further apart than the step."),
+    ("ts.gaps", "Time series", "ts.gaps(series :: SERIES, step :: STRING | DURATION) :: LIST<MAP>", "Where points are missing in a time series: neighbours further apart than the step."),
     ("ts.info", "Time series", "ts.info(series :: SERIES) :: MAP", "The number of points, first and last time, columns, time zone and gaps per column of a time series."),
     ("ts.join", "Time series", "ts.join(series :: LIST<SERIES>, options = null :: MAP) :: SERIES", "One time series with the columns of several, side by side at equal times."),
     ("ts.last", "Time series", "ts.last(series :: SERIES, options = null :: MAP) :: MAP", "The last point of a time series: its time and a key per column."),

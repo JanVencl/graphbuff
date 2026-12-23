@@ -50,6 +50,10 @@ the same notes.
 - `ts.join([a, b, …], options)` puts the columns of several time series side by side, at the
   times of any, all or the first of them. `fill` fills in where one has no point, and `prefixes`
   keeps column names apart. Series with the same times are shared, not copied.
+- `ts.bucket(time, period, options)` gives the start of the hour, day, month or other period that a
+  time is in, to group rows by: `WITH ts.bucket(t.at, '1h') AS hour, avg(t.price) AS price`. Periods
+  are strings such as `'5m'`, `'1d'` and `'1mo'` or durations, and follow the calendar of a time
+  zone. `ts.gaps` takes them too. See [Periods](docs/Cypher.md#periods).
 - In Rust: `SeriesBuilder::from_columns` starts from whole columns, and `Series` has `select`,
   `rename`, `filter`, `shift_values`, `move_times`, `fill`, `drop_gaps`, `changes`, `cumulate`,
   `merge` and `join`, which share what does not change.

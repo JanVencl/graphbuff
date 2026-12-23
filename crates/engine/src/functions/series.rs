@@ -5,6 +5,7 @@
 //! * [`changes`]: changes between points and totals so far, such as `ts.diff`.
 //! * [`combine`]: the functions that make one series of several, `ts.merge` and `ts.join`.
 //! * [`gaps`]: the functions about gaps, such as `ts.fill`.
+//! * [`period`]: periods such as `'5m'`, and `ts.bucket`.
 //! * [`json`]: `ts.fromJson` and `ts.toJson`.
 //! * [`read`]: the functions that read a series, such as `ts.toRows` and `ts.at`.
 //! * [`reshape`]: the functions that make a series of another, such as `ts.slice`.
@@ -24,6 +25,7 @@ mod collect;
 mod combine;
 mod gaps;
 mod json;
+mod period;
 mod read;
 mod reader;
 mod reshape;
@@ -73,6 +75,7 @@ pub(super) fn series_function(
         "ts.fill" => gaps::fill(args, interrupt).map(Some),
         "ts.dropgaps" => gaps::drop_gaps(args, interrupt).map(Some),
         "ts.gaps" => gaps::gaps(args, interrupt).map(Some),
+        "ts.bucket" => period::bucket(args).map(Some),
         "ts.merge" => combine::merge(args, interrupt).map(Some),
         "ts.join" => combine::join(args, interrupt).map(Some),
         "ts.diff" => changes::diff(args, interrupt).map(Some),
