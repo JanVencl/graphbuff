@@ -526,7 +526,7 @@ fn wrong_options_are_named() {
 /// A misspelt name fails before the query runs, also when no row would reach it.
 #[test]
 fn unknown_members_of_the_namespaces() {
-    for name in ["ts.nope", "ts.from_rows", "ta.sma"] {
+    for name in ["ts.nope", "ts.from_rows"] {
         match Database::in_memory().execute(&format!("MATCH (n) RETURN {name}(n.p)")) {
             Err(Error::Semantic(m)) => assert_eq!(m, format!("unknown function '{name}'")),
             other => panic!("{name}: {other:?}"),

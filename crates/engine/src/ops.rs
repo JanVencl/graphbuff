@@ -87,10 +87,9 @@ fn order_rank(v: &Value) -> u8 {
 /// then time zone. Only equal series compare as equal.
 fn series_cmp(a: &Series, b: &Series) -> Ordering {
     let values = |c: usize| {
-        a.values(c)
-            .zip(b.values(c))
-            .map(|(x, y)| order_cmp(&Value::Float(x), &Value::Float(y)))
-            .find(|o| o.is_ne())
+        let (x, y) =
+            (a.values(c).zip(b.values(c))).find(|(x, y)| x != y && !(x.is_nan() && y.is_nan()))?;
+        Some(order_cmp(&Value::Float(x), &Value::Float(y)))
     };
     a.names()
         .cmp(b.names())
@@ -138,6 +137,7 @@ pub fn order_cmp(a: &Value, b: &Value) -> Ordering {
         (Path(x), Path(y)) => x.nodes.cmp(&y.nodes).then_with(|| x.rels.cmp(&y.rels)),
         (Temporal(x), Temporal(y)) => x.order_cmp(y),
         (Point(x), Point(y)) => x.order_cmp(y),
+        (Series(x), Series(y)) if std::sync::Arc::ptr_eq(x, y) => Ordering::Equal,
         (Series(x), Series(y)) => series_cmp(x, y),
         _ => Ordering::Equal,
     }

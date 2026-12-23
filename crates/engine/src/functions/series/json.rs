@@ -9,6 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 
+use graphbuff_core::interrupt::{self, CHECK_EVERY, Check, checked, room};
 use graphbuff_core::temporal::{Temporal, TemporalKind};
 use graphbuff_core::{Error, Result, Series, SeriesBuilder, Tz, Value};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -17,13 +18,13 @@ use super::super::arity;
 use super::super::options::Options;
 use super::read::{series_arg, time_key};
 use super::reader::{Reader, UNITS, utc_nanos};
-use super::{INTERRUPT_EVERY, TIME_KEY, VALUE_COLUMN};
+use super::{TIME_KEY, VALUE_COLUMN};
 use crate::json::{parse_error, write_series_in, write_series_time, write_series_value, write_str};
 
 // ---- reading ------------------------------------------------------------------------------
 
 /// `ts.fromJson(text, options)`.
-pub(super) fn from_json(args: &[Value], interrupt: &dyn Fn() -> Result<()>) -> Result<Value> {
+pub(super) fn from_json(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
     const NAME: &str = "ts.fromJson";
     arity(NAME, args, 1, 2)?;
     let options = Options::new(
@@ -52,7 +53,7 @@ struct Source<'a> {
     time_key: &'a str,
     /// The option `columns`.
     columns: Option<Vec<Option<&'a str>>>,
-    interrupt: &'a dyn Fn() -> Result<()>,
+    interrupt: Check<'a>,
     /// The elements read so far, to call `interrupt` now and then.
     ticks: Cell<usize>,
     /// The error that ended the reading, if it was not bad JSON.
@@ -174,7 +175,8 @@ impl Source<'_> {
             .unzip();
         let builder = SeriesBuilder::from_columns(names, table.times, values)
             .map_err(|e| self.reader.named(e))?;
-        self.reader.finish(self.reader.with_options(builder))
+        self.reader
+            .finish(self.reader.with_options(builder), self.interrupt)
     }
 
     /// The zone and unit that a series in the form of `ts.toJson` names. The option
@@ -219,7 +221,7 @@ impl Source<'_> {
     fn tick<E: de::Error>(&self) -> Result<(), E> {
         let ticks = self.ticks.get();
         self.ticks.set(ticks.wrapping_add(1));
-        match ticks.is_multiple_of(INTERRUPT_EVERY) {
+        match ticks.is_multiple_of(CHECK_EVERY) {
             true => self.check((self.interrupt)()),
             false => Ok(()),
         }
@@ -771,8 +773,8 @@ impl Top<'_, '_> {
 /// names, with gaps.
 fn fill(source: &Source<'_>, table: &mut Table) -> Result<()> {
     for column in table.columns.iter_mut().filter(|c| !c.read) {
+        room::<f64>(table.times.len(), source.interrupt)?;
         column.values.resize(table.times.len(), f64::NAN);
-        (source.interrupt)()?;
     }
     Ok(())
 }
@@ -1084,7 +1086,7 @@ impl<'de> DeserializeSeed<'de> for Key<'_, '_> {
 // ---- writing ------------------------------------------------------------------------------
 
 /// `ts.toJson(series, options)`.
-pub(super) fn to_json(args: &[Value], interrupt: &dyn Fn() -> Result<()>) -> Result<Value> {
+pub(super) fn to_json(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
     const NAME: &str = "ts.toJson";
     arity(NAME, args, 1, 2)?;
     let options = Options::new(NAME, &["shape", "unit", "time"], args.get(1))?;
@@ -1107,7 +1109,7 @@ pub(super) fn to_json(args: &[Value], interrupt: &dyn Fn() -> Result<()>) -> Res
         Error::Runtime(m) => Error::Runtime(format!("{NAME}(): {m}")),
         e => e,
     })?;
-    Ok(Value::string(out))
+    interrupt::string(out, interrupt)
 }
 
 /// `[{"time":"2024-01-02T09:00Z","close":101.5}]`.
@@ -1116,7 +1118,7 @@ fn write_rows(
     s: &Series,
     unit: Option<(&str, i64)>,
     time_key: &str,
-    interrupt: &dyn Fn() -> Result<()>,
+    interrupt: Check<'_>,
 ) -> Result<()> {
     let key = |name: &str, before: char| {
         let mut key = String::from(before);
@@ -1126,12 +1128,10 @@ fn write_rows(
     let time_key = key(time_key, '{');
     let keys: Vec<String> = s.names().iter().map(|name| key(name, ',')).collect();
     out.push('[');
-    for (i, point) in s.points().enumerate() {
+    for (i, point) in checked(s.points(), interrupt).enumerate() {
+        let point = point?;
         if i > 0 {
             out.push(',');
-        }
-        if i.is_multiple_of(INTERRUPT_EVERY) {
-            interrupt()?;
         }
         out.push_str(&time_key);
         write_series_time(out, point.time(), unit)?;

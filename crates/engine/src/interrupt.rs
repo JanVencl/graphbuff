@@ -9,6 +9,8 @@
 //! * A memory limit is checked at the same points, against the memory the query's thread
 //!   took since the query started (see [`graphbuff_core::accounting`]), and fails with
 //!   [`Error::MemoryLimit`].
+//! * Long steps on one value check too ([`graphbuff_core::interrupt`]): functions are given
+//!   a check, and [`Interrupt::enter`] sets one for the store and for writing results.
 //! * A stopped writing query rolls back like any failed query; in an explicit transaction,
 //!   the whole transaction rolls back.
 
@@ -18,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use graphbuff_core::clock::Instant;
+use graphbuff_core::interrupt::Entered;
 use graphbuff_core::{Error, Result};
 
 /// Cancels the queries it was given to, from any thread.
@@ -202,6 +205,14 @@ impl Interrupt {
             m.check()?;
         }
         Ok(())
+    }
+
+    /// Makes [`Interrupt::check_now`] the check of this thread
+    /// ([`graphbuff_core::interrupt::check`]) until the guard is dropped. Not to be held
+    /// during a commit or rollback, which must not stop half way.
+    pub fn enter(&self) -> Entered {
+        let interrupt = self.clone();
+        graphbuff_core::interrupt::enter(move || interrupt.check_now())
     }
 
     /// When the time limit passes, if there is one.

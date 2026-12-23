@@ -1,6 +1,7 @@
 //! Built-in scalar functions: [`Executor::call_function`] hands a call to the module of
 //! its kind, and each of those answers `None` for a name that is not its own.
 
+use graphbuff_core::interrupt::{CHECK_EVERY, discard, release};
 use graphbuff_core::{Error, Result, Value};
 use graphbuff_cypher::ast::IS_NORMALIZED;
 
@@ -76,8 +77,8 @@ fn list_arg<'v>(name: &str, v: &'v Value) -> Result<Option<&'v [Value]>> {
 
 /// Namespaces whose unknown members still pass the planner's check, so that calling one
 /// fails with "function `…` is not supported" rather than "unknown function". The names in
-/// them are Neo4j's. In `ts.` (time series) and `ta.` (technical analysis), which are
-/// graphbuff's own, an unknown member is unknown, so a query with one fails before it runs.
+/// them are Neo4j's. In `ts.` (time series), which is graphbuff's own, an unknown member is
+/// unknown, so a query with one fails before it runs.
 const RESERVED_NAMESPACES: &[&str] = &["apoc.", "point.", "vector."];
 
 /// Functions the parser makes for syntax rather than for users to call (`x IS NORMALIZED`
@@ -112,10 +113,30 @@ pub(crate) fn is_function(name: &str) -> bool {
 
 impl Executor<'_> {
     pub fn call_function(&self, name: &str, args: Vec<Value>) -> Result<Value> {
-        if let Some(v) = self.temporal_function(name, &args)? {
+        let result = self.answer(name, &args);
+        // Freeing a long list, such as all points of a series as maps, takes long too.
+        for arg in args {
+            if let Value::List(items) = arg
+                && items.len() > CHECK_EVERY
+            {
+                match &result {
+                    Ok(_) => release(items, &|| self.check_now())?,
+                    Err(e) => discard(items, e),
+                }
+            }
+        }
+        result
+    }
+
+    fn check_now(&self) -> Result<()> {
+        self.interrupt.as_ref().map_or(Ok(()), |i| i.check_now())
+    }
+
+    fn answer(&self, name: &str, args: &[Value]) -> Result<Value> {
+        if let Some(v) = self.temporal_function(name, args)? {
             return Ok(v);
         }
-        if let Some(v) = spatial::spatial_function(name, &args)? {
+        if let Some(v) = spatial::spatial_function(name, args)? {
             return Ok(v);
         }
         let output = match name {
@@ -124,17 +145,17 @@ impl Executor<'_> {
             "vector.embedmulti" => Some(crate::embed::Output::Multi),
             _ => None,
         };
-        let interrupt = || self.interrupt.as_ref().map_or(Ok(()), |i| i.check_now());
+        let interrupt = || self.check_now();
         if let Some(output) = output {
-            return crate::embed::embed_function(self.embedder.as_ref(), output, &args, &interrupt);
+            return crate::embed::embed_function(self.embedder.as_ref(), output, args, &interrupt);
         }
-        if let Some(v) = crate::vector::vector_function(name, &args)? {
+        if let Some(v) = crate::vector::vector_function(name, args)? {
             return Ok(v);
         }
-        if let Some(v) = series::series_function(name, &args, &interrupt)? {
+        if let Some(v) = series::series_function(name, args, &interrupt)? {
             return Ok(v);
         }
-        if let Some(v) = self.graph_function(name, &args)? {
+        if let Some(v) = self.graph_function(name, args)? {
             return Ok(v);
         }
         let groups = [
@@ -145,7 +166,7 @@ impl Executor<'_> {
             apoc::apoc_function,
         ];
         for group in groups {
-            if let Some(v) = group(name, &args)? {
+            if let Some(v) = group(name, args)? {
                 return Ok(v);
             }
         }
@@ -181,7 +202,6 @@ mod tests {
             "nope",
             "nope.date",
             "ts.nope",
-            "ta.nope",
             "count",
             "exists",
             "",

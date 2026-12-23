@@ -1517,9 +1517,12 @@ impl Grouping {
             .map(|i| ex.eval(&self.rewritten[*i], &env))
             .collect::<Result<Vec<_>>>()?;
         key.extend(self.implicit.iter().map(|&i| row[i].clone()));
+        ex.check_long(&key)?;
         let (gi, new) = match self.group_of.get(&key) {
             Some(gi) => (*gi, false),
             None => {
+                // Hashed again.
+                ex.check_long(&key)?;
                 let accs = self.aggs.iter().map(Accumulator::new).collect::<Result<Vec<_>>>()?;
                 self.groups.push((Vec::new(), accs));
                 self.group_of.insert(key, self.groups.len() - 1);

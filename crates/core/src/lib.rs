@@ -29,6 +29,7 @@ pub mod leiden;
 pub mod louvain;
 pub mod hybrid;
 pub mod idhash;
+pub mod interrupt;
 pub mod maintenance;
 mod memory;
 pub mod persistent;

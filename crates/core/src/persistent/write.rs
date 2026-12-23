@@ -419,7 +419,7 @@ impl Tx<'_> {
             let after = self.index_entries(id, new);
             self.swap_index_entries(&before, &after)?;
         }
-        rec.blob = self.write_blob(rec.blob, &encode_node(new))?;
+        rec.blob = self.write_blob(rec.blob, &encode_node(new)?)?;
         self.write_node_rec(id, Some(rec))
     }
 
@@ -559,7 +559,7 @@ impl Tx<'_> {
             rel_type: t,
             start: start.0,
             end: end.0,
-            blob: self.write_blob(0, &encode_rel_props(&props))?,
+            blob: self.write_blob(0, &encode_rel_props(&props)?)?,
             ..RelRec::default()
         };
 
@@ -643,7 +643,7 @@ impl Tx<'_> {
                 let after = self.rel_index_entries(id.0, rec.rel_type, &new);
                 self.swap_index_entries(&before, &after)?;
             }
-            rec.blob = self.write_blob(rec.blob, &encode_rel_props(&new))?;
+            rec.blob = self.write_blob(rec.blob, &encode_rel_props(&new)?)?;
             self.write_rel_rec(id.0, Some(&rec))?;
         }
         Ok(())

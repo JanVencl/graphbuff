@@ -6,13 +6,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use graphbuff_core::interrupt::{Check, list};
 use graphbuff_core::temporal::Temporal;
 use graphbuff_core::{Error, Result, Series, Value};
 
 use super::super::arity;
 use super::super::options::Options;
+use super::TIME_KEY;
 use super::reader::Reader;
-use super::{INTERRUPT_EVERY, TIME_KEY};
 
 /// The series in `v`, the first argument of `function`; `None` for null.
 pub(super) fn series_arg<'v>(function: &str, v: &'v Value) -> Result<Option<&'v Arc<Series>>> {
@@ -66,24 +67,8 @@ fn row(s: &Series, time_key: &str, time: i64, values: impl Iterator<Item = f64>)
     Ok(Value::map(row))
 }
 
-/// `items` as a list, with calls of `interrupt` between parts.
-fn list(
-    len: usize,
-    items: impl Iterator<Item = Result<Value>>,
-    interrupt: &dyn Fn() -> Result<()>,
-) -> Result<Value> {
-    let mut out = Vec::with_capacity(len);
-    for (i, item) in items.enumerate() {
-        if i.is_multiple_of(INTERRUPT_EVERY) {
-            interrupt()?;
-        }
-        out.push(item?);
-    }
-    Ok(Value::list(out))
-}
-
 /// `ts.toRows(series, options)`.
-pub(super) fn to_rows(args: &[Value], interrupt: &dyn Fn() -> Result<()>) -> Result<Value> {
+pub(super) fn to_rows(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
     const NAME: &str = "ts.toRows";
     arity(NAME, args, 1, 2)?;
     let options = Options::new(NAME, &["time"], args.get(1))?;
@@ -113,7 +98,7 @@ pub(super) fn end(args: &[Value], last: bool) -> Result<Value> {
 }
 
 /// `ts.times(series)`.
-pub(super) fn times(args: &[Value], interrupt: &dyn Fn() -> Result<()>) -> Result<Value> {
+pub(super) fn times(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
     const NAME: &str = "ts.times";
     arity(NAME, args, 1, 1)?;
     let Some(s) = series_arg(NAME, &args[0])? else {
@@ -123,7 +108,7 @@ pub(super) fn times(args: &[Value], interrupt: &dyn Fn() -> Result<()>) -> Resul
 }
 
 /// `ts.values(series, column)`.
-pub(super) fn values(args: &[Value], interrupt: &dyn Fn() -> Result<()>) -> Result<Value> {
+pub(super) fn values(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
     const NAME: &str = "ts.values";
     arity(NAME, args, 1, 2)?;
     let Some(s) = series_arg(NAME, &args[0])? else {
@@ -170,7 +155,7 @@ fn names(s: &Series) -> Value {
 }
 
 /// `ts.info(series)`.
-pub(super) fn info(args: &[Value], interrupt: &dyn Fn() -> Result<()>) -> Result<Value> {
+pub(super) fn info(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
     const NAME: &str = "ts.info";
     arity(NAME, args, 1, 1)?;
     let Some(s) = series_arg(NAME, &args[0])? else {

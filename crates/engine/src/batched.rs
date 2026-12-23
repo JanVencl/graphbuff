@@ -332,6 +332,7 @@ impl<S: GraphStore> Database<S> {
             let (names, rows) = self.view(|store| -> Result<(Vec<String>, Vec<Row>)> {
                 let mut ex = self.executor(StoreRef::Read(store), params);
                 ex.interrupt = interrupt.clone();
+                let _checks = ex.interrupt.as_ref().map(Interrupt::enter);
                 let raw = ex.run_plan(&QueryPlan::build(&before, &ex)?)?;
                 let keep = visible(&raw.columns);
                 let names = keep.iter().map(|&i| raw.columns[i].clone()).collect();
@@ -356,6 +357,8 @@ impl<S: GraphStore> Database<S> {
             if error.is_some() {
                 return None;
             }
+            // Only while reading: batches commit in between.
+            let _checks = ex.interrupt.as_ref().map(Interrupt::enter);
             match stream.next(&ex, crate::stream::BATCH) {
                 Ok(batch) => batch,
                 Err(e) => {
@@ -459,6 +462,7 @@ impl<S: GraphStore> Database<S> {
         let result = {
             let mut ex = self.executor(StoreRef::Write(&mut *guard), params);
             ex.interrupt = interrupt;
+            let _checks = ex.interrupt.as_ref().map(Interrupt::enter);
             QueryPlan::build(ast, &ex)
                 .and_then(|plan| ex.run_plan(&plan))
                 .and_then(|raw| ex.check_constraints().map(|()| (raw.rows, ex.stats.clone())))

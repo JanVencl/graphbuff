@@ -28,6 +28,11 @@ the same notes.
   `ts.values`, `ts.columns`, `ts.first`, `ts.last` and `ts.info`. `size` gives the number of
   points. See [Reading time series](docs/Cypher.md#reading-time-series).
 - In Rust: `SeriesBuilder::from_columns` starts from whole columns.
+- A query's timeout, cancelling and memory limit hold during every long step on a time
+  series: while its points are sorted, compressed, read from disk and written into HTTP and
+  Bolt results, and before lists and texts such as those of `ts.toRows`, `ts.times` and
+  `ts.toJson` are made. The same holds for long lists in results. Sorting points that come in
+  no order, and comparing series, is faster.
 - Series are stored compressed: times as changes of their steps, values as their XOR with
   an earlier one. One-minute prices with two decimals (open, high, low, close, volume) take
   about 9 bytes per point instead of 48, and data that does not compress is stored as it

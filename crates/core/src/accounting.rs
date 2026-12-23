@@ -17,11 +17,13 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // NET: bytes allocated minus bytes freed by this thread. EXEMPT: net bytes allocated
-// inside [`exempt`] on this thread. DEPTH: how many calls of [`exempt`] are running.
+// inside [`exempt`] on this thread. DEPTH: how many calls of [`exempt`] are running, and
+// ENTERED: NET when the outermost of them began.
 thread_local! {
     static NET: Cell<i64> = const { Cell::new(0) };
     static EXEMPT: Cell<i64> = const { Cell::new(0) };
     static DEPTH: Cell<u32> = const { Cell::new(0) };
+    static ENTERED: Cell<i64> = const { Cell::new(0) };
 }
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -92,9 +94,12 @@ pub fn is_counting() -> bool {
 }
 
 /// What this thread holds by the count: bytes allocated minus bytes freed, not counting
-/// those inside [`exempt`].
+/// those inside [`exempt`] (nor, there, those since it began).
 pub fn thread_bytes() -> i64 {
-    let net = NET.try_with(Cell::get).unwrap_or(0);
+    let net = match DEPTH.try_with(Cell::get) {
+        Ok(1..) => ENTERED.try_with(Cell::get).unwrap_or(0),
+        _ => NET.try_with(Cell::get).unwrap_or(0),
+    };
     let exempt = EXEMPT.try_with(Cell::get).unwrap_or(0);
     net.wrapping_sub(exempt)
 }
@@ -120,6 +125,7 @@ pub fn exempt<R>(f: impl FnOnce() -> R) -> R {
         return f();
     }
     let before = NET.try_with(Cell::get).unwrap_or(0);
+    let _ = ENTERED.try_with(|e| e.set(before));
     let r = f();
     let grown = NET.try_with(Cell::get).unwrap_or(0).wrapping_sub(before);
     let _ = EXEMPT.try_with(|e| e.set(e.get().wrapping_add(grown)));
@@ -266,7 +272,10 @@ mod tests {
         let start = thread_bytes();
         add(1000);
         assert_eq!(thread_bytes() - start, 1000);
-        exempt(|| add(500));
+        exempt(|| {
+            add(500);
+            assert_eq!(thread_bytes() - start, 1000);
+        });
         assert_eq!(thread_bytes() - start, 1000);
         exempt(|| add(-200));
         assert_eq!(thread_bytes() - start, 1000);

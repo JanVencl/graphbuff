@@ -198,34 +198,35 @@ pub(super) struct NodeData {
     pub(super) props: Props,
 }
 
-pub(super) fn encode_props(e: &mut Encoder, props: &Props) {
+pub(super) fn encode_props(e: &mut Encoder, props: &Props) -> Result<()> {
     e.len(props.len());
     for (k, v) in props {
         e.u32(*k);
-        e.value(v);
+        e.checked_value(v)?;
     }
+    Ok(())
 }
 
-pub(super) fn encode_node(nd: &NodeData) -> Vec<u8> {
+pub(super) fn encode_node(nd: &NodeData) -> Result<Vec<u8>> {
     if nd.labels.is_empty() && nd.props.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut e = Encoder::new();
     e.len(nd.labels.len());
     for &l in &nd.labels {
         e.u32(l);
     }
-    encode_props(&mut e, &nd.props);
-    e.buf
+    encode_props(&mut e, &nd.props)?;
+    Ok(e.buf)
 }
 
-pub(super) fn encode_rel_props(props: &Props) -> Vec<u8> {
+pub(super) fn encode_rel_props(props: &Props) -> Result<Vec<u8>> {
     if props.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut e = Encoder::new();
-    encode_props(&mut e, props);
-    e.buf
+    encode_props(&mut e, props)?;
+    Ok(e.buf)
 }
 
 pub(super) fn decode_token(d: &mut Decoder, table: &Interner) -> Result<Token> {

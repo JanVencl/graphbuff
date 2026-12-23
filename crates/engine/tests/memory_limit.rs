@@ -204,3 +204,91 @@ fn long_series_stay_within_the_limit() {
         1_000_000
     );
 }
+
+/// `ts.*` functions stop before they have taken all of their memory: their list, map or text
+/// would be far over the limit.
+#[test]
+fn time_series_functions_stop_at_the_limit() {
+    const POINTS: i64 = 200_000;
+    let db = Database::open(StorageMode::InMemory).unwrap();
+    let numbers = Value::list((0..POINTS).map(Value::Int).collect());
+    let shuffled = Value::list((0..POINTS).map(|i| Value::Int(i * 7919 % POINTS)).collect());
+    let text: Vec<String> = (0..POINTS).map(|i| format!("[{i},{i}]")).collect();
+    let mut params = BTreeMap::from([
+        ("n".to_string(), numbers),
+        ("r".to_string(), shuffled),
+        (
+            "j".to_string(),
+            Value::string(format!("[{}]", text.join(","))),
+        ),
+    ]);
+    let run = |q: &str, params: &BTreeMap<String, Value>, mib: u64| {
+        db.execute_with_options(
+            q,
+            params,
+            &QueryOptions::default().with_max_memory(mib * MIB),
+        )
+    };
+    let made = run("RETURN ts.create($n, $n, {unit: 's'})", &params, 100).unwrap();
+    params.insert(
+        "s".into(),
+        Value::Series(made.rows[0][0].as_series().unwrap().clone()),
+    );
+    for q in [
+        "RETURN ts.create($n, $n, {unit: 's'})",
+        "RETURN ts.create($r, $n, {unit: 's'})",
+        "RETURN ts.fromJson($j, {unit: 's'})",
+        "RETURN size(ts.toJson($s))",
+        "RETURN size(ts.toJson($s, {shape: 'rows'}))",
+        "RETURN size(ts.times($s))",
+        "RETURN size(ts.values($s))",
+        "RETURN size(ts.toRows($s))",
+        "RETURN $n",
+    ] {
+        let before = accounting::thread_bytes();
+        assert!(
+            matches!(run(q, &params, 2), Err(Error::MemoryLimit(_))),
+            "{q}"
+        );
+        // Parts of lists are freed on another thread, which this one does not see.
+        if !q.contains("toRows") {
+            assert!(accounting::thread_bytes() - before < MIB as i64, "{q}");
+        }
+        assert!(run(q, &params, 400).is_ok(), "{q}");
+    }
+}
+
+/// Compressing and reading a stored series count too, and a stopped write leaves nothing.
+#[test]
+fn storing_a_long_series_stops_at_the_limit() {
+    let dir = TempDir::new("series");
+    let db = Database::open(StorageMode::persistent(&dir.0)).unwrap();
+    let mut b = graphbuff::SeriesBuilder::new(["v"]).unwrap();
+    for i in 0..300_000 {
+        b.push(i, &[(i as f64).sqrt()]).unwrap();
+    }
+    let params = BTreeMap::from([("s".to_string(), Value::from(b.finish().unwrap()))]);
+    let run = |q: &str, mib: u64| {
+        db.execute_with_options(
+            q,
+            &params,
+            &QueryOptions::default().with_max_memory(mib * MIB),
+        )
+    };
+    run("CREATE (:N {v: 1})", 1).unwrap();
+    assert!(matches!(
+        run("MATCH (n:N) SET n.v = 2, n.p = $s", 1),
+        Err(Error::MemoryLimit(_))
+    ));
+    assert_eq!(int(&db, "MATCH (n:N) WHERE n.p IS NULL RETURN n.v"), 1);
+    run("MATCH (n:N) SET n.v = 2, n.p = $s", 200).unwrap();
+    assert!(matches!(
+        run("MATCH (n:N) RETURN size(n.p)", 1),
+        Err(Error::MemoryLimit(_))
+    ));
+    assert_eq!(int(&db, "MATCH (n:N) WHERE n.p IS NOT NULL RETURN n.v"), 2);
+    let r = db
+        .execute_with_params("MATCH (n:N) RETURN n.p = $s", &params)
+        .unwrap();
+    assert_eq!(r.rows[0][0], ResultValue::Bool(true));
+}

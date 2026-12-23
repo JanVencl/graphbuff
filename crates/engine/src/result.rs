@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
-use graphbuff_core::{GraphStore, NodeId, Point, RelId, Result, Series, Temporal, Value, format_float, write_quoted};
+use graphbuff_core::interrupt::{CHECK_EVERY, check, checked, discard, room};
+use graphbuff_core::{
+    GraphStore, NodeId, Point, RelId, Result, Series, Temporal, Value, format_float, write_quoted,
+};
 
 /// A node with its labels and properties, captured when the query finished.
 #[derive(Debug, Clone, PartialEq)]
@@ -62,13 +65,24 @@ impl ResultValue {
             Value::String(s) => ResultValue::String(s),
             // A list or map only this value holds gives up its items; a shared one is
             // copied item by item.
-            Value::List(mut items) => ResultValue::List(match std::sync::Arc::get_mut(&mut items) {
-                Some(unique) => unique
-                    .iter_mut()
-                    .map(|v| Self::materialize(std::mem::take(v), store))
-                    .collect::<Result<_>>()?,
-                None => items.iter().map(|v| Self::materialize(v.clone(), store)).collect::<Result<_>>()?,
-            }),
+            Value::List(mut items) => {
+                room::<ResultValue>(items.len(), &check)?;
+                let mut out = Vec::with_capacity(items.len());
+                let mut push = |v| Self::materialize(v, store).map(|v| out.push(v));
+                let made = match std::sync::Arc::get_mut(&mut items) {
+                    Some(unique) => {
+                        checked(unique, &check).try_for_each(|v| push(std::mem::take(v?)))
+                    }
+                    None => checked(items.iter(), &check).try_for_each(|v| push(v?.clone())),
+                };
+                if let Err(e) = made {
+                    if items.len() > CHECK_EVERY {
+                        discard((items, out), &e);
+                    }
+                    return Err(e);
+                }
+                ResultValue::List(out)
+            }
             Value::Map(m) => ResultValue::Map(match std::sync::Arc::try_unwrap(m) {
                 Ok(m) => m.into_iter().map(|(k, v)| Ok((k, Self::materialize(v, store)?))).collect::<Result<_>>()?,
                 Err(m) => m
