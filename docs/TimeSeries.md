@@ -682,11 +682,11 @@ three lists (times, prices, volumes), and as the text of a JSON list of objects.
 | Add one point, in ms (bytes of log) | Series | Lists | JSON, at the end of the text |
 |---|---:|---:|---:|
 | 1,000 points, hybrid | 0.06 (4 KB) | 0.08 (27 KB) | 0.12 (39 KB) |
-| 1,000 points, persistent | 0.14 (17 KB) | 0.7 (41 KB) | 0.26 (58 KB) |
+| 1,000 points, persistent | 0.28 (8 KB) | 0.5 (33 KB) | 0.13 (17 KB) |
 | 100,000 points, hybrid | 8 (0.4 MB) | 12 (2.7 MB) | 12 (3.9 MB) |
-| 100,000 points, persistent | 19 (0.4 MB) | 81 (2.9 MB) | 25 (4.2 MB) |
+| 100,000 points, persistent | 16 (0.4 MB) | 83 (1.9 MB) | 21 (17 KB) |
 | 1,000,000 points, hybrid | 86 (4 MB) | 223 (27 MB) | 156 (39 MB) |
-| 1,000,000 points, persistent | 201 (4.3 MB) | 1,050 (29 MB) | 361 (41 MB) |
+| 1,000,000 points, persistent | 158 (4.1 MB) | 971 (19 MB) | 345 (17 KB) |
 
 * **Reading and computing** is where series gain most, as nothing is parsed and no rows are made
 * **Writing a whole series** takes a little longer than lists in memory and hybrid storage, as it is checked
@@ -695,7 +695,9 @@ three lists (times, prices, volumes), and as the text of a JSON list of objects.
   100 points at once cost the same as one. For a long history that grows all the time, keep a node per
   year or month, and put them together with `ts.merge(collect(y.prices))` when reading
 * **Persistent storage** reads the whole series from its pages even for a few points: 5 ms for 100,000
-  points, and 54 ms for a million. In memory and hybrid storage it is there already
+  points, and 39 ms for a million. Other properties of the node are read without it. In memory and hybrid storage it is there already
+* **JSON text** in persistent storage logs little when points are added at its end, as only the changed
+  pages are logged. The time still grows with the text, all of which is read and compared
 * **Lists** suffer from being read in Cypher. A client that reads them whole computes faster than this,
   but has to receive all of them
 
