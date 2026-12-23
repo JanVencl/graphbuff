@@ -336,6 +336,17 @@ impl Kit {
         }
     }
 
+    /// The points of `Read::Range` by `ts.range`, a function of the node instead of its property.
+    fn range_function(&self, points: usize) -> Vec<Vec<ResultValue>> {
+        let (from, to) = range(points);
+        let params = BTreeMap::from([
+            ("from".to_string(), Value::Int(from)),
+            ("to".to_string(), Value::Int(to)),
+        ]);
+        let query = "MATCH (p:P) RETURN ts.range(p, 's', $from, $to, {unit: 'ms'})";
+        self.run(query, &params)
+    }
+
     /// Reads all points, as they are kept, or only the symbol of the node.
     fn read_property(&self, kept: Kept, all: bool) {
         let what = match kept {
@@ -434,13 +445,14 @@ fn median(reps: usize, mut step: impl FnMut(usize)) -> f64 {
 /// What was measured of one way to keep the points, in the order of [`STEPS`].
 type Column = Vec<Option<f64>>;
 
-const STEPS: [&str; 16] = [
+const STEPS: [&str; 17] = [
     "write all, ms",
     "add 1 point, ms",
     "add 100 points, ms",
     "add 1 point with SET, ms",
     "remove the oldest 100 points, ms",
     "read 100 points, ms",
+    "read 100 points with ts.range, ms",
     "days, ms",
     "rolling average, ms",
     "read all, ms",
@@ -475,6 +487,14 @@ fn measure(store: &str, sync: SyncPolicy, kept: Kept, n: usize, reps: usize) -> 
 
     let mut reads = Vec::new();
     for read in [Read::Range, Read::Days, Read::Rolling] {
+        if let Read::Days = read {
+            reads.push((kept == Kept::Series).then(|| {
+                median(reps, |_| {
+                    let rows = kit.range_function(n);
+                    assert_eq!(rows[0][0].as_series().map(|s| s.len()), Some(RANGE));
+                })
+            }));
+        }
         let mut answer = None;
         reads.push(Some(median(reps, |_| {
             answer = Some(kit.read(kept, read, n))

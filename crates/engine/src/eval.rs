@@ -233,6 +233,11 @@ impl Executor<'_> {
                 Err(Error::Semantic("aggregate functions are only allowed in RETURN and WITH projections".into()))
             }
             Expr::Function { name, args, .. } => {
+                if name == "ts.slice"
+                    && let Some(part) = self.slice_of_property(args, env)?
+                {
+                    return Ok(part);
+                }
                 let values = args.iter().map(|a| self.eval(a, env)).collect::<Result<Vec<_>>>()?;
                 self.call_function(name, values)
             }

@@ -1,4 +1,5 @@
-//! The procedures `ts.append` and `ts.deleteRange`, in all storage modes.
+//! Changing and reading a part of a stored series: the procedures `ts.append` and
+//! `ts.deleteRange` and the function `ts.range`, in all storage modes.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -517,6 +518,21 @@ fn random(seed: u64) {
             drop((hybrid, persistent));
             stores = [memory, dir.hybrid(), dir.persistent()];
         }
+        // A range is what a slice of the whole gives, also when the property is sliced.
+        let last = model.iter().flatten().last().map_or(0, |(t, _)| *t);
+        let mut end = || Value::Int(rng.below(last as u64 + 2) as i64);
+        let ends = BTreeMap::from([("from".to_string(), end()), ("to".to_string(), end())]);
+        for db in &stores {
+            let q = "MATCH (a:A) WITH a, a.s AS s, {unit: 'ns'} AS o \
+                     RETURN [ts.range(a, 's', $from, $to, o), ts.range(a, 's', null, $to, o), ts.range(a, 's', $from, null, o)], \
+                     [ts.slice(a.s, $from, $to, o), ts.slice(a.s, null, $to, o), ts.slice(a.s, $from, null, o)], \
+                     [ts.slice(s, $from, $to, o), ts.slice(s, null, $to, o), ts.slice(s, $from, null, o)]";
+            let r = db.execute_with_params(q, &ends).unwrap().rows.remove(0);
+            assert!(
+                r[0] == r[2] && r[1] == r[2],
+                "seed {seed}, round {round}: other ranges"
+            );
+        }
         for db in &stores {
             let got = run(db, "MATCH (a:A) RETURN a.s").rows.remove(0).remove(0);
             let got: Option<Arc<Series>> = match got {
@@ -541,4 +557,234 @@ fn random_changes_as_a_map() {
             s.spawn(move || random(seed));
         }
     });
+}
+
+/// `ts.range` gives what `ts.slice` does, errors too.
+#[test]
+fn ranges() {
+    let dir = TempDir::new("ranges");
+    for db in dir.all() {
+        run(
+            &db,
+            "CREATE (a:A {i: 1, s: ts.create([date('2024-01-01'), date('2024-01-02'), date('2024-01-03')], {x: [1, 2, 3], y: [4, null, 6]}, {timezone: 'Europe/Prague'})})\
+             -[:R {s: ts.create([1, 2, 3], [1, 2, 3], {unit: 's'})}]->(a)",
+        );
+        for args in [
+            "null",
+            "null, null",
+            "date('2024-01-02')",
+            "date('2024-01-02'), date('2024-01-03')",
+            "null, localdatetime('2024-01-02T00:00:01')",
+            "datetime('2024-01-01T23:00Z'), null",
+            "datetime('2024-01-01T23:00:01Z'), null",
+            "1704150000, null, {unit: 's'}",
+            "date('2024-01-03'), date('2024-01-01')",
+            "date('9999-01-01')",
+            "date('0001-01-01'), date('9999-01-01')",
+            "null, date('0001-01-01')",
+        ] {
+            let q = format!(
+                "MATCH (a:A)-[r:R]->() WITH a, r, a.s AS s, r.s AS t \
+                 RETURN ts.range(a, 's', {args}), ts.slice(a.s, {args}), ts.slice(s, {args}), \
+                        ts.range(r, 's', {args}), ts.slice(r.s, {args}), ts.slice(t, {args})"
+            );
+            let r = run(&db, &q).rows.remove(0);
+            assert!(r[0].as_series().is_some() && r[3].as_series().is_some());
+            assert!(r[0] == r[2] && r[1] == r[2], "{args}: {r:?}");
+            assert!(r[3] == r[5] && r[4] == r[5], "{args}: {r:?}");
+        }
+        for null in [
+            "ts.range(null, 's', null)",
+            "ts.range(a, null, null)",
+            "ts.range(a, 'none', date())",
+            "ts.slice(a.none, date())",
+        ] {
+            assert_eq!(
+                rows(&db, &format!("MATCH (a:A) RETURN {null}")),
+                ["null"],
+                "{null}"
+            );
+        }
+        for (call, message) in [
+            (
+                "ts.range(a, 'i', null)",
+                "TypeError: property `i` of node 0 is not a SERIES but INTEGER",
+            ),
+            (
+                "ts.range(a.s, 's', null)",
+                "TypeError: ts.range(): the entity must be a node or a relationship, not SERIES",
+            ),
+            (
+                "ts.range(a, 1, null)",
+                "TypeError: ts.range(): the property key must be a string, not INTEGER",
+            ),
+            (
+                "ts.range(a, 's')",
+                "SemanticError: ts.range() expects 3 to 5 argument(s), got 2",
+            ),
+            (
+                "ts.range(a, 's', 1)",
+                "RuntimeError: ts.range(): `from` is an integer: option `unit` must tell its unit ('s', 'ms', 'us' or 'ns')",
+            ),
+            (
+                "ts.range(null, 's', 1)",
+                "RuntimeError: ts.range(): `from` is an integer: option `unit` must tell its unit ('s', 'ms', 'us' or 'ns')",
+            ),
+            (
+                "ts.range(a, 's', null, 'x')",
+                "TypeError: ts.range(): `to` is a string; convert it with datetime()",
+            ),
+            (
+                "ts.slice(a.i, 1)",
+                "TypeError: ts.slice(): the series must be a SERIES, not INTEGER",
+            ),
+            (
+                "ts.slice(a.s, 1)",
+                "RuntimeError: ts.slice(): `from` is an integer: option `unit` must tell its unit ('s', 'ms', 'us' or 'ns')",
+            ),
+            (
+                "ts.slice(a.s, null, 'x')",
+                "TypeError: ts.slice(): `to` is a string; convert it with datetime()",
+            ),
+        ] {
+            fails(&db, &format!("MATCH (a:A) RETURN {call}"), message);
+        }
+        for call in ["ts.range(a, 's', null)", "ts.slice(a.s, null)"] {
+            let q = format!("MATCH (a:A) DETACH DELETE a RETURN {call}");
+            fails(
+                &db,
+                &q,
+                "RuntimeError: the node was deleted in this transaction",
+            );
+        }
+    }
+}
+
+/// A transaction sees its own changes, and nobody else does.
+#[test]
+fn ranges_in_a_transaction() {
+    let dir = TempDir::new("range-tx");
+    for db in dir.all() {
+        run(
+            &db,
+            "CREATE (:A {s: ts.create(range(0, 5000), range(0, 5000), {unit: 's'})})",
+        );
+        let q = "MATCH (a:A) RETURN size(ts.range(a, 's', 4990, null, {unit: 's'})), size(ts.slice(a.s, 4990, null, {unit: 's'}))";
+        // In one query.
+        let both = "MATCH (a:A) CALL ts.append(a, 's', {time: 5001, value: 1}, {unit: 's'}) YIELD added \
+                    RETURN size(ts.range(a, 's', 4990, null, {unit: 's'})) / (added - 1)";
+        assert!(db.execute(both).is_err());
+        let mut tx = db.begin().unwrap();
+        tx.execute(&both.replace(" / (added - 1)", " AS n"))
+            .unwrap();
+        let shown = |r: QueryResult| format!("{} {}", r.rows[0][0], r.rows[0][1]);
+        assert_eq!(shown(tx.execute(q).unwrap()), "12 12");
+        assert_eq!(shown(run(&db, q)), "11 11");
+        tx.commit().unwrap();
+        assert_eq!(shown(run(&db, q)), "12 12");
+    }
+}
+
+/// The pages of a long series that a query needs: those without which it fails.
+#[test]
+fn ranges_read_only_their_pages() {
+    const PAGE: usize = 8192;
+    let dir = TempDir::new("pages");
+    let mut b = SeriesBuilder::new(["v"]).unwrap();
+    for t in 0..30_000u64 {
+        // Hardly compresses.
+        let v = (t.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 3) as f64 / 7.0;
+        b.push(t as i64, &[v]).unwrap();
+    }
+    let s = BTreeMap::from([("s".to_string(), Value::from(b.finish().unwrap()))]);
+    let file = dir.0.join("p").join("series.db");
+    {
+        let db = dir.persistent();
+        db.execute_with_params("CREATE (:Stock {symbol: 'A', prices: $s})", &s)
+            .unwrap();
+        run(&db, "CREATE INDEX FOR (s:Stock) ON (s.symbol)");
+    }
+    let good = fs::read(&file).unwrap();
+    let pages = good.len() / PAGE;
+    assert!(pages > 20);
+    let ends = "15000, 15100, {unit: 'ns'}";
+    // Through every way that a query can run, and what the whole series takes.
+    let queries = [
+        (
+            2,
+            format!("MATCH (s:Stock {{symbol: 'A'}}) RETURN ts.range(s, 'prices', {ends})"),
+        ),
+        (
+            2,
+            format!("MATCH (s:Stock {{symbol: 'A'}}) RETURN ts.slice(s.prices, {ends})"),
+        ),
+        (
+            2,
+            format!(
+                "MATCH (s:Stock) WHERE size(ts.range(s, 'prices', {ends})) = 100 RETURN s.symbol"
+            ),
+        ),
+        (
+            2,
+            format!(
+                "MATCH (s:Stock) WITH s, ts.range(s, 'prices', {ends}) AS r ORDER BY s.symbol RETURN ts.last(r)"
+            ),
+        ),
+        (
+            2,
+            format!(
+                "MATCH (s:Stock) RETURN s.symbol, collect(ts.last(ts.range(s, 'prices', {ends})))"
+            ),
+        ),
+        (
+            2,
+            format!("MATCH (s:Stock) RETURN max(size(ts.slice(s.prices, {ends})))"),
+        ),
+        (
+            2,
+            format!("MATCH (s:Stock) RETURN DISTINCT size(ts.range(s, 'prices', {ends}))"),
+        ),
+        (
+            2,
+            format!(
+                "MATCH (s:Stock) CALL (s) {{ RETURN ts.range(s, 'prices', {ends}) AS r }} RETURN size(r)"
+            ),
+        ),
+        (
+            2,
+            format!(
+                "MATCH (s:Stock) UNWIND ts.toRows(ts.range(s, 'prices', {ends})) AS p RETURN avg(p.v)"
+            ),
+        ),
+        (
+            1,
+            "MATCH (s:Stock) RETURN ts.range(s, 'prices', 29999, null, {unit: 'ns'})".to_string(),
+        ),
+        (
+            0,
+            "MATCH (s:Stock) RETURN ts.range(s, 'prices', date('9999-01-01'))".to_string(),
+        ),
+        (pages, "MATCH (s:Stock) RETURN size(s.prices)".to_string()),
+    ];
+    let mut read = vec![0; queries.len()];
+    for page in 0..pages {
+        let mut bytes = good.clone();
+        bytes[page * PAGE + 20] ^= 1;
+        fs::write(&file, bytes).unwrap();
+        let db = dir.persistent();
+        for ((_, q), read) in queries.iter().zip(&mut read) {
+            match db.execute(q) {
+                Ok(_) => {}
+                Err(e) if e.to_string().contains("damaged") => *read += 1,
+                Err(e) => panic!("{q}: {e}"),
+            }
+        }
+    }
+    for ((most, q), read) in queries.iter().zip(read) {
+        let least = (*most).min(1);
+        assert!(
+            read >= least && read <= *most,
+            "{q}: {read} of {pages} pages"
+        );
+    }
 }
