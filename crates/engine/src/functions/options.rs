@@ -66,7 +66,8 @@ impl<'a> Options<'a> {
         }
     }
 
-    fn get(&self, key: &str) -> Option<&'a Value> {
+    /// Option `key`, if it is given and not null.
+    pub fn get(&self, key: &str) -> Option<&'a Value> {
         debug_assert!(
             self.allowed.contains(&key),
             "`{key}` is not an option of {}()",
@@ -82,6 +83,14 @@ impl<'a> Options<'a> {
             Some(Value::String(s)) => Ok(Some(s)),
             Some(o) => Err(self.wrong(key, "a string", o)),
         }
+    }
+
+    /// Option `key`, true or false.
+    pub fn boolean(&self, key: &str) -> Result<Option<bool>> {
+        self.converted(key, "true or false", |v| match v {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        })
     }
 
     /// Option `key`, an integer above zero.

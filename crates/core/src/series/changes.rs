@@ -124,13 +124,13 @@ impl Series {
 
 /// A sum with the rounding errors made so far.
 #[derive(Clone, Default)]
-struct Sum {
+pub(super) struct Sum {
     sum: f64,
     lost: f64,
 }
 
 impl Sum {
-    fn add(&mut self, v: f64) -> f64 {
+    pub fn add(&mut self, v: f64) -> f64 {
         let sum = self.sum + v;
         self.lost += if self.sum.abs() >= v.abs() {
             (self.sum - sum) + v
@@ -138,11 +138,15 @@ impl Sum {
             (v - sum) + self.sum
         };
         self.sum = sum;
+        self.total()
+    }
+
+    pub fn total(&self) -> f64 {
         // An infinite sum has no error to correct.
-        if sum.is_finite() {
-            sum + self.lost
+        if self.sum.is_finite() {
+            self.sum + self.lost
         } else {
-            sum
+            self.sum
         }
     }
 }

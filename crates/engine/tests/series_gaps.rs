@@ -197,8 +197,8 @@ fn missing_points() {
     );
 
     fails(
-        &format!("ts.gaps({S}, '1d')"),
-        "TypeError: ts.gaps(): the step must be a duration, such as duration('PT1M'), not STRING",
+        &format!("ts.gaps({S}, 60)"),
+        "TypeError: ts.gaps(): the step must be a period such as '5m', or a duration, not INTEGER",
     );
     for step in ["PT0S", "-P1D", "P1M-1D"] {
         fails(
@@ -206,6 +206,34 @@ fn missing_points() {
             "RuntimeError: ts.gaps(): the step must be longer than zero, without a negative part",
         );
     }
+}
+
+/// Period strings are the same as durations, also those that make no buckets.
+#[test]
+fn steps_as_strings() {
+    let days = "ts.create([date('2024-01-31'), date('2024-05-31'), date('2025-05-31')], [1, 2, 3], {timezone: 'Europe/Prague'})";
+    for (text, step) in [
+        ("12h", "PT12H"),
+        ("36h", "PT36H"),
+        ("1d", "P1D"),
+        ("2w", "P14D"),
+        ("1mo", "P1M"),
+        ("1q", "P3M"),
+        ("1y", "P1Y"),
+    ] {
+        gives(
+            &format!("ts.gaps({days}, '{text}') = ts.gaps({days}, duration('{step}'))"),
+            "true",
+        );
+    }
+    gives(
+        &format!("[g IN ts.gaps({days}, '1mo') | g.missing]"),
+        "[3,11]",
+    );
+    fails(
+        &format!("ts.gaps({days}, '1x')"),
+        "RuntimeError: ts.gaps(): the period '1x' has an unknown unit: use ns, us, ms, s, m (minutes), h, d, w, mo (months), q (quarters) or y",
+    );
 }
 
 #[test]

@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
+use graphbuff_core::series::{percentile_cont, stdev};
 use graphbuff_core::{Error, Result, Value};
 use graphbuff_cypher::ast::{Expr, MapProjectionItem};
 
@@ -435,28 +436,17 @@ impl Accumulator {
                 let (Some(p), false) = (p, values.is_empty()) else {
                     return Ok(Value::Null);
                 };
-                values.sort_by(f64::total_cmp);
-                let n = values.len();
                 if cont {
-                    let pos = p * (n - 1) as f64;
-                    let (lo, hi) = (pos.floor() as usize, pos.ceil() as usize);
-                    Value::Float(values[lo] + (values[hi] - values[lo]) * (pos - lo as f64))
+                    percentile_cont(&mut values, p).map_or(Value::Null, Value::Float)
                 } else {
+                    values.sort_by(f64::total_cmp);
+                    let n = values.len();
                     // The smallest value with at least `p` of the values at or below it.
                     let i = ((p * n as f64).ceil() as usize).clamp(1, n) - 1;
                     if ints { Value::Int(values[i] as i64) } else { Value::Float(values[i]) }
                 }
             }
-            Acc::Stdev { values, sample } => {
-                let n = values.len();
-                let denom = if sample { n.saturating_sub(1) } else { n };
-                if denom == 0 {
-                    return Ok(Value::Float(0.0));
-                }
-                let mean = values.iter().sum::<f64>() / n as f64;
-                let var = values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / denom as f64;
-                Value::Float(var.sqrt())
-            }
+            Acc::Stdev { values, sample } => Value::Float(stdev(&values, sample)),
         })
     }
 }

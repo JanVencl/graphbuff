@@ -14,6 +14,17 @@ use jiff::tz::{AmbiguousOffset, TimeZone};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Tz(u16);
 
+/// A time in which a zone has the same UTC offset. In seconds since the epoch; `i64::MIN` and
+/// `i64::MAX` stand for no start and no end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stretch {
+    /// Seconds ahead of UTC.
+    pub offset: i32,
+    pub from: i64,
+    /// The first second after it.
+    pub until: i64,
+}
+
 /// The database's zone names, sorted, and each zone's data once read.
 struct Zones {
     names: Vec<&'static str>,
@@ -76,6 +87,29 @@ impl Tz {
     pub fn offset_at(self, utc: i64) -> i32 {
         let t = Timestamp::from_second(clamp_second(utc)).expect("in range");
         self.zone().to_offset(t).seconds()
+    }
+
+    /// The stretch of time around the instant `utc` in which the offset stays the same.
+    pub fn stretch(self, utc: i64) -> Stretch {
+        let at = clamp_second(utc);
+        let offset = self.offset_at(at);
+        let instant = |s: i64| Timestamp::from_second(clamp_second(s)).expect("in range");
+        // Some changes are only of the zone's abbreviation.
+        let from = self
+            .zone()
+            .preceding(instant(at + 1))
+            .map(|change| change.timestamp().as_second())
+            .find(|&s| self.offset_at(s - 1) != offset);
+        let until = self
+            .zone()
+            .following(instant(at))
+            .find(|change| change.offset().seconds() != offset)
+            .map(|change| change.timestamp().as_second());
+        Stretch {
+            offset,
+            from: from.unwrap_or(i64::MIN),
+            until: until.unwrap_or(i64::MAX),
+        }
     }
 
     /// The offset of the local time `local` (seconds since the epoch, in wall-clock
@@ -149,6 +183,50 @@ mod tests {
         assert_eq!(sto.offset_at(i64::MAX), sto.offset_at(utc(9999, 12, 31, 0)));
         assert_eq!(sto.offset_at(i64::MIN), sto.offset_at(utc(-9999, 1, 1, 0)));
         assert_eq!(Tz::database_version(), "2026f");
+    }
+
+    #[test]
+    fn stretches_end_where_the_offset_changes() {
+        let sto = Tz::find("Europe/Stockholm").unwrap();
+        let (spring, autumn) = (utc(2024, 3, 31, 1), utc(2024, 10, 27, 1));
+        let summer = Stretch {
+            offset: 7200,
+            from: spring,
+            until: autumn,
+        };
+        for at in [spring, spring + 1, autumn - 1] {
+            assert_eq!(sto.stretch(at), summer);
+        }
+        assert_eq!(sto.stretch(spring - 1).until, spring);
+        assert_eq!(sto.stretch(autumn).from, autumn);
+        assert_eq!(sto.stretch(utc(2100, 7, 1, 0)).from, utc(2100, 3, 28, 1));
+        assert_eq!(sto.stretch(i64::MIN).from, i64::MIN);
+        // Every stretch starts where the one before ends, with another offset.
+        for name in [
+            "Europe/London",
+            "Africa/Monrovia",
+            "America/Sao_Paulo",
+            "Asia/Kolkata",
+        ] {
+            let zone = Tz::find(name).unwrap();
+            let mut last = zone.stretch(i64::MIN);
+            while last.until < utc(2060, 1, 1, 0) {
+                let next = zone.stretch(last.until);
+                assert_eq!(next.from, last.until, "{name}");
+                assert_ne!(next.offset, last.offset, "{name}");
+                assert_eq!(zone.stretch(next.from - 1), last, "{name}");
+                last = next;
+            }
+        }
+        let fixed = Tz::find("UTC").unwrap().stretch(0);
+        assert_eq!(
+            fixed,
+            Stretch {
+                offset: 0,
+                from: i64::MIN,
+                until: i64::MAX
+            }
+        );
     }
 
     #[test]

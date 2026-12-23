@@ -4,11 +4,12 @@
 use std::ops::Range;
 
 use graphbuff_core::interrupt::{Check, list};
-use graphbuff_core::temporal::{Duration, NANOS_PER_SECOND, Temporal};
+use graphbuff_core::temporal::{Duration, NANOS_PER_SECOND};
 use graphbuff_core::{Error, Fill, Result, Series, Value};
 
 use super::super::arity;
 use super::super::options::Options;
+use super::period::step_arg;
 use super::read::{column, date_time, series_arg};
 use super::reshape::{fixed_nanos, made, plus, wrong_type};
 
@@ -78,14 +79,10 @@ pub(super) fn gaps(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
     const NAME: &str = "ts.gaps";
     arity(NAME, args, 2, 2)?;
     let series = series_arg(NAME, &args[0])?;
-    let step = match &args[1] {
-        Value::Null => return Ok(Value::Null),
-        Value::Temporal(Temporal::Duration(d)) => d,
-        o => {
-            let expected = "a duration, such as duration('PT1M')";
-            return Err(wrong_type(NAME, "the step", expected, o));
-        }
+    let Some(step) = step_arg(NAME, "the step", &args[1])? else {
+        return Ok(Value::Null);
     };
+    let step = &step;
     let rest = i128::from(step.seconds) * i128::from(NANOS_PER_SECOND) + i128::from(step.nanos);
     let parts = [step.months.into(), step.days.into(), rest];
     if parts.iter().any(|&p| p < 0) || parts == [0; 3] {

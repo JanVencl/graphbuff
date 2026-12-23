@@ -577,7 +577,7 @@ Two things can be missing in a time series:
 | `ts.fill(s, 'linear', options)` | with values on the line between the two, by time as in `ts.at` |
 | `ts.fill(s, number, options)` | with this number |
 | `ts.dropGaps(s, options)` | the points without a gap |
-| `ts.gaps(s, step)` | a list of maps, one for each two neighbours further apart than the duration `step`: their times `from` and `to`, and how many points are `missing` between them |
+| `ts.gaps(s, step)` | a list of maps, one for each two neighbours further apart than `step`, a duration or a period such as `'1d'`: their times `from` and `to`, and how many points are `missing` between them |
 
 ```cypher
 WITH ts.create([date('2024-01-02'), date('2024-01-03'), date('2024-01-04'), date('2024-01-08')], {close: [100, null, null, 106], volume: [null, 7, 9, 8]}) AS s
@@ -587,7 +587,7 @@ RETURN {
   one: ts.values(ts.fill(s, 'next', {limit: 1}), 'close'),
   zero: ts.values(ts.fill(s, 0, {columns: ['volume']}), 'volume'),
   whole: ts.times(ts.dropGaps(s)),
-  missing: ts.gaps(s, duration('P1D'))
+  missing: ts.gaps(s, '1d')
 }
 ```
 ```json
@@ -609,7 +609,9 @@ RETURN {
 * **Option `when`** of `ts.dropGaps` is `'any'` (default), which drops a point with a gap in any of the
   columns, or `'all'`, which drops it only if all of them have one
 * **Missing points** are the times one step, two steps and so on after `from` that are before `to`.
-  Steps with months or days follow the calendar of the series' zone, or UTC without one. `ts.gaps`
+  Steps are durations or [periods](#periods) such as `'5m'`, `'1d'` or `'1mo'`, here also longer than
+  a day in hours. With months or days, they follow the calendar of the series' zone, or UTC without
+  one. `ts.gaps`
   knows no weekends or holidays, and does not see what is missing before the first point or after the
   last
 * **Null** instead of the series, the filling or the step gives null. An empty series works
@@ -732,6 +734,107 @@ For both functions:
 * **Empty series** add their columns, but no points. An `'inner'` join with one is empty
 * **Memory:** `ts.merge` shares long stretches without points of other series, so putting months
   together is cheap. `ts.join` shares times and values where series have the same times
+
+### Periods
+
+A period is a string with a whole number and a unit, or a duration with only months, only days or only
+a time:
+
+| Unit | | Unit | |
+|------|---|------|---|
+| `ns`, `us`, `ms`, `s` | nanoseconds to seconds | `w` | weeks, from Monday |
+| `m` | **minutes** | `mo` | **months** |
+| `h` | hours | `q` | quarters, from January, April, July and October |
+| `d` | days | `y` | years |
+
+`ts.bucket(time, period, options)` gives the start of the period that a time is in. It groups rows by
+the hour, the week or the month:
+
+```cypher
+UNWIND [
+  {at: datetime('2024-01-02T09:58:00Z'), price: 100},
+  {at: datetime('2024-01-02T10:01:00Z'), price: 104},
+  {at: datetime('2024-01-02T10:59:59Z'), price: 106}
+] AS t
+WITH ts.bucket(t.at, '1h') AS hour, avg(t.price) AS price
+RETURN collect({hour: hour, price: price})
+```
+```json
+[{"hour":"2024-01-02T09:00Z","price":100.0},{"hour":"2024-01-02T10:00Z","price":105.0}]
+```
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `timezone` | that of the time, or UTC | whose days, months and hours count, as in `'Europe/Prague'` |
+| `unit` | none | the unit of integer times: `'s'`, `'ms'`, `'us'` or `'ns'` |
+| `offset` | none | a duration or period that moves the start of every bucket |
+
+* **Times** are as in `ts.at`. A date-time with a time zone or an offset is in the buckets of that zone,
+  as with `datetime.truncate`, unless there is the option `timezone`. Give the option if the times come
+  in different zones
+* **Days and longer** follow the calendar. A day may have 23 or 25 hours, and starts at 01:00 where the
+  clocks skip midnight
+* **Shorter periods** count from midnight. If they do not divide a day, counting starts again at each
+  midnight: with `'7h'`, buckets start at 00:00, 07:00, 14:00 and 21:00, and the last has 3 hours.
+  Periods of hours have at most 24; longer ones take whole days
+* **Several units:** days count from Monday, 5 January 1970, so `'7d'` is the same as `'1w'`. Months and
+  years count from January 1970, so `'2mo'` starts in January, March and so on, and `'5mo'` moves on
+  from year to year
+* **When clocks go back** and an hour comes twice, `'1h'` and shorter periods have buckets for each of
+  the two, and longer ones such as `'4h'` have one bucket that is an hour longer. When clocks go
+  forward, there is no bucket for a skipped hour, and `'4h'` has one that is an hour shorter
+* **`offset`** must be shorter than the period, or than a day for periods shorter than that.
+  `ts.bucket(t, '1d', {offset: '17h'})` has days from 17:00 to 17:00, `duration('-P1D')` gives weeks from
+  Sunday, and `duration('P3M')` years from April. For `'4h'`, it is the time to count from instead of
+  midnight
+* **Null** as the time or the period gives null
+
+### Resampling time series
+
+`ts.resample(s, period, options)` gives a series with one point per [period](#periods) that has points,
+such as hours of minutes or months of days:
+
+```cypher
+WITH ts.create(
+  [m IN range(0, 5) | datetime('2024-01-02T09:58Z') + duration({minutes: m})],
+  {open: [1, 2, 3, 4, 5, 6], high: [5, 9, 4, 7, 3, 2], low: [1, 0, 2, 3, 1, 1], close: [2, 3, 4, 5, 6, 7], volume: [null, 10, 20, null, 30, 40]}
+) AS bars
+RETURN {
+  hours: ts.resample(bars, '1h'),
+  some: ts.last(ts.resample(bars, '1d', {agg: {close: ['min', 'max'], volume: 'avg'}}))
+}
+```
+```json
+{"hours":{"$type":"series",
+  "times":["2024-01-02T09:00Z","2024-01-02T10:00Z"],
+  "columns":{"close":[3.0,7.0],"high":[9.0,7.0],"low":[0.0,1.0],"open":[1.0,3.0],"volume":[10.0,90.0]}},
+ "some":{"close_max":7.0,"close_min":2.0,"time":"2024-01-02T00:00Z","volume":25.0}}
+```
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `agg` | by name | what to make of the values: the name of an aggregate for all columns, or a map with one per column |
+| `timezone` | that of the series | the time zone for the periods, and of the new series |
+| `offset` | none | moves the start of every bucket, as in `ts.bucket` |
+| `label` | `'start'` | whether points are at the `'start'` or the `'end'` of their bucket |
+| `closed` | `'start'` | where a point exactly on a border belongs: to the bucket that has it as its `'start'`, or as its `'end'` |
+| `partial` | `true` | `false` leaves out the first and the last bucket if the series does not cover them |
+
+* **Aggregates** are `'first'`, `'last'`, `'min'`, `'max'`, `'sum'`, `'avg'`, `'median'`, `'count'` and
+  `'stdev'`. Without `agg`, columns called open, high, low and volume, in any case, get first, max, min
+  and sum. All others, close too, get last
+* **A map in `agg`** keeps only the columns that it names. A list, as in `{close: ['min', 'max']}` or for
+  all columns `['min', 'max']`, makes a column of each: `close_min` and `close_max`
+* **Gaps** do not count. A bucket without any value in a column has a gap there, and 0 for `'count'`
+* **`'stdev'` and `'median'`** are the same as `stDev(v)` and `percentileCont(v, 0.5)`, so the deviation
+  of one value is 0. `'sum'` and `'avg'` carry rounding errors along as `ts.cumSum` does, so their last
+  digit can differ from that of `sum(v)` and `avg(v)`
+* **Periods without points** give no point. The series has as many points as buckets with points
+* **`partial: false`** keeps a bucket only if the first point of the series is not after its start, and
+  the last one not before its end. So the last bucket stays only once there is a point at its end or
+  later: with bars of a minute from 09:00 to 10:59, the hour from 10:00 is left out. Buckets between
+  are never left out, however few points they have
+* **Null** as the series or the period gives null. An empty series gives an empty one
 
 ## Not supported
 
