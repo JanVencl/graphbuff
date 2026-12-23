@@ -15,7 +15,7 @@ use super::super::options::Options;
 use super::read::{column, series_arg};
 use super::reader::{DUPLICATES, Reader, utc_nanos};
 
-fn made(s: Series) -> Value {
+pub(super) fn made(s: Series) -> Value {
     Value::Series(Arc::new(s))
 }
 
@@ -27,7 +27,7 @@ fn named(function: &str, e: Error) -> Error {
     }
 }
 
-fn wrong_type(function: &str, what: &str, expected: &str, got: &Value) -> Error {
+pub(super) fn wrong_type(function: &str, what: &str, expected: &str, got: &Value) -> Error {
     Error::Type(format!(
         "{function}(): {what} must be {expected}, not {}",
         got.type_name()
@@ -111,12 +111,22 @@ pub(super) fn tail(args: &[Value]) -> Result<Value> {
 }
 
 /// The instant `d` after `time`, by the calendar of the zone of `s`, or UTC without one.
-fn plus(s: &Series, time: i64, d: &Duration) -> Result<i128> {
+pub(super) fn plus(s: &Series, time: i64, d: &Duration) -> Result<i128> {
     let time = match s.zone() {
         Some(zone) => Temporal::at_instant_in(time.into(), zone)?,
         None => Temporal::from_epoch_nanos(time.into())?,
     };
     Ok(utc_nanos(&time.plus(d)?))
+}
+
+/// The nanoseconds of `d`, if it is always as long in `s`: months need a calendar, and so do
+/// days if there is a zone.
+pub(super) fn fixed_nanos(s: &Series, d: &Duration) -> Option<i128> {
+    (d.months == 0 && (d.days == 0 || s.zone().is_none())).then(|| {
+        i128::from(d.days) * i128::from(NANOS_PER_DAY)
+            + i128::from(d.seconds) * i128::from(NANOS_PER_SECOND)
+            + i128::from(d.nanos)
+    })
 }
 
 /// The names in `arg`: a string or a list of them. `None` for null.
@@ -215,12 +225,7 @@ pub(super) fn shift(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
     let Some(s) = series else {
         return Ok(Value::Null);
     };
-    // Months always need a calendar, and days that of the zone if there is one.
-    let fixed = (d.months == 0 && (d.days == 0 || s.zone().is_none())).then(|| {
-        i128::from(d.days) * i128::from(NANOS_PER_DAY)
-            + i128::from(d.seconds) * i128::from(NANOS_PER_SECOND)
-            + i128::from(d.nanos)
-    });
+    let fixed = fixed_nanos(s, d);
     let time = |t: i64| {
         let moved = match fixed {
             Some(by) => i128::from(t) + by,

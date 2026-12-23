@@ -2,6 +2,8 @@
 //!
 //! * `ts.create` and `ts.fromRows` make a series from Cypher values.
 //! * [`collect`]: the aggregate `ts.collect`.
+//! * [`changes`]: changes between points and totals so far, such as `ts.diff`.
+//! * [`gaps`]: the functions about gaps, such as `ts.fill`.
 //! * [`json`]: `ts.fromJson` and `ts.toJson`.
 //! * [`read`]: the functions that read a series, such as `ts.toRows` and `ts.at`.
 //! * [`reshape`]: the functions that make a series of another, such as `ts.slice`.
@@ -10,13 +12,15 @@
 use std::collections::BTreeSet;
 
 use graphbuff_core::interrupt::{Check, checked};
-use graphbuff_core::{Result, Value};
+use graphbuff_core::{Result, Total, Value};
 
 use super::arity;
 use super::options::Options;
 use reader::Reader;
 
+mod changes;
 mod collect;
+mod gaps;
 mod json;
 mod read;
 mod reader;
@@ -64,6 +68,16 @@ pub(super) fn series_function(
         "ts.rename" => reshape::rename(args).map(Some),
         "ts.shift" => reshape::shift(args, interrupt).map(Some),
         "ts.filter" => reshape::filter(args, interrupt).map(Some),
+        "ts.fill" => gaps::fill(args, interrupt).map(Some),
+        "ts.dropgaps" => gaps::drop_gaps(args, interrupt).map(Some),
+        "ts.gaps" => gaps::gaps(args, interrupt).map(Some),
+        "ts.diff" => changes::diff(args, interrupt).map(Some),
+        "ts.pctchange" => changes::pct_change(args, interrupt).map(Some),
+        "ts.logreturn" => changes::log_return(args, interrupt).map(Some),
+        "ts.cumsum" => changes::cumulate("ts.cumSum", Total::Sum, args, interrupt).map(Some),
+        "ts.cumprod" => changes::cumulate("ts.cumProd", Total::Product, args, interrupt).map(Some),
+        "ts.cummax" => changes::cumulate("ts.cumMax", Total::Max, args, interrupt).map(Some),
+        "ts.cummin" => changes::cumulate("ts.cumMin", Total::Min, args, interrupt).map(Some),
         _ => Ok(None),
     }
 }
@@ -239,10 +253,15 @@ mod tests {
             days: 1,
             ..Duration::default()
         }));
+        let step = Value::Temporal(Temporal::Duration(Duration {
+            nanos: 1,
+            ..Duration::default()
+        }));
         // Of three parts: one call before each but the first while points are read, and while
         // they are put into chunks; twice as many while reading rows whose columns must be
         // found first, and times and values in lists of their own. One more before memory is
-        // taken for all points at once.
+        // taken for all points at once. `ts.gaps` finds a gap after each point but the last, and
+        // makes a list of them.
         for (name, args, calls) in [
             (
                 "ts.create",
@@ -259,6 +278,11 @@ mod tests {
             ("ts.info", vec![series.clone()], 3),
             ("ts.shift", vec![series.clone(), Value::Int(1)], 3),
             ("ts.shift", vec![series.clone(), day], 3),
+            ("ts.diff", vec![series.clone()], 3),
+            ("ts.cumsum", vec![series.clone()], 3),
+            ("ts.fill", vec![series.clone(), "linear".into()], 3),
+            ("ts.dropgaps", vec![series.clone()], 3),
+            ("ts.gaps", vec![series.clone(), step], 6),
             (
                 "ts.filter",
                 vec![series, "value".into(), ">".into(), Value::Int(5)],

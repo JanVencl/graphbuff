@@ -561,6 +561,105 @@ RETURN ts.rename(ts.create([0], {bid: [2], ask: [1]}, {unit: 's'}), {bid: 'ask',
 * **Memory:** what does not change is shared with the series given, so that slices and other columns of
   a long series are cheap. Stored in a property, each is a series of its own
 
+### Gaps and missing points
+
+Two things can be missing in a time series:
+
+* **a value**, where a point is there but has null in a column. That is a gap, for `ts.fill` and
+  `ts.dropGaps`
+* **a whole point**, where a time that you would expect is not in the series at all. `ts.gaps` finds
+  those
+
+| Function | Gives |
+|----------|-------|
+| `ts.fill(s, 'previous', options)` | the series with each gap filled with the value before it |
+| `ts.fill(s, 'next', options)` | with the value after it |
+| `ts.fill(s, 'linear', options)` | with values on the line between the two, by time as in `ts.at` |
+| `ts.fill(s, number, options)` | with this number |
+| `ts.dropGaps(s, options)` | the points without a gap |
+| `ts.gaps(s, step)` | a list of maps, one for each two neighbours further apart than the duration `step`: their times `from` and `to`, and how many points are `missing` between them |
+
+```cypher
+WITH ts.create([date('2024-01-02'), date('2024-01-03'), date('2024-01-04'), date('2024-01-08')], {close: [100, null, null, 106], volume: [null, 7, 9, 8]}) AS s
+RETURN {
+  previous: ts.values(ts.fill(s, 'previous'), 'close'),
+  linear: ts.values(ts.fill(s, 'linear'), 'close'),
+  one: ts.values(ts.fill(s, 'next', {limit: 1}), 'close'),
+  zero: ts.values(ts.fill(s, 0, {columns: ['volume']}), 'volume'),
+  whole: ts.times(ts.dropGaps(s)),
+  missing: ts.gaps(s, duration('P1D'))
+}
+```
+```json
+{"linear":[100.0,101.0,102.0,106.0],
+ "missing":[{"from":"2024-01-04T00:00Z","missing":3,"to":"2024-01-08T00:00Z"}],
+ "one":[100.0,null,106.0,106.0],
+ "previous":[100.0,100.0,100.0,106.0],
+ "whole":["2024-01-08T00:00Z"],
+ "zero":[0.0,7.0,9.0,8.0]}
+```
+
+* **Ends:** a gap at the start has no value before it, and one at the end none after it. They stay
+  gaps if the filling needs that value, `'linear'` both. A number fills them too
+* **Option `limit`** of `ts.fill` is the most points to fill in one gap. A longer gap is filled in
+  part: the points next to the value they get, so the last ones for `'next'`, and otherwise the first
+  ones. The rest stay gaps
+* **Option `columns`** of `ts.fill` and `ts.dropGaps` is a list of the columns to look at; all without
+  it
+* **Option `when`** of `ts.dropGaps` is `'any'` (default), which drops a point with a gap in any of the
+  columns, or `'all'`, which drops it only if all of them have one
+* **Missing points** are the times one step, two steps and so on after `from` that are before `to`.
+  Steps with months or days follow the calendar of the series' zone, or UTC without one. `ts.gaps`
+  knows no weekends or holidays, and does not see what is missing before the first point or after the
+  last
+* **Null** instead of the series, the filling or the step gives null. An empty series works
+
+### Changes and running totals
+
+These functions work on every column and keep the times. `n` is a number of points, 1 without it:
+
+| Function | Gives at each point |
+|----------|---------------------|
+| `ts.diff(s, n)` | the value minus the one `n` points before |
+| `ts.pctChange(s, n)` | that difference divided by the value before. A fraction, not percent: `0.05` is 5 % |
+| `ts.logReturn(s, n)` | the natural logarithm of the value divided by the one before |
+| `ts.cumSum(s)` | the sum of all values so far |
+| `ts.cumProd(s)` | their product |
+| `ts.cumMax(s)`, `ts.cumMin(s)` | the largest and the smallest of them |
+
+```cypher
+WITH ts.create([1, 2, 3, 4, 5], [100, 125, null, 150, 75], {unit: 's'}) AS s
+RETURN {
+  diff: ts.values(ts.diff(s)),
+  two: ts.values(ts.diff(s, 2)),
+  change: ts.values(ts.pctChange(s)),
+  sum: ts.values(ts.cumSum(s)),
+  max: ts.values(ts.cumMax(s))
+}
+```
+```json
+{"change":[null,0.25,null,null,-0.5],
+ "diff":[null,25.0,null,null,-75.0],
+ "max":[100.0,125.0,null,150.0,150.0],
+ "sum":[100.0,225.0,null,375.0,450.0],
+ "two":[null,null,null,25.0,null]}
+```
+
+* **Points, not time:** `n` counts the points that are there. After a weekend, `ts.diff` compares
+  Monday with Friday
+* **The first `n` points** have none to compare with, and are gaps. `n` must be above zero; to look at
+  later points, move the values with `ts.shift(s, -n)`
+* **Gaps:** a change from or to a gap is a gap, and others are not affected. A total is a gap where the
+  value is one, and goes on after it with the total so far. To compare with the last value there is,
+  fill gaps first with `ts.fill(s, 'previous')`
+* **No result:** a change relative to zero, and the logarithm of a ratio that is zero, negative or
+  relative to zero, are gaps, not errors or infinite values. So they do not spoil a sum of changes.
+  Between two negative values both functions work, but a loss that shrinks from -2 to -1 is a change of
+  `-0.5`
+* **Accuracy:** `ts.cumSum` carries rounding errors along, so that long sums do not drift: a million
+  times 0.1 is 100000.0. The other functions round once per step
+* **Null** instead of the series or `n` gives null. An empty series works
+
 ## Not supported
 
 What is missing fails rather than giving a wrong result. Features graphbuff knows about

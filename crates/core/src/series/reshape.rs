@@ -57,7 +57,7 @@ impl Series {
 
     /// `len` values of `column` from point `from` on, with gaps before the first point and
     /// after the last. Shared if they are those of one chunk.
-    fn window(&self, column: usize, from: i128, len: usize) -> Arc<Vec<f64>> {
+    pub(super) fn window(&self, column: usize, from: i128, len: usize) -> Arc<Vec<f64>> {
         let points = self.len() as i128;
         let gaps = (-from).clamp(0, len as i128) as usize;
         let start = from.clamp(0, points) as usize;
@@ -138,6 +138,15 @@ impl Series {
         keep: impl Fn(f64) -> bool,
         check: Check<'_>,
     ) -> Result<Series> {
+        self.keep(|chunk, i| keep(chunk.columns[column][i]), check)
+    }
+
+    /// The points that pass `keep`, given as their chunk and place in it.
+    pub(super) fn keep(
+        &self,
+        keep: impl Fn(&Chunk, usize) -> bool,
+        check: Check<'_>,
+    ) -> Result<Series> {
         let mut chunks = Vec::new();
         // Copied points that do not fill a chunk yet.
         let mut times = Vec::new();
@@ -152,8 +161,7 @@ impl Series {
         for chunk in &self.chunks {
             check()?;
             kept.clear();
-            let values = chunk.column(column).iter().enumerate();
-            kept.extend(values.filter(|&(_, &v)| keep(v)).map(|(i, _)| i));
+            kept.extend((0..chunk.len()).filter(|&i| keep(chunk, i)));
             if kept.len() == chunk.len() {
                 chunks.extend(flush(&mut times, &mut columns));
                 chunks.push(chunk.clone());
