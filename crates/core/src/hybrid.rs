@@ -25,8 +25,8 @@
 //! <dir>/graph.wal       "GBWAL_10", then records: len u32 | crc u32 | seq u64, ops…
 //! ```
 //!
-//! Format version 10 is written. It is version 9 with a record for points added to a series
-//! ([`GraphStore::append_series`]). A store in version 9 is opened too: its log is replaced
+//! Format version 10 is written. It is version 9 with records for points added to a series
+//! ([`GraphStore::append_series`]) and removed from one ([`GraphStore::delete_series_range`]). A store in version 9 is opened too: its log is replaced
 //! by one in version 10 at once, its snapshot at the next checkpoint. Other versions are
 //! rejected on open.
 //!
@@ -48,7 +48,7 @@ use std::sync::Arc;
 use crate::codec::{Decoder, Encoder, FRAME_HEADER, Records, crc32, frame_in_place};
 use crate::persistent::{other_format, sync_dir};
 use crate::store::{
-    Adjacency, ConstraintDef, Direction, Entity, GraphStore, IndexDef, Scan, Snapshot,
+    Adjacency, Appended, ConstraintDef, Direction, Entity, GraphStore, IndexDef, Scan, Snapshot,
 };
 use crate::{Error, MemoryGraph, NodeId, RelId, Result, Series, Value};
 
@@ -144,6 +144,13 @@ enum Op {
         key: String,
         points: Arc<Series>,
     },
+    /// Points removed from the series in a property ([`GraphStore::delete_series_range`]).
+    DeleteSeriesRange {
+        entity: Entity,
+        key: String,
+        from: Option<i64>,
+        to: Option<i64>,
+    },
     AddLabel {
         id: NodeId,
         label: String,
@@ -215,6 +222,24 @@ impl Op {
                 e.u64(id);
                 e.str(key);
                 e.value(&Value::Series(points.clone()));
+            }
+            Op::DeleteSeriesRange {
+                entity,
+                key,
+                from,
+                to,
+            } => {
+                let (tag, id) = match entity {
+                    Entity::Node(id) => (20, id.0),
+                    Entity::Relationship(id) => (21, id.0),
+                };
+                e.u8(tag);
+                e.u64(id);
+                e.str(key);
+                for end in [from, to] {
+                    e.u8(end.is_some().into());
+                    e.u64(end.unwrap_or(0) as u64);
+                }
             }
             Op::AddLabel { id, label } => {
                 e.u8(7);
@@ -320,6 +345,24 @@ impl Op {
                     },
                 }
             }
+            tag @ (20 | 21) => {
+                let id = d.u64()?;
+                let key = d.str()?;
+                let mut end = || match (d.u8()?, d.u64()?) {
+                    (0, _) => Ok(None),
+                    (1, t) => Ok(Some(t as i64)),
+                    _ => Err(d.corrupt("a range that cannot be")),
+                };
+                Op::DeleteSeriesRange {
+                    entity: match tag {
+                        20 => Entity::Node(NodeId(id)),
+                        _ => Entity::Relationship(RelId(id)),
+                    },
+                    key,
+                    from: end()?,
+                    to: end()?,
+                }
+            }
             t => return Err(d.corrupt(format!("unknown operation tag {t}"))),
         })
     }
@@ -358,7 +401,13 @@ impl Op {
                 entity,
                 key,
                 points,
-            } => g.append_series(entity, &key, &points),
+            } => g.append_series(entity, &key, &points).map(drop),
+            Op::DeleteSeriesRange {
+                entity,
+                key,
+                from,
+                to,
+            } => g.delete_series_range(entity, &key, from, to).map(drop),
             Op::AddLabel { id, label } => g.add_label(id, &label).map(drop),
             Op::RemoveLabel { id, label } => g.remove_label(id, &label).map(drop),
             Op::CreateIndex(def) => g.create_index(def),
@@ -890,7 +939,12 @@ impl GraphStore for HybridGraph {
         )
     }
 
-    fn append_series(&mut self, entity: Entity, key: &str, points: &Arc<Series>) -> Result<()> {
+    fn append_series(
+        &mut self,
+        entity: Entity,
+        key: &str,
+        points: &Arc<Series>,
+    ) -> Result<Appended> {
         self.logged(
             |g| g.append_series(entity, key, points),
             |_| {
@@ -898,6 +952,26 @@ impl GraphStore for HybridGraph {
                     entity,
                     key: key.to_string(),
                     points: points.clone(),
+                })
+            },
+        )
+    }
+
+    fn delete_series_range(
+        &mut self,
+        entity: Entity,
+        key: &str,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<usize> {
+        self.logged(
+            |g| g.delete_series_range(entity, key, from, to),
+            |&removed| {
+                (removed > 0).then(|| Op::DeleteSeriesRange {
+                    entity,
+                    key: key.to_string(),
+                    from,
+                    to,
                 })
             },
         )

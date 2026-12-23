@@ -136,18 +136,18 @@ columns, zone, number of points, first time, and where its pages are:
   Queries that still run on an older snapshot keep reading it.
 * **More than 256 columns:** such a series stays with the other properties, whatever its length.
 
-In Cypher, a series is one value: a change to it writes all of it to the log, and persistent storage reads
-all of it for any part. For how much that is, see [Size and speed](TimeSeries.md#size-and-speed).
+`SET` writes all of a series to the log. These change or read a part, at a cost that does not grow with the
+series:
 
-**From Rust,** two methods of `GraphStore` do with less:
-
-* **`append_series`** adds points to the series in a property. Points later than the last one share all
-  full chunks with the series before. Late points and points at times that the series has already are
-  put in their place, and a new value replaces the old one.
-* **`series_range`** gives the points between two times. Persistent storage reads only the pages that
+* **`ts.append`** in Cypher, `GraphStore::append_series` in Rust: adds points to the series in a property.
+  Points later than the last one share all full chunks with the series before. Late points and points
+  at times that the series has already are put in their place, and a new value replaces the old one.
+* **`ts.deleteRange`** in Cypher, `GraphStore::delete_series_range` in Rust: removes the points between two
+  times.
+* **`GraphStore::series_range`** in Rust gives the points between two times. Persistent storage reads only the pages that
   have some of them.
 
-| Two columns, no wait for the disk | 1,000 points | 100,000 | 1,000,000 |
+| From Rust, two columns, no wait for the disk | 1,000 points | 100,000 | 1,000,000 |
 |---|---:|---:|---:|
 | Add 1 point, hybrid: time (log) | 0.01 ms (120 B) | 0.01 ms (120 B) | 0.03 ms (120 B) |
 | Add 100 points, hybrid | 0.02 ms (650 B) | 0.03 ms (650 B) | 0.05 ms (670 B) |
@@ -158,4 +158,10 @@ all of it for any part. For how much that is, see [Size and speed](TimeSeries.md
 An append in hybrid storage logs the new points only. In persistent storage it changes the last page
 of the series and the page with the properties of its node, now and then also a new page and its entry
 in the list. The log has whole pages of 8 KB. Late points change the pages that they fall into, and
-points with a new column all pages. Measured with [`tsbench`](TimeSeries.md#size-and-speed).
+points with a new column all pages.
+
+A removal logs its two times in hybrid storage (60 bytes). In persistent storage, pages wholly inside the
+range are freed, and only their headers are read. What the pages at its two ends keep is put together.
+The log has the freed pages too, as each gets a note of the next free one.
+
+Measured with [`tsbench`](TimeSeries.md#size-and-speed).

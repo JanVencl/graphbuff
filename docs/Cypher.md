@@ -53,7 +53,9 @@ feature are in [`integration-tests/tck`](../integration-tests/tck/README.md).
   ([Text embeddings](Embeddings.md)), and
   the writing `db.create.setNodeVectorProperty(node, key, vector)` and
   `db.create.setRelationshipVectorProperty(relationship, key, vector)` (the vector checked:
-  1 to 4096 finite numbers, stored as floats); `SHOW PROCEDURES` lists them, with their
+  1 to 4096 finite numbers, stored as floats), and `ts.append(entity, key, points, options?)` and
+  `ts.deleteRange(entity, key, from, to, options?)`
+  ([Changing stored time series](#changing-stored-time-series)); `SHOW PROCEDURES` lists them, with their
   `mode` (`READ` or `WRITE`). A query that calls a write procedure is a writing query (it
   needs the editor role), and may end with a call to a `VOID` procedure. `OPTIONAL CALL proc(…) YIELD …` and `OPTIONAL CALL { … }` keep
   an input row the call returns nothing for, with the new variables null (no `YIELD … WHERE`
@@ -737,6 +739,71 @@ For both functions:
 * **Empty series** add their columns, but no points. An `'inner'` join with one is empty
 * **Memory:** `ts.merge` shares long stretches without points of other series, so putting months
   together is cheap. `ts.join` shares times and values where series have the same times
+
+### Changing stored time series
+
+Two procedures change the series in a property of a node or relationship. Unlike `SET`, they do not
+write the whole series, so their cost does not grow with its length
+([Size and speed](TimeSeries.md#size-and-speed)).
+
+`ts.append(entity, key, points, options)` adds points, and makes the series if there is none:
+
+```cypher
+CREATE (s:Stock {prices: ts.create([date('2024-01-02'), date('2024-01-03')], {close: [100, 104]})})
+WITH s
+CALL ts.append(s, 'prices', [{time: date('2024-01-03'), close: 105}, {time: date('2024-01-04'), close: 103}])
+  YIELD added, replaced
+RETURN {added: added, replaced: replaced, close: ts.values(s.prices)}
+```
+```json
+{"added":1,"close":[100.0,105.0,103.0],"replaced":1}
+```
+
+* **`points`** is one of these:
+
+  | Points | Example |
+  |--------|---------|
+  | one row | `{time: date('2024-01-09'), close: 108}` |
+  | a list of rows, as in `ts.fromRows` | `[{time: $t1, close: 108}, {time: $t2, close: 109}]` |
+  | lists by column, the times with them | `{time: [$t1, $t2], close: [108, 109]}` |
+  | a series | `ts.create([$t1, $t2], {close: [108, 109]})` |
+
+* **Options** are those of `ts.fromRows`: `unit`, `timezone`, `duplicates`, `time` and `columns`. A
+  series takes none, as it is made already
+* **The result** is that of `ts.merge` with the points last. A value replaces the one at its time, and a
+  gap does not. Late points go to their place, and new columns are added
+* **`added`** counts the points at times that the series did not have, and **`replaced`** those at times
+  that it had. A point counts by its time, also if it has only gaps, or the values that were there. Points
+  at the same time within `points` are one point, settled by the option `duplicates`
+* **Time zone:** dates and local times are read in the zone of the stored series, unless the option
+  `timezone` names one. A series, or that option, with another zone than the stored series is an error
+* **Null** and an empty list as `points` change nothing, and the counts are 0
+
+`ts.deleteRange(entity, key, from, to, options)` removes the points from the time `from` on and before
+`to`. Null leaves a side open:
+
+```cypher
+CREATE (s:Stock {prices: ts.create([date('2024-01-02'), date('2024-01-03')], {close: [100, 104]})})
+WITH s
+CALL ts.deleteRange(s, 'prices', null, date('2024-01-03')) YIELD removed
+RETURN {removed: removed, close: ts.values(s.prices)}
+```
+```json
+{"close":[104.0],"removed":1}
+```
+
+* **Times** and the option `unit` are as in `ts.slice`. Both times must be given, if only as null
+* **All points:** when all go, a series without points remains, with its columns and time zone. To remove the
+  property itself, use `REMOVE`
+* **No property**, or no points in the range: `removed` is 0, and nothing changes
+
+For both procedures:
+
+* **A null entity** (as after `OPTIONAL MATCH`) changes nothing and gives a row with 0. A null key is an error
+* **Another type** in the property is an error
+* **Each row** of the query makes a call, which sees what the calls before it did
+* **They write** like `SET`: with its rights, constraints and rollback. In the query's statistics, a call that
+  changes a series counts as one property set
 
 ### Periods
 

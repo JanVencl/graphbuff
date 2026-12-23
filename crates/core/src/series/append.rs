@@ -1,5 +1,6 @@
-//! Adding points to a series.
+//! Adding points to a series, and removing some.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::merge::Points;
@@ -47,6 +48,30 @@ impl Series {
         let chunks = self.chunks[..kept].iter().cloned().chain(added).collect();
         Ok(Series::from_chunks(self.names.clone(), zone, chunks))
     }
+
+    /// This series without the points at `range`, cut to the points there are. Shares the
+    /// chunks that the range does not touch, and has no more chunks than this series.
+    pub fn remove(&self, range: Range<usize>) -> Series {
+        let end = range.end.min(self.len());
+        if range.start >= end {
+            return self.clone();
+        }
+        let mut chunks = self.slice(0..range.start).chunks;
+        let mut rest = self.slice(end..self.len()).chunks;
+        // The two at the cut become one if they fit.
+        if let (Some(a), Some(b)) = (chunks.last(), rest.first())
+            && a.len() + b.len() <= CHUNK_POINTS
+        {
+            let same: Vec<usize> = (0..self.names.len()).collect();
+            let mut both = Points::new(same.len());
+            both.copy(a, 0..a.len(), &same);
+            both.copy(b, 0..b.len(), &same);
+            chunks.pop();
+            rest.splice(..1, both.finish());
+        }
+        chunks.append(&mut rest);
+        Series::from_chunks(self.names.clone(), self.zone, chunks)
+    }
 }
 
 /// The time zone of a series in `zone` once points in `added` are in it.
@@ -89,7 +114,23 @@ pub(crate) fn part(
     }
 }
 
-/// The error for points added to, or read from, property `what` that holds `value`.
+/// The series `value`, held by property `what`, without its points from `from` (inclusive) up to
+/// `to` (exclusive), and how many these were. `None` if there are none.
+pub(crate) fn cut(
+    value: &crate::Value,
+    from: Option<i64>,
+    to: Option<i64>,
+    what: impl Fn() -> String,
+) -> Result<Option<(Series, usize)>> {
+    let crate::Value::Series(s) = value else {
+        return Err(not_a_series(what(), value));
+    };
+    let range = s.range(from, to);
+    let removed = range.len();
+    Ok((removed > 0).then(|| (s.remove(range), removed)))
+}
+
+/// The error for points added to, removed from or read from property `what` that holds `value`.
 fn not_a_series(what: String, value: &crate::Value) -> Error {
     Error::Type(format!("{what} is not a SERIES but {}", value.type_name()))
 }
@@ -115,6 +156,34 @@ mod tests {
             .zip(&b.chunks)
             .take_while(|(a, b)| Arc::ptr_eq(a, b))
             .count()
+    }
+
+    #[test]
+    fn removing_points_shares_the_others() {
+        let s = series(&["a", "b"], 0..5000, 1.0);
+        let chunks = s.chunks().len();
+        for (range, kept) in [
+            (0..0, chunks),
+            (0..10, 0),
+            (1500..1600, 1),
+            (1024..2048, 1),
+            (1500..4000, 1),
+            (4999..5000, chunks - 1),
+            (0..usize::MAX, 0),
+        ] {
+            let end = range.end.min(5000);
+            let cut = s.remove(range.clone());
+            let want = (0..5000).filter(|t| !(range.start as i64..end as i64).contains(t));
+            assert_eq!(cut, series(&["a", "b"], want, 1.0), "{range:?}");
+            assert_eq!(shared(&s, &cut), kept, "{range:?}");
+        }
+        // Many small cuts do not leave many small chunks.
+        let mut thin = s;
+        for at in 0..2500 {
+            thin = thin.remove(at..at + 1);
+        }
+        assert_eq!(thin, series(&["a", "b"], (0..2500).map(|t| 2 * t + 1), 1.0));
+        assert!(thin.chunks().len() <= chunks);
     }
 
     #[test]

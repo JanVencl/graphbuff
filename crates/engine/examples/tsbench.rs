@@ -19,9 +19,11 @@
 //!   parses it to read. Points are added in Cypher, at the end of the text, without parsing.
 //! * **fromJson:** the same text, read in Cypher with `ts.fromJson`.
 //!
+//! Points are added to the series with `ts.append`, and once more with `ts.merge` and `SET`, which
+//! write the whole series.
+//!
 //! A second table has the series again, written and read from Rust with the methods of
-//! `GraphStore`, without Cypher. Only `append_series` and `series_range` add points and read a
-//! part without the rest of a stored series.
+//! `GraphStore`, without Cypher.
 //!
 //! Each time is the median, from the data in the program to the commit, or from the query to
 //! the answer in the program. There is no network: a server also has to send the texts and
@@ -286,8 +288,11 @@ impl Kit {
         match kept {
             Kept::Series => {
                 let query = "MATCH (p:P) \
-                    SET p.s = ts.merge([p.s, ts.create($t, {c: $c, v: $v}, {unit: 'ms'})])";
-                self.run(query, &lists(points))
+                    CALL ts.append(p, 's', {time: $t, c: $c, v: $v}, {unit: 'ms'}) YIELD added \
+                    RETURN added";
+                let rows = self.run(query, &lists(points));
+                assert_eq!(rows[0][0].as_int(), Some(points.len() as i64));
+                rows
             }
             Kept::Lists => {
                 let query = "MATCH (p:P) SET p.t = p.t + $t, p.c = p.c + $c, p.v = p.v + $v";
@@ -299,6 +304,21 @@ impl Kit {
                 self.run(query, &BTreeMap::from([("j".into(), text.into())]))
             }
         };
+    }
+
+    /// Adds to a series by setting it to a longer one.
+    fn set_longer(&self, points: &[Point]) {
+        let query = "MATCH (p:P) \
+            SET p.s = ts.merge([p.s, ts.create($t, {c: $c, v: $v}, {unit: 'ms'})])";
+        self.run(query, &lists(points));
+    }
+
+    /// Removes points from a series, `RANGE` of them before the time `to`.
+    fn remove_before(&self, to: i64) {
+        let query = "MATCH (p:P) \
+            CALL ts.deleteRange(p, 's', null, $to, {unit: 'ms'}) YIELD removed RETURN removed";
+        let rows = self.run(query, &BTreeMap::from([("to".to_string(), Value::Int(to))]));
+        assert_eq!(rows[0][0].as_int(), Some(RANGE as i64));
     }
 
     /// The answer as the client gets it.
@@ -414,10 +434,12 @@ fn median(reps: usize, mut step: impl FnMut(usize)) -> f64 {
 /// What was measured of one way to keep the points, in the order of [`STEPS`].
 type Column = Vec<Option<f64>>;
 
-const STEPS: [&str; 12] = [
+const STEPS: [&str; 16] = [
     "write all, ms",
     "add 1 point, ms",
     "add 100 points, ms",
+    "add 1 point with SET, ms",
+    "remove the oldest 100 points, ms",
     "read 100 points, ms",
     "days, ms",
     "rolling average, ms",
@@ -427,12 +449,14 @@ const STEPS: [&str; 12] = [
     "log to write all, bytes per point",
     "log to add 1 point, bytes",
     "log to add 100 points, bytes",
+    "log to add 1 point with SET, bytes",
+    "log to remove 100 points, bytes",
 ];
 
 /// Measures every step for one way to keep `n` points.
 fn measure(store: &str, sync: SyncPolicy, kept: Kept, n: usize, reps: usize) -> Column {
     // Enough for all that is added below.
-    let all = prices(n + 200 * (RANGE + 1));
+    let all = prices(n + 200 * (RANGE + 2));
     let kit = Kit::open(store, sync);
     let empty = kit.bytes(false);
     let mut logged = kit.bytes(true);
@@ -486,14 +510,43 @@ fn measure(store: &str, sync: SyncPolicy, kept: Kept, n: usize, reps: usize) -> 
         &Read::Days.of(&all[..have]),
     );
 
+    let (mut set, mut remove) = ((None, None), (None, None));
+    if kept == Kept::Series {
+        let mut gone = 0;
+        let mut set_longer = || {
+            kit.set_longer(&all[have..have + 1]);
+            have += 1;
+        };
+        let mut remove_oldest = || {
+            gone += RANGE;
+            kit.remove_before(all[gone].time);
+        };
+        let mut both = |step: &mut dyn FnMut()| {
+            log(1);
+            step();
+            let logged = log(1);
+            (Some(median(reps.min(100), |_| step())), logged)
+        };
+        set = both(&mut set_longer);
+        // A short series would be gone.
+        if n > RANGE * (reps + 2) {
+            remove = both(&mut remove_oldest);
+        }
+        check(
+            "after removing",
+            &kit.read(kept, Read::Rolling, n).rows(),
+            &Read::Rolling.of(&all[gone..have]),
+        );
+    }
+
     if kept == Kept::FromJson {
         // Written as JSON is.
-        return [&[None; 3], &reads[..], &[None; 4]].concat();
+        return [&[None; 5], &reads[..], &[None; 6]].concat();
     }
     [
-        &[Some(write), one, batch],
+        &[Some(write), one, batch, set.0, remove.0],
         &reads[..],
-        &[files, log_all, log_one, log_batch],
+        &[files, log_all, log_one, log_batch, set.1, remove.1],
     ]
     .concat()
 }

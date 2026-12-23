@@ -1,6 +1,7 @@
 //! Time series functions, `ts.*`.
 //!
 //! * `ts.create` and `ts.fromRows` make a series from Cypher values.
+//! * [`edit`]: the procedures `ts.append` and `ts.deleteRange`, which change stored series.
 //! * [`collect`]: the aggregate `ts.collect`.
 //! * [`changes`]: changes between points and totals so far, such as `ts.diff`.
 //! * [`combine`]: the functions that make one series of several, `ts.merge` and `ts.join`.
@@ -25,6 +26,7 @@ use reader::Reader;
 mod changes;
 mod collect;
 mod combine;
+mod edit;
 mod gaps;
 mod json;
 mod period;
@@ -35,6 +37,7 @@ mod reshape;
 mod rolling;
 
 pub(crate) use collect::Collector;
+pub(crate) use edit::{append, delete_range};
 #[cfg(feature = "fuzzing")]
 pub(crate) use json::fuzz as fuzz_json;
 
@@ -126,10 +129,21 @@ fn create(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
             ));
         }
     };
-    let Some(times) = times else {
-        return Ok(Value::Null);
-    };
-    for (name, values) in &columns {
+    match times {
+        Some(times) => from_columns(&reader, "times", times, &columns, interrupt),
+        None => Ok(Value::Null),
+    }
+}
+
+/// The series with a value of each of `columns` at each of `times`, which errors call `what`.
+fn from_columns(
+    reader: &Reader,
+    what: &str,
+    times: &[Value],
+    columns: &[(&str, &[Value])],
+    interrupt: Check<'_>,
+) -> Result<Value> {
+    for (name, values) in columns {
         reader.same_length(name, values.len(), times.len())?;
     }
 
@@ -137,8 +151,8 @@ fn create(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
     builder.reserve(times.len(), interrupt)?;
     let mut point = vec![0.0; columns.len()];
     for (i, time) in checked(times.iter(), interrupt).enumerate() {
-        let time = reader.time(time?, || format!("times[{i}]"))?;
-        for (out, (name, values)) in point.iter_mut().zip(&columns) {
+        let time = reader.time(time?, || format!("{what}[{i}]"))?;
+        for (out, (name, values)) in point.iter_mut().zip(columns) {
             *out = reader.value(&values[i], || format!("{name}[{i}]"))?;
         }
         builder.push(time, &point)?;
@@ -150,22 +164,41 @@ fn create(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
 fn from_rows(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
     const NAME: &str = "ts.fromRows";
     arity(NAME, args, 1, 2)?;
-    let options = Options::new(
-        NAME,
-        &["unit", "timezone", "duplicates", "time", "columns"],
-        args.get(1),
-    )?;
+    let options = Options::new(NAME, ROW_OPTIONS, args.get(1))?;
     let reader = Reader::new(NAME, &options)?;
+    let (time_key, columns) = row_options(&reader, &options)?;
+    match &args[0] {
+        Value::Null => Ok(Value::Null),
+        Value::List(rows) => rows_to_series(&reader, time_key, columns, rows, interrupt),
+        o => Err(reader.wrong_type("the rows", "a list of maps", o)),
+    }
+}
+
+/// The options for a series made of rows.
+const ROW_OPTIONS: &[&str] = &["unit", "timezone", "duplicates", "time", "columns"];
+
+/// The options `time` and `columns`.
+fn row_options<'a>(
+    reader: &Reader,
+    options: &Options<'a>,
+) -> Result<(&'a str, Option<Vec<&'a str>>)> {
     let time_key = options.string("time")?.unwrap_or(TIME_KEY);
     let columns = options.strings("columns")?;
     if columns.as_ref().is_some_and(|c| c.contains(&time_key)) {
         return Err(reader.error(format!("option `columns` has the time key `{time_key}`")));
     }
-    let rows = match &args[0] {
-        Value::Null => return Ok(Value::Null),
-        Value::List(rows) => rows,
-        o => return Err(reader.wrong_type("the rows", "a list of maps", o)),
-    };
+    Ok((time_key, columns))
+}
+
+/// The series with a point per map in `rows`; null if there are none and `columns` does not
+/// tell the columns.
+fn rows_to_series(
+    reader: &Reader,
+    time_key: &str,
+    columns: Option<Vec<&str>>,
+    rows: &[Value],
+    interrupt: Check<'_>,
+) -> Result<Value> {
     let row = |i: usize| match &rows[i] {
         Value::Map(row) => Ok(row),
         o => Err(reader.wrong_type(&format!("`rows[{i}]`"), "a map", o)),

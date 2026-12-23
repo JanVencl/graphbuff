@@ -47,26 +47,35 @@ mod value;
 
 pub use csr::{Csr, CsrAdjacency};
 pub use error::{Error, Result};
-pub use kernels::{
-    Aggregates, Bits, CmpOp, Column, CpuKernels, ExpandBatch, Hop, KMeansMetric, Kernels, Mask, Num, VectorRows,
-    VectorPairScores, VectorScores, color_classes, dot_f32, hop_degree, label_mask, layouts, vector_row_score, vector_row_score_f32,
-};
 pub use hybrid::{HybridGraph, HybridOptions, SyncPolicy};
+pub use kernels::{
+    Aggregates, Bits, CmpOp, Column, CpuKernels, ExpandBatch, Hop, KMeansMetric, Kernels, Mask,
+    Num, VectorPairScores, VectorRows, VectorScores, color_classes, dot_f32, hop_degree,
+    label_mask, layouts, vector_row_score, vector_row_score_f32,
+};
+pub use leiden::{LeidenSettings, Refinement, leiden};
+pub use louvain::{
+    Levels, LocalMoving, LouvainSettings, Proposal, dense_communities, louvain, move_classes,
+};
 pub use maintenance::{BackupInfo, CheckReport};
 pub use memory::MemoryGraph;
-pub use persistent::{BulkLoader, DEFAULT_MAX_TRANSACTION_BYTES, PersistentGraph, PersistentOptions, sync_dir};
+pub use persistent::{
+    BulkLoader, DEFAULT_MAX_TRANSACTION_BYTES, PersistentGraph, PersistentOptions, sync_dir,
+};
+pub use series::{
+    Aggregate, Borders, Duplicates, Fill, Join, Overlap, Series, SeriesBuilder, SeriesPoint, Total,
+    Window,
+};
+pub use sllpa::{LabelMemory, SllpaSettings, sllpa};
+pub use spatial::{Crs, Point};
 pub use storage::{StorageMode, open_store};
 pub use store::{
-    Adjacency, BoxedStore, Changes, RelRecord, ConstraintDef, ConstraintKind, Direction, Entity, Expansion, GraphStore, PropertyType,
-    CompressionConfig, HnswConfig, IndexDef, IndexEntity, IndexKind, IndexOrder, IndexStats, MAX_INDEX_PROPERTIES, MAX_VECTOR_DIMENSIONS, Scan, Snapshot,
-    ValueRange, VectorSimilarity, Analyzer,
+    Adjacency, Analyzer, Appended, BoxedStore, Changes, CompressionConfig, ConstraintDef,
+    ConstraintKind, Direction, Entity, Expansion, GraphStore, HnswConfig, IndexDef, IndexEntity,
+    IndexKind, IndexOrder, IndexStats, MAX_INDEX_PROPERTIES, MAX_VECTOR_DIMENSIONS, PropertyType,
+    RelRecord, Scan, Snapshot, ValueRange, VectorSimilarity,
 };
-pub use series::{Aggregate, Borders, Duplicates, Fill, Join, Overlap, Series, SeriesBuilder, SeriesPoint, Total, Window};
-pub use spatial::{Crs, Point};
 pub use temporal::{Duration, Temporal, TemporalKind};
 pub use tz::Tz;
-pub use leiden::{LeidenSettings, Refinement, leiden};
-pub use louvain::{LocalMoving, Levels, LouvainSettings, Proposal, dense_communities, louvain, move_classes};
-pub use sllpa::{LabelMemory, SllpaSettings, sllpa};
 pub use undirected::{CommunityWeights, RelWeights, UndirectedGraph};
 pub use value::{NodeId, Path, RelId, Value, format_float, take_items, write_quoted};

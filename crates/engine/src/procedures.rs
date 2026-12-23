@@ -24,7 +24,7 @@
 //!   procedures, `db.indexes()`, `db.constraints()`, `db.awaitIndexes()`;
 //! * `dbms.procedures()`, `dbms.components()`;
 //! * writing: `db.create.setNodeVectorProperty()`,
-//!   `db.create.setRelationshipVectorProperty()`;
+//!   `db.create.setRelationshipVectorProperty()`, `ts.append()`, `ts.deleteRange()`;
 //! * graph algorithms: `algo.pageRank`, `algo.wcc`, `algo.scc`, `algo.triangleCount`,
 //!   `algo.localClusteringCoefficient`, `algo.k1coloring`, `algo.kcore`, `algo.bfs`;
 //! * community detection: `algo.labelPropagation`, `algo.louvain`, `algo.leiden`;
@@ -89,9 +89,9 @@ mod node_vectors;
 use modes::{NodeAlgorithm, NodeOutput};
 
 use graphbuff_core::{
-    Bits, Column, CommunityWeights, CpuKernels, Csr, Direction, Error, GraphStore, Kernels, LeidenSettings, Levels,
-    LouvainSettings, NodeId, Num, RelWeights, Result, SllpaSettings, UndirectedGraph, Value, color_classes, label_mask,
-    leiden, louvain, sllpa,
+    Bits, Column, CommunityWeights, CpuKernels, Csr, Direction, Entity, Error, GraphStore, Kernels,
+    LeidenSettings, Levels, LouvainSettings, NodeId, Num, RelWeights, Result, Series,
+    SllpaSettings, UndirectedGraph, Value, color_classes, label_mask, leiden, louvain, sllpa,
 };
 
 /// The rows a procedure returns: one value per output field, in signature order.
@@ -340,10 +340,40 @@ pub struct ProcedureContext<'a> {
 #[derive(Debug)]
 pub(crate) enum ProcedureWrite {
     /// Sets (or with `Null` removes) a property of a node or relationship.
-    Property { target: Value, key: String, value: Value },
-    Label { node: NodeId, label: String, add: bool },
+    Property {
+        target: Value,
+        key: String,
+        value: Value,
+    },
+    Label {
+        node: NodeId,
+        label: String,
+        add: bool,
+    },
     /// Creates a relationship.
-    Relationship { start: NodeId, end: NodeId, rel_type: String, props: BTreeMap<String, Value> },
+    Relationship {
+        start: NodeId,
+        end: NodeId,
+        rel_type: String,
+        props: BTreeMap<String, Value>,
+    },
+    /// Changes the series in a property. What the store says of it is a row of the call, which
+    /// follows those that the procedure returns.
+    Series {
+        entity: Entity,
+        key: String,
+        change: SeriesChange,
+    },
+}
+
+/// A change to a series.
+#[derive(Debug)]
+pub(crate) enum SeriesChange {
+    /// Adds points. The row: the numbers of points added and replaced.
+    Append(Arc<Series>),
+    /// Removes the points from a time (inclusive) up to another (exclusive). The row: their
+    /// number.
+    DeleteRange(Option<i64>, Option<i64>),
 }
 
 impl<'a> ProcedureContext<'a> {
@@ -382,6 +412,26 @@ impl<'a> ProcedureContext<'a> {
             return Err(Error::Semantic("a relationship type must not be empty".into()));
         }
         self.write(ProcedureWrite::Relationship { start, end, rel_type: rel_type.to_string(), props })
+    }
+
+    /// Changes the series in property `key` of `entity` when the call returns, and adds a row
+    /// to those of the call (see [`SeriesChange`]).
+    pub(crate) fn change_series(
+        &self,
+        entity: Entity,
+        key: &str,
+        change: SeriesChange,
+    ) -> Result<()> {
+        self.write(ProcedureWrite::Series {
+            entity,
+            key: key.to_string(),
+            change,
+        })
+    }
+
+    /// Fails if the query must stop.
+    pub(crate) fn check_now(&self) -> Result<()> {
+        self.interrupt.map_or(Ok(()), |i| i.check_now())
     }
 
     fn write(&self, change: ProcedureWrite) -> Result<()> {
@@ -1519,6 +1569,28 @@ fn register_builtins(p: &mut Procedures) {
             .writes()
             .description("Sets a property of a relationship to a vector (a list of numbers, checked and stored as floats)."),
         |ctx, args| crate::vector::set_vector_property(ctx, graphbuff_core::IndexEntity::Relationship, args),
+    );
+    add(
+        ProcedureSignature::new("ts.append", ["entity", "key", "points"], ["added", "replaced"])
+            .optional("options", Value::Null)
+            .input_types([ProcedureType::Any, ProcedureType::String, ProcedureType::Any, ProcedureType::Map])
+            .writes()
+            .description(
+                "Adds points to the time series in a property of a node or relationship, or makes one: a series, rows, \
+                 or lists by column. Counts the points at new times and at times that it had.",
+            ),
+        crate::functions::append,
+    );
+    add(
+        ProcedureSignature::new("ts.deleteRange", ["entity", "key", "from", "to"], ["removed"])
+            .optional("options", Value::Null)
+            .input_types([ProcedureType::Any, ProcedureType::String, ProcedureType::Any, ProcedureType::Any, ProcedureType::Map])
+            .writes()
+            .description(
+                "Removes the points from a time on and before another from the time series in a property of a node or \
+                 relationship, and counts them; null leaves a side open.",
+            ),
+        crate::functions::delete_range,
     );
     add(
         ProcedureSignature::new("db.index.fulltext.queryNodes", ["indexName", "queryString"], ["node", "score"])

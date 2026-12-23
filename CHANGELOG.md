@@ -27,8 +27,12 @@ the same notes.
   - **Windows:** `ts.rolling` gives moving averages and other aggregates over the last points or time, and
     `ts.expanding` over all so far. The time per point does not grow with the window, except a little
     for the median.
-  - **Several series:** `ts.merge` puts their points into one, which also adds points to a stored
-    series, and `ts.join` puts their columns side by side.
+  - **Several series:** `ts.merge` puts their points into one, and `ts.join` puts their columns side by
+    side.
+  - **Changing a stored series:** the procedures `ts.append` (adds and corrects points) and
+    `ts.deleteRange` (removes those between two times) do not write the whole series, so their cost does
+    not grow with its length. Adding a point to a million takes 0.05 ms in hybrid storage and 0.3 ms
+    in persistent, without waiting for the disk, instead of 86 and 163 ms with `SET`.
 - **Time series outside Cypher functions:**
   - They can be compared with `=`, sorted and checked by constraints. `valueType` gives `SERIES NOT NULL`.
     Property indexes skip them, so a search for one scans.
@@ -36,8 +40,7 @@ the same notes.
     summaries, and in the tables of `graphbuff-cli` all are; its `plain`, `csv` and `json` output keeps every
     point. See [MCP](docs/MCP.md) and [Command-line client](docs/CLI.md).
   - They are stored compressed: one-minute prices with two decimals (open, high, low, close, volume)
-    take about 9 bytes per point instead of 48. In Cypher, adding a point writes the whole series anew.
-    Series stored uncompressed by earlier development builds are still read. See
+    take about 9 bytes per point instead of 48. Series stored uncompressed by earlier development builds are still read. See
     [Storage modes](docs/Storage.md#time-series).
   - A query's timeout, cancelling and memory limit hold during every long step on them, from sorting
     and compressing to writing results.
@@ -50,7 +53,10 @@ the same notes.
 - **For Rust programs,** with a cost that does not grow with the series (see
   [Storage modes](docs/Storage.md#time-series)):
   - `GraphStore::append_series` adds points to a series in a property. Hybrid storage logs the new
-    points only, and persistent storage changes a few pages.
+    points only, and persistent storage changes a few pages. It returns how many points were added
+    and replaced.
+  - `GraphStore::delete_series_range` removes the points between two times. Hybrid storage logs the
+    times only, and persistent storage frees the pages between them.
   - `GraphStore::series_range` gives the points between two times. Persistent storage reads only the
     pages that have some of them.
 - **Upgrading hybrid and persistent databases:** both have a new format, 10 and 13. Databases of version
@@ -287,7 +293,7 @@ the same notes.
   `gpubench` has a row for it. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
 - In Rust: `Series`, a time series of points in time order with named float columns, built
   with `SeriesBuilder` (points in any order; `Duplicates` settles those at the same time).
-  Clones and slices share its chunks of up to 1,024 points. Cypher cannot use it yet.
+  Clones and slices share its chunks of up to 1,024 points.
 
 ### Changed
 

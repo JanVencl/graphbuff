@@ -140,6 +140,14 @@ impl Value {
         }
     }
 
+    /// The number of points of a series; `0` for other values.
+    pub(crate) fn points(&self) -> usize {
+        match self {
+            Value::Series(s) => s.len(),
+            _ => 0,
+        }
+    }
+
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
     }

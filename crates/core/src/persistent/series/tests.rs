@@ -298,6 +298,89 @@ fn space_is_used_again() {
     }
 }
 
+/// Removes the points from `from` up to `to` and gives their number.
+fn cut(g: &mut PersistentGraph, n: NodeId, from: Option<i64>, to: Option<i64>) -> usize {
+    g.delete_series_range(Entity::Node(n), "s", from, to)
+        .unwrap()
+}
+
+#[test]
+fn a_removal_changes_the_pages_of_its_range() {
+    let dir = Dir::new("cut");
+    let mut g = dir.open();
+    for len in [20_000, 300_000] {
+        let n = node(&mut g);
+        append(&mut g, n, &series(0..len, noise));
+        let before = pages(&g, &long(&g, n)).len();
+        // Within a page, over a border, from the start, to the end, nothing.
+        for (from, to) in [
+            (Some(len / 2), Some(len / 2 + 5)),
+            (Some(len / 3), Some(len / 3 + 1500)),
+            (None, Some(1200)),
+            (Some(len - 700), None),
+            (Some(len / 2), Some(len / 2 + 5)),
+        ] {
+            let bytes = logged(&mut g, |g| {
+                cut(g, n, from, to);
+            });
+            assert!(
+                bytes < 9 * PAGE_SIZE as u64,
+                "{bytes} bytes at {len} points"
+            );
+        }
+        let gone = |t: i64| {
+            (len / 2..len / 2 + 5).contains(&t)
+                || (len / 3..len / 3 + 1500).contains(&t)
+                || t < 1200
+                || t >= len - 700
+        };
+        let left = series((0..len).filter(|t| !gone(*t)), noise);
+        assert_eq!(whole(&g, n), *left);
+        assert!(pages(&g, &long(&g, n)).len() < before);
+        consistent(&g);
+    }
+}
+
+/// The oldest points go as new ones come: the store does not grow.
+#[test]
+fn a_moving_window_stays_as_large() {
+    let dir = Dir::new("window");
+    let mut g = dir.open();
+    let n = node(&mut g);
+    append(&mut g, n, &series(0..20_000, noise));
+    let mut most = 0;
+    for round in 1..60 {
+        let at = round * 5_000;
+        append(&mut g, n, &series(at + 15_000..at + 20_000, noise));
+        assert_eq!(cut(&mut g, n, None, Some(at)), 5_000);
+        if round < 5 {
+            most = g.meta.series.next;
+        }
+        assert!(g.meta.series.next <= most);
+    }
+    assert_eq!(whole(&g, n), *series(295_000..315_000, noise));
+    assert!(matches!(long(&g, n).closed, Closed::Tree(_)));
+    consistent(&g);
+
+    // The end goes, page by page: the last page is another each time.
+    for to in (296_000..315_000).rev().step_by(700) {
+        cut(&mut g, n, Some(to), None);
+        assert_eq!(long(&g, n).tail.last, to - 1);
+    }
+    let s = long(&g, n);
+    assert!(matches!(s.closed, Closed::Listed(_)), "{s:?}");
+    consistent(&g);
+    append(&mut g, n, &series(400_000..420_000, noise));
+    consistent(&g);
+    // All goes, and the space with it. Columns stay.
+    assert!(cut(&mut g, n, None, None) > 20_000);
+    assert_eq!(whole(&g, n), *series([], noise));
+    let free = g.meta.series.next;
+    append(&mut g, n, &series(0..20_000, noise));
+    assert_eq!(g.meta.series.next, free);
+    consistent(&g);
+}
+
 #[test]
 fn snapshots_keep_their_series() {
     let dir = Dir::new("snapshots");
@@ -309,6 +392,7 @@ fn snapshots_keep_their_series() {
     append(&mut g, n, &series([5, 40_000], |_| 0.0));
     let grown = g.snapshot().unwrap();
     let want = whole(&g, n);
+    assert_eq!(cut(&mut g, n, Some(1_000), Some(39_000)), 38_000);
     // The pages of both are freed, and used for other points.
     g.set_node_property(n, "s", series(0..40_000, |t| noise(-t)).into())
         .unwrap();
@@ -557,6 +641,7 @@ fn busy(dir: &Dir) -> Vec<(u64, BTreeMap<String, Value>)> {
     g.set_node_property(ids[2], "s", series(0..12_000, |t| noise(-t)).into())
         .unwrap();
     g.delete_node(ids[3], false).unwrap();
+    cut(&mut g, ids[2], Some(500), Some(9_000));
     append(&mut g, ids[4], &series((0..8_000).map(|t| 3 * t), noise));
     let state = state(&g);
     g.abandon();
@@ -585,11 +670,13 @@ fn a_crash_while_logging_leaves_whole_commits() {
     commits.push((g.wal_size() as usize, state(&g)));
     append(&mut g, n, &series([50, 5_000], |_| 2.0));
     commits.push((g.wal_size() as usize, state(&g)));
+    cut(&mut g, n, Some(10), Some(1_500));
+    commits.push((g.wal_size() as usize, state(&g)));
     g.abandon();
     let log = dir.read(WAL_FILE);
     let ends: Vec<usize> = commits.iter().map(|c| c.0).collect();
     let near = |cut: &usize| ends.iter().any(|e| e.abs_diff(*cut) < 12);
-    for cut in (ends[0]..=ends[2]).filter(|cut| cut % 997 == 0 || near(cut)) {
+    for cut in (ends[0]..=ends[3]).filter(|cut| cut % 997 == 0 || near(cut)) {
         let crashed = dir.copy("log-cut");
         crashed.write(WAL_FILE, &log[..cut]);
         let (_, want) = commits.iter().rfind(|c| c.0 <= cut).unwrap();

@@ -18,7 +18,7 @@ mod spatial;
 mod string;
 mod temporal;
 
-pub(crate) use series::Collector;
+pub(crate) use series::{Collector, append, delete_range};
 use temporal::temporal_kind;
 
 #[cfg(feature = "fuzzing")]

@@ -287,10 +287,21 @@ fn storing_a_long_series_stops_at_the_limit() {
         Err(Error::MemoryLimit(_))
     ));
     assert_eq!(int(&db, "MATCH (n:N) WHERE n.p IS NOT NULL RETURN n.v"), 2);
-    let r = db
-        .execute_with_params("MATCH (n:N) RETURN n.p = $s", &params)
-        .unwrap();
-    assert_eq!(r.rows[0][0], ResultValue::Bool(true));
+    let same = || {
+        let r = db.execute_with_params("MATCH (n:N) RETURN n.p = $s", &params);
+        r.unwrap().rows[0][0] == ResultValue::Bool(true)
+    };
+    assert!(same());
+    // To change much of it counts as well.
+    let add = "MATCH (n:N) CALL ts.append(n, 'p', $s) YIELD replaced RETURN replaced";
+    assert!(matches!(run(add, 1), Err(Error::MemoryLimit(_))));
+    assert_eq!(run(add, 200).unwrap().rows[0][0], ResultValue::Int(300_000));
+    assert!(same());
+    let remove = "MATCH (n:N) CALL ts.deleteRange(n, 'p', 100, 299900, {unit: 'ns'}) YIELD removed RETURN removed";
+    assert_eq!(
+        run(remove, 20).unwrap().rows[0][0],
+        ResultValue::Int(299_800)
+    );
 }
 
 /// Windows take memory for the result, for their starts if they are of time, and for what they

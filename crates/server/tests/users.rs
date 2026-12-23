@@ -195,6 +195,14 @@ fn http_transactions_check_roles_and_owners() {
     let set = "MATCH (n) CALL db.create.setNodeVectorProperty(n, 'v', [1])";
     assert_eq!(run(&rita, set).status, 403);
     assert_eq!(query(addr, &rita, set).status, 403);
+    for call in [
+        "ts.append(n, 's', null) YIELD added",
+        "ts.deleteRange(n, 's', null, null) YIELD removed",
+    ] {
+        let q = format!("MATCH (n) CALL {call} RETURN 1");
+        assert_eq!(run(&rita, &q).status, 403);
+        assert_eq!(query(addr, &rita, &q).status, 403);
+    }
     // So is the write form of a graph algorithm; its stats form only reads.
     let algo = "CALL algo.wcc.write({writeProperty: 'c'})";
     assert_eq!(run(&rita, algo).status, 403);
@@ -971,12 +979,14 @@ fn api_tokens_over_http() {
 
     // What each may do: (statement, its status with each token).
     let all = [&admin_write, &admin_read, &ed_write, &ed_read, &rita_write, &nobody_write, &movies, &given];
-    let cases: [(&str, [u16; 8]); 21] = [
+    let cases: [(&str, [u16; 8]); 23] = [
         ("MATCH (n) RETURN count(n)", [200, 200, 200, 200, 200, 403, 403, 200]),
         ("EXPLAIN CREATE (:P)", [200, 200, 200, 200, 200, 403, 403, 200]),
         ("PROFILE CREATE (:P)", [200, 403, 200, 403, 403, 403, 403, 200]),
         ("CREATE (:P {n: 1})", [200, 403, 200, 403, 403, 403, 403, 200]),
         ("MATCH (p:P) CALL db.create.setNodeVectorProperty(p, 'v', [1.0])", [200, 403, 200, 403, 403, 403, 403, 200]),
+        ("MATCH (p:P) CALL ts.append(p, 's', {time: 1, x: 1}, {unit: 's'}) YIELD added RETURN added", [200, 403, 200, 403, 403, 403, 403, 200]),
+        ("MATCH (p:P) CALL ts.deleteRange(p, 's', null, null) YIELD removed RETURN removed", [200, 403, 200, 403, 403, 403, 403, 200]),
         ("CALL algo.wcc.write({writeProperty: 'c'})", [200, 403, 200, 403, 403, 403, 403, 200]),
         ("CREATE INDEX i IF NOT EXISTS FOR (p:P) ON (p.n)", [200, 403, 200, 403, 403, 403, 403, 200]),
         ("USE movies MATCH (n) RETURN count(n)", [200, 200, 200, 200, 200, 403, 200, 200]),

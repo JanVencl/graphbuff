@@ -699,6 +699,32 @@ fn remove_asking(p: &mut Pager, root: u64, key: &[u8], prefix: Option<&[u8]>) ->
     }
 }
 
+/// The largest key.
+pub(crate) fn last(p: &mut impl PageRead, root: u64) -> Result<Option<Vec<u8>>> {
+    last_below(p, root, 0)
+}
+
+fn last_below(p: &mut impl PageRead, page: u64, depth: usize) -> Result<Option<Vec<u8>>> {
+    if depth > MAX_DEPTH {
+        return Err(corrupt(page, "the tree is too deep"));
+    }
+    let below = read_node(p, page, |n| match n.leaf {
+        true => Err(n.count().checked_sub(1).map(|i| n.key(i).to_vec())),
+        false => Ok((0..=n.count()).map(|i| n.child(i)).collect::<Vec<_>>()),
+    })?;
+    let children = match below {
+        Ok(children) => children,
+        Err(key) => return Ok(key),
+    };
+    // Leaves can be empty.
+    for child in children.into_iter().rev() {
+        if let Some(key) = last_below(p, child, depth + 1)? {
+            return Ok(Some(key));
+        }
+    }
+    Ok(None)
+}
+
 /// The smallest byte string greater than every string starting with `prefix`, or `None`
 /// if there is none (the prefix is empty or all `0xFF`).
 pub(crate) fn successor(prefix: &[u8]) -> Option<Vec<u8>> {
