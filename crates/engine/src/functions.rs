@@ -76,8 +76,8 @@ fn list_arg<'v>(name: &str, v: &'v Value) -> Result<Option<&'v [Value]>> {
 
 /// Namespaces whose unknown members still pass the planner's check, so that calling one
 /// fails with "function `…` is not supported" rather than "unknown function". The names in
-/// them are Neo4j's. In `ts.` (time series) and `ta.` (technical analysis), which are
-/// graphbuff's own, an unknown member is unknown, so a query with one fails before it runs.
+/// them are Neo4j's. In `ts.` (time series), which is graphbuff's own, an unknown member is
+/// unknown, so a query with one fails before it runs.
 const RESERVED_NAMESPACES: &[&str] = &["apoc.", "point.", "vector."];
 
 /// Functions the parser makes for syntax rather than for users to call (`x IS NORMALIZED`
@@ -181,7 +181,6 @@ mod tests {
             "nope",
             "nope.date",
             "ts.nope",
-            "ta.nope",
             "count",
             "exists",
             "",
