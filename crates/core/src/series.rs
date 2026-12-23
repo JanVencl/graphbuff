@@ -14,6 +14,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::interrupt::{CHECK_EVERY, Check, room};
 use crate::value::canonical_float_bits;
 use crate::{Error, Result, Temporal, Tz};
 
@@ -237,27 +238,58 @@ pub(crate) fn check_names(names: &[Arc<str>]) -> Result<()> {
 
 impl PartialEq for Series {
     fn eq(&self, other: &Self) -> bool {
-        let same_values = |c: usize| {
-            self.values(c).map(canonical_float_bits).eq(other.values(c).map(canonical_float_bits))
+        let same = |a: &[f64], b: &[f64]| {
+            // Without a branch per value, so that it runs on many at once.
+            a.iter().zip(b).fold(true, |same, (x, y)| {
+                same & ((x == y) | (x.is_nan() & y.is_nan()))
+            })
         };
         self.len() == other.len()
             && self.names == other.names
             && self.zone == other.zone
-            && self.times().eq(other.times())
-            && (0..self.names.len()).all(same_values)
+            && same_parts(self, other, Chunk::times, |a, b| a == b)
+            && (0..self.names.len()).all(|c| same_parts(self, other, |x| x.column(c), same))
     }
 }
 
 impl Eq for Series {}
+
+/// Whether `same` holds for the times or a column (`part`) of `a` and `b`, which have as
+/// many points, slice by slice: as far as both have them in one chunk.
+fn same_parts<'a, T: 'a>(
+    a: &'a Series,
+    b: &'a Series,
+    part: impl Fn(&'a Chunk) -> &'a [T],
+    same: impl Fn(&[T], &[T]) -> bool,
+) -> bool {
+    let (mut xs, mut ys) = (a.chunks.iter(), b.chunks.iter());
+    let (mut x, mut y): (&[T], &[T]) = (&[], &[]);
+    loop {
+        if x.is_empty() {
+            x = xs.next().map_or(&[], |c| part(c));
+        }
+        if y.is_empty() {
+            y = ys.next().map_or(&[], |c| part(c));
+        }
+        let len = x.len().min(y.len());
+        if len == 0 {
+            return true;
+        }
+        if !same(&x[..len], &y[..len]) {
+            return false;
+        }
+        (x, y) = (&x[len..], &y[len..]);
+    }
+}
 
 impl Hash for Series {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.names.hash(state);
         self.zone.hash(state);
         self.len().hash(state);
-        for t in self.times() {
-            t.hash(state);
-        }
+        // The values tell series apart well enough without the times between these.
+        self.first_time().hash(state);
+        self.last_time().hash(state);
         for c in 0..self.names.len() {
             for v in self.values(c) {
                 canonical_float_bits(v).hash(state);
@@ -394,6 +426,14 @@ impl SeriesBuilder {
         self
     }
 
+    /// Makes room for `points` more. Fails, before taking the memory, if `check` does.
+    pub fn reserve(&mut self, points: usize, check: Check<'_>) -> Result<()> {
+        room::<f64>(points.saturating_mul(1 + self.columns.len()), check)?;
+        self.times.reserve_exact(points);
+        self.columns.iter_mut().for_each(|c| c.reserve_exact(points));
+        Ok(())
+    }
+
     /// Adds a point at `time` (nanoseconds since the epoch) with one value per column, NaN
     /// for a gap.
     pub fn push(&mut self, time: i64, values: &[f64]) -> Result<()> {
@@ -414,56 +454,138 @@ impl SeriesBuilder {
 
     /// The series of the points added.
     pub fn finish(self) -> Result<Series> {
+        self.finish_with(&|| Ok(()))
+    }
+
+    /// [`Self::finish`], which stops with the error of `check` when that fails. It is called
+    /// between parts of the work, and before memory is taken.
+    pub fn finish_with(self, check: Check<'_>) -> Result<Series> {
         // The points to keep, in time order; `None` for all of them as they are.
         let order = match self.ascending {
             true => None,
-            false => Some(self.order()?),
+            false => Some(self.order(check)?),
         };
         let len = order.as_ref().map_or(self.times.len(), Vec::len);
-        let chunks = (0..len)
-            .step_by(CHUNK_POINTS)
-            .map(|start| {
-                let range = start..(start + CHUNK_POINTS).min(len);
-                let chunk = match &order {
-                    None => Chunk {
-                        times: self.times[range.clone()].to_vec(),
-                        columns: self.columns.iter().map(|c| c[range.clone()].to_vec()).collect(),
-                    },
-                    Some(order) => {
-                        let order = &order[range];
-                        Chunk {
-                            times: order.iter().map(|&i| self.times[i]).collect(),
-                            columns: self.columns.iter().map(|c| order.iter().map(|&i| c[i]).collect()).collect(),
-                        }
+        let mut chunks = Vec::with_capacity(len.div_ceil(CHUNK_POINTS));
+        for start in (0..len).step_by(CHUNK_POINTS) {
+            if start > 0 {
+                check()?;
+            }
+            let range = start..(start + CHUNK_POINTS).min(len);
+            let chunk = match &order {
+                None => Chunk {
+                    times: self.times[range.clone()].to_vec(),
+                    columns: self.columns.iter().map(|c| c[range.clone()].to_vec()).collect(),
+                },
+                Some(order) => {
+                    let order = &order[range];
+                    Chunk {
+                        times: order.iter().map(|&(time, _)| time).collect(),
+                        columns: self
+                            .columns
+                            .iter()
+                            .map(|c| order.iter().map(|&(_, i)| c[i]).collect())
+                            .collect(),
                     }
-                };
-                Arc::new(chunk)
-            })
-            .collect();
+                }
+            };
+            chunks.push(Arc::new(chunk));
+        }
         Ok(Series::from_chunks(self.names, self.zone, chunks))
     }
 
-    /// The indexes of the points to keep, by time.
-    fn order(&self) -> Result<Vec<usize>> {
-        let mut order: Vec<usize> = (0..self.times.len()).collect();
-        // Stable: points at the same time stay in the order they were added.
-        order.sort_by_key(|&i| self.times[i]);
-        let mut kept: Vec<usize> = Vec::with_capacity(order.len());
-        for i in order {
-            match kept.last_mut() {
-                Some(last) if self.times[*last] == self.times[i] => match self.duplicates {
-                    Duplicates::Last => *last = i,
+    /// The times and indexes of the points to keep, by time.
+    fn order(&self, check: Check<'_>) -> Result<Vec<(i64, usize)>> {
+        room::<(i64, usize)>(self.times.len(), check)?;
+        let mut order: Vec<_> = self.times.iter().copied().zip(0..).collect();
+        if self.times.is_sorted_by(|a, b| a > b) {
+            // Newest first, as some feeds send them.
+            order.reverse();
+            return Ok(order);
+        }
+        // By index too, so points at the same time stay in the order they were added.
+        sort(&mut order, check)?;
+        let mut kept = 0;
+        for next in 0..order.len() {
+            if next > 0 && next.is_multiple_of(CHECK_EVERY) {
+                check()?;
+            }
+            let (time, i) = order[next];
+            if kept > 0 && order[kept - 1].0 == time {
+                match self.duplicates {
+                    Duplicates::Last => order[kept - 1].1 = i,
                     Duplicates::First => {}
                     Duplicates::Error => {
-                        let time = Temporal::from_epoch_nanos(self.times[i].into())?;
+                        let time = Temporal::from_epoch_nanos(time.into())?;
                         return Err(Error::Runtime(format!("a series has two points at {time}")));
                     }
-                },
-                _ => kept.push(i),
+                }
+            } else {
+                order[kept] = (time, i);
+                kept += 1;
             }
         }
-        Ok(kept)
+        order.truncate(kept);
+        Ok(order)
     }
+}
+
+/// How many items [`sort`] sorts at once.
+const SORT_RUN: usize = 16 * CHECK_EVERY;
+
+/// Sorts `items`, with calls of `check` between parts.
+fn sort<T: Ord + Copy>(items: &mut Vec<T>, check: Check<'_>) -> Result<()> {
+    if items.len() <= SORT_RUN {
+        items.sort_unstable();
+        return Ok(());
+    }
+    for run in items.chunks_mut(SORT_RUN) {
+        check()?;
+        run.sort_unstable();
+    }
+    // Merges neighbouring runs into runs twice as long until there is one.
+    room::<T>(items.len(), check)?;
+    let mut merged = Vec::with_capacity(items.len());
+    let mut run = SORT_RUN;
+    while run < items.len() {
+        for pair in items.chunks(2 * run) {
+            let (a, b) = pair.split_at(run.min(pair.len()));
+            merge(a, b, &mut merged, check)?;
+        }
+        std::mem::swap(items, &mut merged);
+        merged.clear();
+        run *= 2;
+    }
+    Ok(())
+}
+
+/// Appends the items of `a` and `b`, both sorted, to `out` in order.
+fn merge<T: Ord + Copy>(
+    mut a: &[T],
+    mut b: &[T],
+    out: &mut Vec<T>,
+    check: Check<'_>,
+) -> Result<()> {
+    if b.first() < a.last() {
+        while !a.is_empty() && !b.is_empty() {
+            check()?;
+            // Neither runs out within this many.
+            for _ in 0..CHECK_EVERY.min(a.len()).min(b.len()) {
+                let (x, y) = (a[0], b[0]);
+                let first = x <= y;
+                out.push(if first { x } else { y });
+                a = &a[usize::from(first)..];
+                b = &b[usize::from(!first)..];
+            }
+        }
+    }
+    for rest in [a, b] {
+        for part in rest.chunks(SORT_RUN) {
+            check()?;
+            out.extend_from_slice(part);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

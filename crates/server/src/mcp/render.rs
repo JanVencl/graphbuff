@@ -118,7 +118,7 @@ impl RowSink for Capped {
         if !self.truncated {
             row.iter_mut().for_each(summarize);
             let mut text = String::new();
-            json::write_row(&mut text, &row);
+            json::write_row_checked(&mut text, &row)?;
             let value = compact(json::parse(&text).unwrap_or(Json::Null));
             let len = encode(&value).len() + 1;
             if self.rows.len() >= self.max_rows || self.bytes + len > self.max_bytes {

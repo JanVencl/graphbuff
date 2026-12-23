@@ -8,6 +8,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+use graphbuff_core::interrupt::{self, Check, checked};
+
 use crate::{
     Error, NodeData, PathData, PlanDescription, Point, QueryResult, QueryStats, RelData, ResultValue, Series, Temporal,
     Value,
@@ -314,14 +316,26 @@ pub fn write_result_head(out: &mut String, columns: &[String]) {
 
 /// One row as a JSON array.
 pub fn write_row(out: &mut String, row: &[ResultValue]) {
+    let written = write_row_in(out, row, &|| Ok(()));
+    debug_assert!(written.is_ok(), "only a check fails");
+}
+
+/// [`write_row`] for a [`RowSink`](crate::RowSink): fails if the query that hands over the
+/// row must stop. Then `out` ends in a part of the row.
+pub fn write_row_checked(out: &mut String, row: &[ResultValue]) -> Result<(), Error> {
+    write_row_in(out, row, &interrupt::check)
+}
+
+fn write_row_in(out: &mut String, row: &[ResultValue], check: Check<'_>) -> Result<(), Error> {
     out.push('[');
     for (j, v) in row.iter().enumerate() {
         if j > 0 {
             out.push(',');
         }
-        write_result_value(out, v);
+        write_result_value(out, v, check)?;
     }
     out.push(']');
+    Ok(())
 }
 
 /// The end of [`encode_result`]'s object, from the end of `rows`.
@@ -392,7 +406,7 @@ fn write_stats(out: &mut String, s: &QueryStats) {
 }
 
 /// Property values (scalars and lists) as plain JSON.
-fn write_value(out: &mut String, v: &Value) {
+fn write_value(out: &mut String, v: &Value, check: Check<'_>) -> Result<(), Error> {
     match v {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -403,15 +417,15 @@ fn write_value(out: &mut String, v: &Value) {
         Value::String(s) => write_str(out, s),
         Value::List(items) => {
             out.push('[');
-            for (i, x) in items.iter().enumerate() {
+            for (i, x) in checked(items.iter(), check).enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
-                write_value(out, x);
+                write_value(out, x?, check)?;
             }
             out.push(']');
         }
-        Value::Map(m) => write_props(out, m),
+        Value::Map(m) => write_props(out, m, check)?,
         // Not storable as properties; never part of a materialized result's properties.
         Value::Node(id) => {
             let _ = write!(out, r#"{{"$type":"node","id":{id}}}"#);
@@ -422,11 +436,12 @@ fn write_value(out: &mut String, v: &Value) {
         Value::Path(_) => out.push_str("null"),
         Value::Temporal(t) => write_str(out, &t.to_string()),
         Value::Point(p) => write_point(out, p),
-        Value::Series(s) => write_series(out, s),
+        Value::Series(s) => write_series_in(out, s, None, check)?,
     }
+    Ok(())
 }
 
-fn write_props(out: &mut String, m: &BTreeMap<String, Value>) {
+fn write_props(out: &mut String, m: &BTreeMap<String, Value>, check: Check<'_>) -> Result<(), Error> {
     out.push('{');
     for (i, (k, v)) in m.iter().enumerate() {
         if i > 0 {
@@ -434,12 +449,13 @@ fn write_props(out: &mut String, m: &BTreeMap<String, Value>) {
         }
         write_str(out, k);
         out.push(':');
-        write_value(out, v);
+        write_value(out, v, check)?;
     }
     out.push('}');
+    Ok(())
 }
 
-fn write_node(out: &mut String, n: &NodeData) {
+fn write_node(out: &mut String, n: &NodeData, check: Check<'_>) -> Result<(), Error> {
     let _ = write!(out, r#"{{"$type":"node","id":{},"labels":["#, n.id);
     for (i, l) in n.labels.iter().enumerate() {
         if i > 0 {
@@ -448,37 +464,40 @@ fn write_node(out: &mut String, n: &NodeData) {
         write_str(out, l);
     }
     out.push_str(r#"],"properties":"#);
-    write_props(out, &n.properties);
+    write_props(out, &n.properties, check)?;
     out.push('}');
+    Ok(())
 }
 
-fn write_rel(out: &mut String, r: &RelData) {
+fn write_rel(out: &mut String, r: &RelData, check: Check<'_>) -> Result<(), Error> {
     let _ = write!(out, r#"{{"$type":"relationship","id":{},"type":"#, r.id);
     write_str(out, &r.rel_type);
     let _ = write!(out, r#","start":{},"end":{},"properties":"#, r.start, r.end);
-    write_props(out, &r.properties);
+    write_props(out, &r.properties, check)?;
     out.push('}');
+    Ok(())
 }
 
-fn write_path(out: &mut String, p: &PathData) {
+fn write_path(out: &mut String, p: &PathData, check: Check<'_>) -> Result<(), Error> {
     out.push_str(r#"{"$type":"path","nodes":["#);
     for (i, n) in p.nodes.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        write_node(out, n);
+        write_node(out, n, check)?;
     }
     out.push_str(r#"],"relationships":["#);
     for (i, r) in p.relationships.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        write_rel(out, r);
+        write_rel(out, r, check)?;
     }
     out.push_str("]}");
+    Ok(())
 }
 
-fn write_result_value(out: &mut String, v: &ResultValue) {
+fn write_result_value(out: &mut String, v: &ResultValue, check: Check<'_>) -> Result<(), Error> {
     match v {
         ResultValue::Null => out.push_str("null"),
         ResultValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -489,11 +508,11 @@ fn write_result_value(out: &mut String, v: &ResultValue) {
         ResultValue::String(s) => write_str(out, s),
         ResultValue::List(items) => {
             out.push('[');
-            for (i, x) in items.iter().enumerate() {
+            for (i, x) in checked(items.iter(), check).enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
-                write_result_value(out, x);
+                write_result_value(out, x?, check)?;
             }
             out.push(']');
         }
@@ -505,17 +524,18 @@ fn write_result_value(out: &mut String, v: &ResultValue) {
                 }
                 write_str(out, k);
                 out.push(':');
-                write_result_value(out, v);
+                write_result_value(out, v, check)?;
             }
             out.push('}');
         }
-        ResultValue::Node(n) => write_node(out, n),
-        ResultValue::Relationship(r) => write_rel(out, r),
-        ResultValue::Path(p) => write_path(out, p),
+        ResultValue::Node(n) => write_node(out, n, check)?,
+        ResultValue::Relationship(r) => write_rel(out, r, check)?,
+        ResultValue::Path(p) => write_path(out, p, check)?,
         ResultValue::Temporal(t) => write_str(out, &t.to_string()),
         ResultValue::Point(p) => write_point(out, p),
-        ResultValue::Series(s) => write_series(out, s),
+        ResultValue::Series(s) => write_series_in(out, s, None, check)?,
     }
+    Ok(())
 }
 
 /// A point as `{"$type":"point","crs":"cartesian","srid":7203,"x":1.0,"y":2.0}` (and `"z"`).
@@ -531,23 +551,14 @@ fn write_point(out: &mut String, p: &Point) {
 }
 
 /// A series as `{"$type":"series","times":["1970-01-01T00:00Z"],"columns":{"close":[1.5]}}`,
-/// and `"zone"` if it has one. A gap is `null`.
-fn write_series(out: &mut String, s: &Series) {
-    let written = write_series_in(out, s, None, &|| Ok(()));
-    debug_assert!(written.is_ok(), "only an interrupt or a unit fails");
-}
-
-/// How many values of a series are written between two calls of `interrupt`.
-const INTERRUPT_EVERY: usize = 1024;
-
-/// [`write_series`] with calls of `interrupt`. With a `unit` (its name and nanoseconds), the
-/// times are integers in it and it is written as `"unit"`; a time that is not a whole
-/// number of them is an error.
+/// and `"zone"` if it has one. A gap is `null`. With a `unit` (its name and nanoseconds), the
+/// times are integers in it and it is written as `"unit"`; a time that is not a whole number
+/// of them is an error.
 pub(crate) fn write_series_in(
     out: &mut String,
     s: &Series,
     unit: Option<(&str, i64)>,
-    interrupt: &dyn Fn() -> Result<(), Error>,
+    check: Check<'_>,
 ) -> Result<(), Error> {
     out.push_str(r#"{"$type":"series","#);
     if let Some(z) = s.zone() {
@@ -560,21 +571,12 @@ pub(crate) fn write_series_in(
         write_str(out, name);
         out.push(',');
     }
-    // The comma before element `i`, and a call of `interrupt` now and then.
-    let next = |out: &mut String, i: usize| {
+    out.push_str(r#""times":["#);
+    for (i, t) in checked(s.times(), check).enumerate() {
         if i > 0 {
             out.push(',');
         }
-        if i.is_multiple_of(INTERRUPT_EVERY) {
-            interrupt()
-        } else {
-            Ok(())
-        }
-    };
-    out.push_str(r#""times":["#);
-    for (i, t) in s.times().enumerate() {
-        next(out, i)?;
-        write_series_time(out, t, unit)?;
+        write_series_time(out, t?, unit)?;
     }
     out.push_str(r#"],"columns":{"#);
     for (c, name) in s.names().iter().enumerate() {
@@ -583,9 +585,11 @@ pub(crate) fn write_series_in(
         }
         write_str(out, name);
         out.push_str(":[");
-        for (i, v) in s.values(c).enumerate() {
-            next(out, i)?;
-            write_series_value(out, v);
+        for (i, v) in checked(s.values(c), check).enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            write_series_value(out, v?);
         }
         out.push(']');
     }
@@ -635,8 +639,8 @@ mod tests {
         let rest = r#""times":["1970-01-01T00:00Z","1970-01-01T00:00:01.500Z"],"columns":{"open":[1.0,2.5],"close":[null,3.0]}}"#;
         let written = |s: Series| {
             let (mut a, mut b) = (String::new(), String::new());
-            write_value(&mut a, &Value::from(s.clone()));
-            write_result_value(&mut b, &ResultValue::Series(s.into()));
+            write_value(&mut a, &Value::from(s.clone()), &|| Ok(())).unwrap();
+            write_result_value(&mut b, &ResultValue::Series(s.into()), &|| Ok(())).unwrap();
             assert_eq!(a, b);
             a
         };

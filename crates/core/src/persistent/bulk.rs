@@ -103,7 +103,7 @@ impl BulkLoader {
                 props,
             };
             let rec = NodeRec {
-                blob: t.write_blob(0, &encode_node(&nd))?,
+                blob: t.write_blob(0, &encode_node(&nd)?)?,
                 ..NodeRec::default()
             };
             t.write_node_rec(id, Some(&rec))?;

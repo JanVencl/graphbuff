@@ -148,7 +148,7 @@ fn records_are_written_as_their_values_encode() {
                     crate::packstream::encode_struct_header(&mut got, RECORD, 1);
                     crate::packstream::encode_list_header(&mut got, row.len());
                     for v in row {
-                        enc.write_result(&mut got, v);
+                        enc.write_result(&mut got, v).unwrap();
                     }
                     assert!(got == want, "{q} (element ids {element_ids}, utc {utc}): {row:?}");
                     checked += 1;

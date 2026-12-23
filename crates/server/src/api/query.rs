@@ -121,11 +121,16 @@ impl RowSink for Rows<'_, '_> {
     }
 
     fn row(&mut self, row: Vec<ResultValue>) -> graphbuff::Result<()> {
+        let before = self.json.len();
         if self.rows > 0 {
             self.json.push(',');
         }
+        if let Err(e) = json::write_row_checked(&mut self.json, &row) {
+            // No part of a row before the error.
+            self.json.truncate(before);
+            return Err(e);
+        }
         self.rows += 1;
-        json::write_row(&mut self.json, &row);
         if self.json.len() >= SPILL
             && let Err(e) = self.send()
         {

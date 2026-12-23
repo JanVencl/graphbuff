@@ -165,7 +165,8 @@ impl Conn<'_> {
         };
         for row in p.rows.by_ref().take(n) {
             if send_rows {
-                self.send_record(&row)?;
+                // The query has ended, so nothing stops this.
+                self.send_record(&row).map_err(io::Error::other)??;
             }
         }
         if p.rows.len() > 0 {
@@ -642,7 +643,7 @@ impl RowSink for Streamer<'_, '_> {
         let request = self.request.as_mut().expect("opening waited for a request");
         request.left -= 1;
         if request.send {
-            let r = self.conn.send_record(&row);
+            let r = self.conn.send_record(&row)?;
             self.io(r)?;
         }
         Ok(())

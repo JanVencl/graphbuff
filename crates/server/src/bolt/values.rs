@@ -1,5 +1,7 @@
 //! Values between PackStream and the engine: result encoding by protocol version, decoding of parameters.
 
+use graphbuff::checks::{check, checked};
+
 use super::*;
 
 /// Encodes result values for one protocol version.
@@ -57,8 +59,6 @@ impl Encoder {
     /// A series as a map: `times` (date-times in UTC), `columns` (a list of floats per
     /// column name, null for a gap) and `zone` if it has one. PackStream has no such type.
     fn series(&self, s: &Series) -> PackValue {
-        // Every `i64` of nanoseconds is a date-time.
-        let time = |t: i64| Temporal::from_epoch_nanos(t.into()).map_or(PackValue::Null, |t| self.temporal(&t));
         let value = |v: f64| if v.is_nan() { PackValue::Null } else { PackValue::Float(v) };
         let columns = s
             .names()
@@ -67,13 +67,19 @@ impl Encoder {
             .map(|(c, name)| (name.to_string(), PackValue::List(s.values(c).map(value).collect())))
             .collect();
         let mut fields = vec![
-            ("times".to_string(), PackValue::List(s.times().map(time).collect())),
+            ("times".to_string(), PackValue::List(s.times().map(|t| self.series_time(t)).collect())),
             ("columns".to_string(), PackValue::Map(columns)),
         ];
         if let Some(z) = s.zone() {
             fields.push(("zone".to_string(), PackValue::str(z.name())));
         }
         PackValue::Map(fields.into_iter().collect())
+    }
+
+    /// A time of a series, in UTC.
+    fn series_time(&self, t: i64) -> PackValue {
+        // Every `i64` of nanoseconds is a date-time.
+        Temporal::from_epoch_nanos(t.into()).map_or(PackValue::Null, |t| self.temporal(&t))
     }
 
     pub(super) fn node(&self, n: &NodeData) -> PackValue {
@@ -214,9 +220,10 @@ impl Encoder {
 }
 
 /// Writing values straight into a message, without making their [`PackValue`] first: the
-/// same bytes as encoding what [`Encoder::result`] and [`Encoder::value`] make.
+/// same bytes as encoding what [`Encoder::result`] and [`Encoder::value`] make. Fails if the
+/// query that hands over the row must stop.
 impl Encoder {
-    pub(super) fn write_result(&self, out: &mut Vec<u8>, v: &ResultValue) {
+    pub(super) fn write_result(&self, out: &mut Vec<u8>, v: &ResultValue) -> graphbuff::Result<()> {
         match v {
             ResultValue::Null => packstream::encode(out, &PackValue::Null),
             ResultValue::Bool(b) => packstream::encode(out, &PackValue::Bool(*b)),
@@ -225,75 +232,112 @@ impl Encoder {
             ResultValue::String(s) => packstream::encode_str(out, s),
             ResultValue::List(items) => {
                 packstream::encode_list_header(out, items.len());
-                for x in items {
-                    self.write_result(out, x);
+                for x in checked(items, &check) {
+                    self.write_result(out, x?)?;
                 }
             }
             ResultValue::Map(m) => {
                 packstream::encode_map_header(out, m.len());
                 for (k, x) in m {
                     packstream::encode_str(out, k);
-                    self.write_result(out, x);
+                    self.write_result(out, x)?;
                 }
             }
-            ResultValue::Node(n) => self.write_node(out, n),
-            ResultValue::Relationship(r) => self.write_relationship(out, r),
+            ResultValue::Node(n) => self.write_node(out, n)?,
+            ResultValue::Relationship(r) => self.write_relationship(out, r)?,
+            ResultValue::Series(s) => self.write_series(out, s)?,
             // Rare, or small.
-            ResultValue::Path(_) | ResultValue::Temporal(_) | ResultValue::Point(_) | ResultValue::Series(_) => {
+            ResultValue::Path(_) | ResultValue::Temporal(_) | ResultValue::Point(_) => {
                 packstream::encode(out, &self.result(v))
             }
         }
+        Ok(())
     }
 
-    fn write_value(&self, out: &mut Vec<u8>, v: &Value) {
+    fn write_value(&self, out: &mut Vec<u8>, v: &Value) -> graphbuff::Result<()> {
         match v {
             Value::Int(i) => packstream::encode_int(out, *i),
             Value::Float(f) => packstream::encode_float(out, *f),
             Value::String(s) => packstream::encode_str(out, s),
             Value::List(items) => {
                 packstream::encode_list_header(out, items.len());
-                for x in items.iter() {
-                    self.write_value(out, x);
+                for x in checked(items.iter(), &check) {
+                    self.write_value(out, x?)?;
                 }
             }
-            Value::Map(m) => self.write_props(out, m),
+            Value::Map(m) => self.write_props(out, m)?,
+            Value::Series(s) => self.write_series(out, s)?,
             _ => packstream::encode(out, &self.value(v)),
         }
+        Ok(())
     }
 
-    fn write_props(&self, out: &mut Vec<u8>, m: &BTreeMap<String, Value>) {
+    fn write_props(&self, out: &mut Vec<u8>, m: &BTreeMap<String, Value>) -> graphbuff::Result<()> {
         packstream::encode_map_header(out, m.len());
         for (k, x) in m {
             packstream::encode_str(out, k);
-            self.write_value(out, x);
+            self.write_value(out, x)?;
         }
+        Ok(())
     }
 
-    fn write_node(&self, out: &mut Vec<u8>, n: &NodeData) {
+    fn write_series(&self, out: &mut Vec<u8>, s: &Series) -> graphbuff::Result<()> {
+        packstream::encode_map_header(out, 2 + usize::from(s.zone().is_some()));
+        packstream::encode_str(out, "columns");
+        packstream::encode_map_header(out, s.names().len());
+        // By name, as a map has them.
+        let mut columns: Vec<usize> = (0..s.names().len()).collect();
+        columns.sort_by_key(|&c| &s.names()[c]);
+        for c in columns {
+            packstream::encode_str(out, &s.names()[c]);
+            packstream::encode_list_header(out, s.len());
+            for v in checked(s.values(c), &check) {
+                let v = v?;
+                match v.is_nan() {
+                    true => packstream::encode(out, &PackValue::Null),
+                    false => packstream::encode_float(out, v),
+                }
+            }
+        }
+        packstream::encode_str(out, "times");
+        packstream::encode_list_header(out, s.len());
+        for t in checked(s.times(), &check) {
+            packstream::encode(out, &self.series_time(t?));
+        }
+        if let Some(z) = s.zone() {
+            packstream::encode_str(out, "zone");
+            packstream::encode_str(out, z.name());
+        }
+        Ok(())
+    }
+
+    fn write_node(&self, out: &mut Vec<u8>, n: &NodeData) -> graphbuff::Result<()> {
         packstream::encode_struct_header(out, NODE, if self.element_ids { 4 } else { 3 });
         packstream::encode_int(out, n.id.0 as i64);
         packstream::encode_list_header(out, n.labels.len());
         for l in &n.labels {
             packstream::encode_str(out, l);
         }
-        self.write_props(out, &n.properties);
+        self.write_props(out, &n.properties)?;
         if self.element_ids {
             write_element_id(out, 'n', n.id.0);
         }
+        Ok(())
     }
 
-    fn write_relationship(&self, out: &mut Vec<u8>, r: &RelData) {
+    fn write_relationship(&self, out: &mut Vec<u8>, r: &RelData) -> graphbuff::Result<()> {
         packstream::encode_struct_header(out, RELATIONSHIP, if self.element_ids { 8 } else { 5 });
         packstream::encode_int(out, r.id.0 as i64);
         packstream::encode_int(out, r.start.0 as i64);
         packstream::encode_int(out, r.end.0 as i64);
         packstream::encode_str(out, &r.rel_type);
-        self.write_props(out, &r.properties);
+        self.write_props(out, &r.properties)?;
         if self.element_ids {
             write_element_id(out, 'r', r.id.0);
             write_element_id(out, 'n', r.start.0);
             write_element_id(out, 'n', r.end.0);
         }
+        Ok(())
     }
 }
 

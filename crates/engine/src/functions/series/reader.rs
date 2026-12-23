@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use graphbuff_core::interrupt::Check;
 use graphbuff_core::temporal::{NANOS_PER_DAY, Temporal};
 use graphbuff_core::{Duplicates, Error, Result, SeriesBuilder, Tz, Value};
 
@@ -71,9 +72,9 @@ impl Reader {
         builder.zone(self.zone).duplicates(self.duplicates)
     }
 
-    pub fn finish(&self, builder: SeriesBuilder) -> Result<Value> {
+    pub fn finish(&self, builder: SeriesBuilder, interrupt: Check<'_>) -> Result<Value> {
         Ok(Value::Series(Arc::new(
-            builder.finish().map_err(|e| self.named(e))?,
+            builder.finish_with(interrupt).map_err(|e| self.named(e))?,
         )))
     }
 

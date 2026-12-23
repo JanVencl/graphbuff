@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 
+use graphbuff_core::interrupt::{Check, checked};
 use graphbuff_core::{Result, Value};
 
 use super::arity;
@@ -26,15 +27,16 @@ const VALUE_COLUMN: &str = "value";
 /// The key of a row's time, unless the `time` option names another.
 const TIME_KEY: &str = "time";
 
-/// How many points are read between two calls of `interrupt`.
-const INTERRUPT_EVERY: usize = 1024;
-
-/// The `ts.*` functions; `None` if `name` is not one of them. Long inputs call `interrupt`
-/// between parts.
+/// The `ts.*` functions; `None` if `name` is not one of them.
+///
+/// Functions that go over points take `interrupt`, which fails when the query must stop
+/// ([`graphbuff_core::interrupt`]): they read input through [`checked`], call [`room`] before
+/// they take memory for all of it at once, and end series with
+/// [`SeriesBuilder::finish_with`](graphbuff_core::SeriesBuilder::finish_with).
 pub(super) fn series_function(
     name: &str,
     args: &[Value],
-    interrupt: &dyn Fn() -> Result<()>,
+    interrupt: Check<'_>,
 ) -> Result<Option<Value>> {
     match name {
         "ts.create" => create(args, interrupt).map(Some),
@@ -54,7 +56,7 @@ pub(super) fn series_function(
 }
 
 /// `ts.create(times, values | {column: values}, options)`.
-fn create(args: &[Value], interrupt: &dyn Fn() -> Result<()>) -> Result<Value> {
+fn create(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
     const NAME: &str = "ts.create";
     arity(NAME, args, 2, 3)?;
     let options = Options::new(NAME, &["unit", "timezone", "duplicates"], args.get(2))?;
@@ -90,23 +92,20 @@ fn create(args: &[Value], interrupt: &dyn Fn() -> Result<()>) -> Result<Value> {
     }
 
     let mut builder = reader.builder(columns.iter().map(|(name, _)| *name))?;
+    builder.reserve(times.len(), interrupt)?;
     let mut point = vec![0.0; columns.len()];
-    for (i, time) in times.iter().enumerate() {
-        if i.is_multiple_of(INTERRUPT_EVERY) {
-            interrupt()?;
-        }
-        let time = reader.time(time, || format!("times[{i}]"))?;
+    for (i, time) in checked(times.iter(), interrupt).enumerate() {
+        let time = reader.time(time?, || format!("times[{i}]"))?;
         for (out, (name, values)) in point.iter_mut().zip(&columns) {
             *out = reader.value(&values[i], || format!("{name}[{i}]"))?;
         }
         builder.push(time, &point)?;
     }
-    interrupt()?;
-    reader.finish(builder)
+    reader.finish(builder, interrupt)
 }
 
 /// `ts.fromRows(rows, options)`.
-fn from_rows(args: &[Value], interrupt: &dyn Fn() -> Result<()>) -> Result<Value> {
+fn from_rows(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
     const NAME: &str = "ts.fromRows";
     arity(NAME, args, 1, 2)?;
     let options = Options::new(
@@ -136,11 +135,8 @@ fn from_rows(args: &[Value], interrupt: &dyn Fn() -> Result<()>) -> Result<Value
         None if rows.is_empty() => return Ok(Value::Null),
         None => {
             let mut names = BTreeSet::new();
-            for i in 0..rows.len() {
-                if i.is_multiple_of(INTERRUPT_EVERY) {
-                    interrupt()?;
-                }
-                names.extend(row(i)?.keys().map(String::as_str));
+            for i in checked(0..rows.len(), interrupt) {
+                names.extend(row(i?)?.keys().map(String::as_str));
             }
             names.remove(time_key);
             if names.is_empty() {
@@ -153,11 +149,10 @@ fn from_rows(args: &[Value], interrupt: &dyn Fn() -> Result<()>) -> Result<Value
     };
 
     let mut builder = reader.builder(columns.iter().copied())?;
+    builder.reserve(rows.len(), interrupt)?;
     let mut point = vec![0.0; columns.len()];
-    for i in 0..rows.len() {
-        if i.is_multiple_of(INTERRUPT_EVERY) {
-            interrupt()?;
-        }
+    for i in checked(0..rows.len(), interrupt) {
+        let i = i?;
         let row = row(i)?;
         let Some(time) = row.get(time_key) else {
             return Err(reader.error(format!(
@@ -173,8 +168,7 @@ fn from_rows(args: &[Value], interrupt: &dyn Fn() -> Result<()>) -> Result<Value
         }
         builder.push(time, &point)?;
     }
-    interrupt()?;
-    reader.finish(builder)
+    reader.finish(builder, interrupt)
 }
 
 #[cfg(test)]
@@ -182,6 +176,7 @@ mod tests {
     use std::cell::Cell;
 
     use graphbuff_core::Error;
+    use graphbuff_core::interrupt::CHECK_EVERY;
 
     use super::*;
 
@@ -200,7 +195,7 @@ mod tests {
 
     #[test]
     fn long_inputs_can_be_interrupted() {
-        const POINTS: usize = 3 * INTERRUPT_EVERY;
+        const POINTS: usize = 3 * CHECK_EVERY;
         let numbers = Value::list((0..POINTS as i64).map(Value::Int).collect());
         let rows = Value::list(
             (0..POINTS as i64)

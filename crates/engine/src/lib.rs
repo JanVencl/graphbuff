@@ -104,6 +104,7 @@ pub use graphbuff_core::louvain::{self, Levels, LocalMoving, LouvainSettings, de
 pub use graphbuff_core::sllpa::{self, LabelMemory, SllpaSettings};
 pub use graphbuff_core::maintenance::BACKUP_MARKER;
 pub use graphbuff_core::accounting;
+pub use graphbuff_core::interrupt as checks;
 pub use graphbuff_cypher as cypher;
 pub use graphbuff_cypher::ast::{ExistingDatabase, QueryMode};
 pub use procedures::{
@@ -929,6 +930,7 @@ fn explain_result(ast: &cypher::ast::Query, ex: &Executor) -> Result<QueryResult
 
 /// Plans and runs `ast` (measuring it under `PROFILE`), then materializes the result.
 fn run_query(ex: &mut Executor, ast: &cypher::ast::Query) -> Result<QueryResult> {
+    let _checks = ex.interrupt.as_ref().map(Interrupt::enter);
     let plan = plan_for(ex, ast)?;
     if ast.mode == QueryMode::Profile {
         ex.profile = Some(Default::default());
@@ -972,6 +974,7 @@ fn run_query_into(ex: &mut Executor, ast: &cypher::ast::Query, sink: &mut dyn Ro
             ex.check_interrupt()
         }
     }
+    let _checks = ex.interrupt.as_ref().map(Interrupt::enter);
     let plan = plan_for(ex, ast)?;
     if ast.mode == QueryMode::Profile {
         ex.profile = Some(Default::default());

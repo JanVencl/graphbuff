@@ -11,6 +11,7 @@ use std::sync::Arc;
 use crate::series::compress::{BLOCK_HEADER, Block, write_times, write_values};
 use crate::series::{CHUNK_POINTS, Chunk, check_names};
 use crate::spatial::{Crs, Point};
+use crate::interrupt::{self, Check};
 use crate::{Error, NodeId, Path, RelId, Result, Series, SeriesBuilder, Temporal, Tz, Value};
 
 #[derive(Default)]
@@ -169,10 +170,20 @@ impl Encoder {
                 }
             }
             Value::Series(s) => {
-                self.u8(13);
-                self.series(s);
+                let written = self.series(s, &|| Ok(()));
+                debug_assert!(written.is_ok(), "only a check fails");
             }
         }
+    }
+
+    /// [`Self::value`], which stops in a long series when this thread's
+    /// [`check`](interrupt::check) fails. What is written is then of no use.
+    pub fn checked_value(&mut self, v: &Value) -> Result<()> {
+        match v {
+            Value::Series(s) => self.series(s, &interrupt::check)?,
+            v => self.value(v),
+        }
+        Ok(())
     }
 
     /// Column names, zone name (empty: none), number of chunks, then the chunks as the
@@ -180,7 +191,8 @@ impl Encoder {
     ///
     /// (Tag 12, only read: names, zone name, number of points, times, then the values column
     /// by column, all uncompressed.)
-    fn series(&mut self, s: &Series) {
+    fn series(&mut self, s: &Series, check: Check<'_>) -> Result<()> {
+        self.u8(13);
         self.len(s.names().len());
         for name in s.names() {
             self.str(name);
@@ -188,8 +200,10 @@ impl Encoder {
         self.str(s.zone().map_or("", |z| z.name()));
         self.len(s.chunks().len());
         for chunk in s.chunks() {
+            check()?;
             self.chunk(chunk, s.names().len());
         }
+        Ok(())
     }
 
     /// Number of points (`u16`), a block of the times, then one per column (see
@@ -536,6 +550,7 @@ impl<'a> Decoder<'a> {
         let (names, zone) = self.series_head()?;
         let mut chunks: Vec<Arc<Chunk>> = Vec::new();
         for _ in 0..self.chunk_count(names.len())? {
+            interrupt::check()?;
             let chunk = self.chunk(names.len())?;
             if chunks
                 .last()

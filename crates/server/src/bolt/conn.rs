@@ -93,29 +93,35 @@ impl Conn<'_> {
     // ---- writing ----
 
     pub(super) fn send(&mut self, tag: u8, fields: Fields) -> io::Result<()> {
-        self.send_with(|buf| packstream::encode(buf, &PackValue::Struct { tag, fields }))
+        self.message(|buf| packstream::encode(buf, &PackValue::Struct { tag, fields }));
+        self.send_message()
     }
 
-    /// Sends a `RECORD` of `row`, encoded straight into the message.
-    pub(super) fn send_record(&mut self, row: &[ResultValue]) -> io::Result<()> {
+    /// Sends a `RECORD` of `row`, encoded straight into the message. Fails, sending nothing,
+    /// if the running query must stop.
+    pub(super) fn send_record(&mut self, row: &[ResultValue]) -> graphbuff::Result<io::Result<()>> {
         let enc = Encoder {
             element_ids: self.version.0 >= 5,
             utc: self.utc,
         };
-        self.send_with(|buf| {
+        self.message(|buf| {
             packstream::encode_struct_header(buf, RECORD, 1);
             packstream::encode_list_header(buf, row.len());
-            for v in row {
-                enc.write_result(buf, v);
-            }
+            row.iter().try_for_each(|v| enc.write_result(buf, v))
         })
+        .inspect_err(|_| self.message = Vec::new())?;
+        Ok(self.send_message())
     }
 
-    /// Sends the message `encode` writes, in chunks.
-    fn send_with(&mut self, encode: impl FnOnce(&mut Vec<u8>)) -> io::Result<()> {
-        let mut buf = std::mem::take(&mut self.message);
-        buf.clear();
-        encode(&mut buf);
+    /// Makes what `encode` writes the message to send.
+    fn message<T>(&mut self, encode: impl FnOnce(&mut Vec<u8>) -> T) -> T {
+        self.message.clear();
+        encode(&mut self.message)
+    }
+
+    /// Sends the message, in chunks.
+    fn send_message(&mut self) -> io::Result<()> {
+        let buf = std::mem::take(&mut self.message);
         let sent = (|| {
             for chunk in buf.chunks(u16::MAX as usize) {
                 self.out.write_all(&(chunk.len() as u16).to_be_bytes())?;

@@ -87,10 +87,9 @@ fn order_rank(v: &Value) -> u8 {
 /// then time zone. Only equal series compare as equal.
 fn series_cmp(a: &Series, b: &Series) -> Ordering {
     let values = |c: usize| {
-        a.values(c)
-            .zip(b.values(c))
-            .map(|(x, y)| order_cmp(&Value::Float(x), &Value::Float(y)))
-            .find(|o| o.is_ne())
+        let (x, y) = (a.values(c).zip(b.values(c)))
+            .find(|(x, y)| x != y && !(x.is_nan() && y.is_nan()))?;
+        Some(order_cmp(&Value::Float(x), &Value::Float(y)))
     };
     a.names()
         .cmp(b.names())
