@@ -58,6 +58,8 @@ the same notes.
   the first, last, smallest or largest value of a column, the sum, average, median, count or
   deviation. Columns called open, high, low, close and volume get the right one without asking.
   See [Resampling time series](docs/Cypher.md#resampling-time-series).
+- `ts.ohlc(series, period, options)` makes bars of a time series of prices, such as trades: open,
+  high, low, close and volume per minute, day or other period.
 - In Rust: `SeriesBuilder::from_columns` starts from whole columns, and `Series` has `select`,
   `rename`, `filter`, `shift_values`, `move_times`, `fill`, `drop_gaps`, `changes`, `cumulate`,
   `merge`, `join` and `resample`, which share what does not change.

@@ -8,7 +8,7 @@
 //! * [`period`]: periods such as `'5m'`, and `ts.bucket`.
 //! * [`json`]: `ts.fromJson` and `ts.toJson`.
 //! * [`read`]: the functions that read a series, such as `ts.toRows` and `ts.at`.
-//! * [`resample`]: the function `ts.resample`, which gives one point per period.
+//! * [`resample`]: `ts.resample` and `ts.ohlc`, which give one point per period.
 //! * [`reshape`]: the functions that make a series of another, such as `ts.slice`.
 //! * [`reader`]: the options, times and values that all functions making a series read alike.
 
@@ -79,6 +79,7 @@ pub(super) fn series_function(
         "ts.gaps" => gaps::gaps(args, interrupt).map(Some),
         "ts.bucket" => period::bucket(args).map(Some),
         "ts.resample" => resample::resample(args, interrupt).map(Some),
+        "ts.ohlc" => resample::ohlc(args, interrupt).map(Some),
         "ts.merge" => combine::merge(args, interrupt).map(Some),
         "ts.join" => combine::join(args, interrupt).map(Some),
         "ts.diff" => changes::diff(args, interrupt).map(Some),

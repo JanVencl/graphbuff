@@ -167,6 +167,7 @@ pub(crate) const FUNCTIONS: &[Entry] = &[
     ("ts.last", "Time series", "ts.last(series :: SERIES, options = null :: MAP) :: MAP", "The last point of a time series: its time and a key per column."),
     ("ts.logReturn", "Time series", "ts.logReturn(series :: SERIES, points = 1 :: INTEGER) :: SERIES", "The natural logarithm of each value of a time series over the one so many points before."),
     ("ts.merge", "Time series", "ts.merge(series :: LIST<SERIES>, options = null :: MAP) :: SERIES", "One time series with the points of several."),
+    ("ts.ohlc", "Time series", "ts.ohlc(series :: SERIES, period :: STRING | DURATION, options = null :: MAP) :: SERIES", "Bars of a time series of prices: the first, highest, lowest and last one per period, and the volume."),
     ("ts.pctChange", "Time series", "ts.pctChange(series :: SERIES, points = 1 :: INTEGER) :: SERIES", "The change of each value of a time series from the one so many points before, as a fraction of that: 0.05 is 5 %."),
     ("ts.rename", "Time series", "ts.rename(series :: SERIES, names :: MAP) :: SERIES", "A time series with new names for columns: {old: 'new'}."),
     ("ts.resample", "Time series", "ts.resample(series :: SERIES, period :: STRING | DURATION, options = null :: MAP) :: SERIES", "A time series with one point per hour, day, month or other period that has points."),

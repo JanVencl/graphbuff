@@ -836,6 +836,31 @@ RETURN {
   are never left out, however few points they have
 * **Null** as the series or the period gives null. An empty series gives an empty one
 
+`ts.ohlc(s, period, options)` makes bars of single prices, such as trades: columns `open`, `high`, `low`
+and `close` with the first, highest, lowest and last price of each period, and `volume` with the sum
+of the volumes:
+
+```cypher
+WITH ts.create(
+  [m IN [1, 20, 59, 61] | datetime('2024-01-02T09:00Z') + duration({minutes: m})],
+  {price: [100, 104, 103, 105], volume: [5, 1, 2, 4]}
+) AS trades
+RETURN ts.toRows(ts.ohlc(trades, '1h'))
+```
+```json
+[{"close":103.0,"high":104.0,"low":100.0,"open":100.0,"time":"2024-01-02T09:00Z","volume":8.0},
+ {"close":105.0,"high":105.0,"low":105.0,"open":105.0,"time":"2024-01-02T10:00Z","volume":4.0}]
+```
+
+* **Option `price`** names the column with the prices. Without it, that is the one called price, or
+  else the only one besides the volumes
+* **Option `volume`** names the column with the volumes. Without it, that is the one called volume. If
+  there is none, the bars have no volume
+* **Names** in any case are found: Price is price. If several columns could be meant, that is an error,
+  and the option must name one
+* **Other options** are those of `ts.resample`, except `agg`, and so are the periods. A period with
+  points but no price has gaps for the prices, and still its volume
+
 ## Not supported
 
 What is missing fails rather than giving a wrong result. Features graphbuff knows about
