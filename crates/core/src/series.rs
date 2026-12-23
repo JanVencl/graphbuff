@@ -18,17 +18,21 @@ use crate::interrupt::{CHECK_EVERY, Check, room};
 use crate::value::canonical_float_bits;
 use crate::{Error, Result, Temporal, Tz};
 
+mod aggregate;
 mod changes;
 pub(crate) mod compress;
 mod gaps;
 mod join;
 mod merge;
+mod resample;
 mod reshape;
 
+pub use aggregate::{Aggregate, percentile_cont, stdev};
 pub use changes::Total;
 pub use gaps::{Fill, between};
 pub use join::Join;
 pub use merge::Overlap;
+pub use resample::Borders;
 
 /// The most points in one [`Chunk`].
 pub const CHUNK_POINTS: usize = 1024;

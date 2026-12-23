@@ -789,6 +789,53 @@ RETURN collect({hour: hour, price: price})
   midnight
 * **Null** as the time or the period gives null
 
+### Resampling time series
+
+`ts.resample(s, period, options)` gives a series with one point per [period](#periods) that has points,
+such as hours of minutes or months of days:
+
+```cypher
+WITH ts.create(
+  [m IN range(0, 5) | datetime('2024-01-02T09:58Z') + duration({minutes: m})],
+  {open: [1, 2, 3, 4, 5, 6], high: [5, 9, 4, 7, 3, 2], low: [1, 0, 2, 3, 1, 1], close: [2, 3, 4, 5, 6, 7], volume: [null, 10, 20, null, 30, 40]}
+) AS bars
+RETURN {
+  hours: ts.resample(bars, '1h'),
+  some: ts.last(ts.resample(bars, '1d', {agg: {close: ['min', 'max'], volume: 'avg'}}))
+}
+```
+```json
+{"hours":{"$type":"series",
+  "times":["2024-01-02T09:00Z","2024-01-02T10:00Z"],
+  "columns":{"close":[3.0,7.0],"high":[9.0,7.0],"low":[0.0,1.0],"open":[1.0,3.0],"volume":[10.0,90.0]}},
+ "some":{"close_max":7.0,"close_min":2.0,"time":"2024-01-02T00:00Z","volume":25.0}}
+```
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `agg` | by name | what to make of the values: the name of an aggregate for all columns, or a map with one per column |
+| `timezone` | that of the series | the time zone for the periods, and of the new series |
+| `offset` | none | moves the start of every bucket, as in `ts.bucket` |
+| `label` | `'start'` | whether points are at the `'start'` or the `'end'` of their bucket |
+| `closed` | `'start'` | where a point exactly on a border belongs: to the bucket that has it as its `'start'`, or as its `'end'` |
+| `partial` | `true` | `false` leaves out the first and the last bucket if the series does not cover them |
+
+* **Aggregates** are `'first'`, `'last'`, `'min'`, `'max'`, `'sum'`, `'avg'`, `'median'`, `'count'` and
+  `'stdev'`. Without `agg`, columns called open, high, low and volume, in any case, get first, max, min
+  and sum. All others, close too, get last
+* **A map in `agg`** keeps only the columns that it names. A list, as in `{close: ['min', 'max']}` or for
+  all columns `['min', 'max']`, makes a column of each: `close_min` and `close_max`
+* **Gaps** do not count. A bucket without any value in a column has a gap there, and 0 for `'count'`
+* **`'stdev'` and `'median'`** are the same as `stDev(v)` and `percentileCont(v, 0.5)`, so the deviation
+  of one value is 0. `'sum'` and `'avg'` carry rounding errors along as `ts.cumSum` does, so their last
+  digit can differ from that of `sum(v)` and `avg(v)`
+* **Periods without points** give no point. The series has as many points as buckets with points
+* **`partial: false`** keeps a bucket only if the first point of the series is not after its start, and
+  the last one not before its end. So the last bucket stays only once there is a point at its end or
+  later: with bars of a minute from 09:00 to 10:59, the hour from 10:00 is left out. Buckets between
+  are never left out, however few points they have
+* **Null** as the series or the period gives null. An empty series gives an empty one
+
 ## Not supported
 
 What is missing fails rather than giving a wrong result. Features graphbuff knows about

@@ -169,6 +169,7 @@ pub(crate) const FUNCTIONS: &[Entry] = &[
     ("ts.merge", "Time series", "ts.merge(series :: LIST<SERIES>, options = null :: MAP) :: SERIES", "One time series with the points of several."),
     ("ts.pctChange", "Time series", "ts.pctChange(series :: SERIES, points = 1 :: INTEGER) :: SERIES", "The change of each value of a time series from the one so many points before, as a fraction of that: 0.05 is 5 %."),
     ("ts.rename", "Time series", "ts.rename(series :: SERIES, names :: MAP) :: SERIES", "A time series with new names for columns: {old: 'new'}."),
+    ("ts.resample", "Time series", "ts.resample(series :: SERIES, period :: STRING | DURATION, options = null :: MAP) :: SERIES", "A time series with one point per hour, day, month or other period that has points."),
     ("ts.select", "Time series", "ts.select(series :: SERIES, columns :: STRING | LIST<STRING>) :: SERIES", "A time series with only some of its columns, in the order given."),
     ("ts.shift", "Time series", "ts.shift(series :: SERIES, by :: INTEGER | DURATION, options = null :: MAP) :: SERIES", "A time series with its values moved by a number of points, or its times by a duration."),
     ("ts.slice", "Time series", "ts.slice(series :: SERIES, from :: ZONED DATETIME | LOCAL DATETIME | DATE | INTEGER, to = null :: ZONED DATETIME | LOCAL DATETIME | DATE | INTEGER, options = null :: MAP) :: SERIES", "The points of a time series from a time on and before another; null leaves a side open."),

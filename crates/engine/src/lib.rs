@@ -91,7 +91,7 @@ pub use import::{IdType, ImportFiles, ImportOptions, ImportSummary, import_csv, 
 pub use demo::{DEMOS, DemoSummary, demo_script, load_demo};
 pub use dbms::{DEFAULT_DATABASE, SYSTEM_DATABASE, DatabaseInfo, DatabaseManager, Session, StorageKind};
 pub use graphbuff_core::{
-    BackupInfo, BoxedStore, BulkLoader, CheckReport, CommunityWeights, Crs, Csr, CsrAdjacency, DEFAULT_MAX_TRANSACTION_BYTES, Direction, Duplicates, Error, Fill, GraphStore, HybridGraph, HybridOptions, IndexDef, IndexEntity, IndexKind, Join, MemoryGraph,
+    Aggregate, BackupInfo, Borders, BoxedStore, BulkLoader, CheckReport, CommunityWeights, Crs, Csr, CsrAdjacency, DEFAULT_MAX_TRANSACTION_BYTES, Direction, Duplicates, Error, Fill, GraphStore, HybridGraph, HybridOptions, IndexDef, IndexEntity, IndexKind, Join, MemoryGraph,
     NodeId, Overlap, Path, PersistentGraph, PersistentOptions, Point, RelId, RelWeights, Result, Scan, Series, SeriesBuilder, Snapshot, StorageMode,
     SyncPolicy, Temporal, Total, UndirectedGraph, Value, ValueRange, open_store, temporal, tz, tz::Tz,
 };
@@ -105,6 +105,7 @@ pub use graphbuff_core::sllpa::{self, LabelMemory, SllpaSettings};
 pub use graphbuff_core::maintenance::BACKUP_MARKER;
 pub use graphbuff_core::accounting;
 pub use graphbuff_core::interrupt as checks;
+pub use graphbuff_core::period;
 pub use graphbuff_cypher as cypher;
 pub use graphbuff_cypher::ast::{ExistingDatabase, QueryMode};
 pub use procedures::{

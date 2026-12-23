@@ -8,6 +8,7 @@
 //! * [`period`]: periods such as `'5m'`, and `ts.bucket`.
 //! * [`json`]: `ts.fromJson` and `ts.toJson`.
 //! * [`read`]: the functions that read a series, such as `ts.toRows` and `ts.at`.
+//! * [`resample`]: the function `ts.resample`, which gives one point per period.
 //! * [`reshape`]: the functions that make a series of another, such as `ts.slice`.
 //! * [`reader`]: the options, times and values that all functions making a series read alike.
 
@@ -28,6 +29,7 @@ mod json;
 mod period;
 mod read;
 mod reader;
+mod resample;
 mod reshape;
 
 pub(crate) use collect::Collector;
@@ -76,6 +78,7 @@ pub(super) fn series_function(
         "ts.dropgaps" => gaps::drop_gaps(args, interrupt).map(Some),
         "ts.gaps" => gaps::gaps(args, interrupt).map(Some),
         "ts.bucket" => period::bucket(args).map(Some),
+        "ts.resample" => resample::resample(args, interrupt).map(Some),
         "ts.merge" => combine::merge(args, interrupt).map(Some),
         "ts.join" => combine::join(args, interrupt).map(Some),
         "ts.diff" => changes::diff(args, interrupt).map(Some),
@@ -290,6 +293,7 @@ mod tests {
             ("ts.shift", vec![series.clone(), day], 3),
             ("ts.merge", vec![pair.clone()], 6),
             ("ts.join", vec![pair, prefixes], 7),
+            ("ts.resample", vec![series.clone(), "1d".into()], 3),
             ("ts.diff", vec![series.clone()], 3),
             ("ts.cumsum", vec![series.clone()], 3),
             ("ts.fill", vec![series.clone(), "linear".into()], 3),

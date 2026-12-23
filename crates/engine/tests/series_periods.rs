@@ -1,4 +1,4 @@
-//! Periods: `ts.bucket`.
+//! Periods: `ts.bucket` and `ts.resample`.
 
 use graphbuff::{Database, ResultValue, json};
 
@@ -151,5 +151,189 @@ fn nulls_and_errors_of_bucket() {
     fails(
         &format!("ts.bucket({t}, '1h', {{offset: 5}})"),
         "TypeError: ts.bucket(): option `offset` must be a period such as '5m', or a duration, not INTEGER (options: timezone, unit, offset)",
+    );
+}
+
+/// Six minutes from 09:58 on, with a gap in the volume of each hour.
+const BARS: &str = "ts.create([m IN range(0, 5) | datetime('2024-01-02T09:58Z') + duration({minutes: m})], \
+    {Open: [1, 2, 3, 4, 5, 6], high: [5, 9, 4, 7, 3, 2], low: [1, 0, 2, 3, 1, 1], close: [2, 3, 4, 5, 6, 7], volume: [null, 10, 20, null, 30, 40], other: [6, 5, 4, 3, 2, null]})";
+
+/// The minutes of the points of the series `expression` on the clock, and its columns.
+#[track_caller]
+fn series(expression: &str, times: &str, columns: &str) {
+    gives(
+        &format!(
+            "[[t IN ts.times({expression}) | toString(localdatetime(t))], \
+             [c IN ts.columns({expression}) | [c, ts.values({expression}, c)]]]"
+        ),
+        &format!("[{times},{columns}]"),
+    );
+}
+
+#[test]
+fn resamples_bars() {
+    let hours = r#"["2024-01-02T09:00","2024-01-02T10:00"]"#;
+    series(
+        &format!("ts.resample({BARS}, '1h')"),
+        hours,
+        r#"[["Open",[1.0,3.0]],["close",[3.0,7.0]],["high",[9.0,7.0]],["low",[0.0,1.0]],["other",[5.0,2.0]],["volume",[10.0,90.0]]]"#,
+    );
+    // One for all, one per column, and several for one.
+    gives(
+        &format!("ts.values(ts.resample({BARS}, '1h', {{agg: 'avg'}}), 'volume')"),
+        "[10.0,30.0]",
+    );
+    series(
+        &format!(
+            "ts.resample({BARS}, '1h', {{agg: {{volume: 'count', close: ['min', 'stdev'], low: 'median'}}}})"
+        ),
+        hours,
+        r#"[["close_min",[2.0,4.0]],["close_stdev",[0.7071067811865476,1.2909944487358056]],["low",[0.5,1.5]],["volume",[1.0,3.0]]]"#,
+    );
+    series(
+        &format!("ts.resample(ts.select({BARS}, 'high'), '1d', {{agg: ['first', 'max']}})"),
+        r#"["2024-01-02T00:00"]"#,
+        r#"[["high_first",[5.0]],["high_max",[9.0]]]"#,
+    );
+}
+
+#[test]
+fn labels_borders_and_parts() {
+    let s = format!("ts.select({BARS}, 'close')");
+    let resample = |options: &str, times: &str, values: &str| {
+        series(
+            &format!("ts.resample({s}, '2m', {options})"),
+            &format!("[{times}]").replace('t', "2024-01-02T"),
+            &format!(r#"[["close",{values}]]"#),
+        );
+    };
+    resample("null", r#""t09:58","t10:00","t10:02""#, "[3.0,5.0,7.0]");
+    resample(
+        "{label: 'end'}",
+        r#""t10:00","t10:02","t10:04""#,
+        "[3.0,5.0,7.0]",
+    );
+    // 09:58 is the end of a bucket now, and 10:00 is in the one before.
+    resample(
+        "{closed: 'end'}",
+        r#""t09:56","t09:58","t10:00","t10:02""#,
+        "[2.0,4.0,6.0,7.0]",
+    );
+    resample(
+        "{offset: '1m'}",
+        r#""t09:57","t09:59","t10:01","t10:03""#,
+        "[2.0,4.0,6.0,7.0]",
+    );
+    // The series ends at 10:03, before the last bucket does.
+    resample("{partial: false}", r#""t09:58","t10:00""#, "[3.0,5.0]");
+    resample(
+        "{partial: false, closed: 'end'}",
+        r#""t09:58","t10:00""#,
+        "[4.0,6.0]",
+    );
+    resample(
+        "{partial: true, agg: 'first'}",
+        r#""t09:58","t10:00","t10:02""#,
+        "[2.0,4.0,6.0]",
+    );
+    series(
+        &format!("ts.resample({s}, '1d', {{partial: false}})"),
+        "[]",
+        r#"[["close",[]]]"#,
+    );
+}
+
+#[test]
+fn days_of_a_time_zone() {
+    let s = "ts.create([h IN range(0, 48) | datetime('2024-03-30T00:00Z') + duration({hours: h})], [h IN range(0, 48) | 1], {timezone: 'Europe/Prague'})";
+    let days = |options: &str| {
+        format!("[r IN ts.toRows(ts.resample({s}, '1d', {options})) | [toString(r.time), r.value]]")
+    };
+    gives(
+        &days("{agg: 'sum'}"),
+        r#"[["2024-03-30T00:00+01:00[Europe/Prague]",23.0],["2024-03-31T00:00+01:00[Europe/Prague]",23.0],["2024-04-01T00:00+02:00[Europe/Prague]",3.0]]"#,
+    );
+    // The option counts, and the new series has its zone.
+    gives(
+        &days("{agg: 'sum', timezone: 'UTC'}"),
+        r#"[["2024-03-30T00:00Z[UTC]",24.0],["2024-03-31T00:00Z[UTC]",24.0],["2024-04-01T00:00Z[UTC]",1.0]]"#,
+    );
+    gives(
+        &days("{agg: 'sum', offset: '17h'}"),
+        r#"[["2024-03-29T17:00+01:00[Europe/Prague]",16.0],["2024-03-30T17:00+01:00[Europe/Prague]",23.0],["2024-03-31T17:00+02:00[Europe/Prague]",10.0]]"#,
+    );
+}
+
+/// The same as grouping rows by `ts.bucket` with the aggregates of Cypher.
+#[test]
+fn agrees_with_grouping_in_cypher() {
+    let result = Database::in_memory()
+        .execute(
+            "UNWIND range(0, 999) AS i \
+             WITH datetime('2024-01-01T00:00Z') + duration({minutes: i * 5}) AS at, i * i * 0.37 % 7 AS v \
+             WITH collect({at: at, v: v}) AS all, ts.collect(at, v) AS s \
+             UNWIND all AS row \
+             WITH s, ts.bucket(row.at, '7h') AS time, stDev(row.v) AS stdev, percentileCont(row.v, 0.5) AS median, \
+                  min(row.v) AS min, max(row.v) AS max, count(row.v) AS n \
+             ORDER BY time \
+             WITH s, collect({time: time, value_stdev: stdev, value_median: median, value_min: min, value_max: max, value_count: toFloat(n)}) AS groups \
+             RETURN size(groups), ts.toRows(ts.resample(s, '7h', {agg: ['stdev', 'median', 'min', 'max', 'count']})) = groups",
+        )
+        .unwrap();
+    // Three days of four buckets, and 11 hours and 20 minutes.
+    assert_eq!(result.rows[0][0].as_int(), Some(14));
+    assert_eq!(result.rows[0][1], ResultValue::Bool(true));
+}
+
+#[test]
+fn nulls_empty_series_and_errors_of_resample() {
+    let empty = "ts.create([], {close: []}, {timezone: 'Europe/Prague'})";
+    let gaps = "ts.create([1, 2], {close: [null, null], a: [1, null]}, {unit: 's'})";
+    gives("ts.resample(null, '1h')", "null");
+    gives(&format!("ts.resample({BARS}, null)"), "null");
+    gives(&format!("ts.resample({empty}, '1h') = {empty}"), "true");
+    // Buckets without a value.
+    series(
+        &format!("ts.resample({gaps}, '1h', {{agg: ['sum', 'count', 'stdev', 'median']}})"),
+        r#"["1970-01-01T00:00"]"#,
+        r#"[["a_sum",[1.0]],["a_count",[1.0]],["a_stdev",[0.0]],["a_median",[1.0]],["close_sum",[null]],["close_count",[0.0]],["close_stdev",[null]],["close_median",[null]]]"#,
+    );
+    let error = |options: &str, message: &str| {
+        fails(&format!("ts.resample({gaps}, '1h', {options})"), message);
+    };
+    let names = "'first', 'last', 'min', 'max', 'sum', 'avg', 'median', 'count', 'stdev'";
+    error(
+        "{agg: 'mean'}",
+        &format!(
+            "SemanticError: ts.resample(): the aggregate of `a` must be one of {names}, not 'mean'"
+        ),
+    );
+    error(
+        "{agg: {close: ['last', 1]}}",
+        "TypeError: ts.resample(): the aggregate of `close` must be a string or a list of strings, not INTEGER",
+    );
+    error(
+        "{agg: {b: 'last'}}",
+        "RuntimeError: ts.resample(): the series has no column `b`, only `a`, `close`",
+    );
+    error(
+        "{agg: {}}",
+        "RuntimeError: ts.resample(): a series needs at least one column",
+    );
+    error(
+        "{agg: ['last', 'last']}",
+        "RuntimeError: ts.resample(): a series cannot have two columns `a_last`",
+    );
+    error(
+        "{partial: 'no'}",
+        "SemanticError: ts.resample(): option `partial` must be true or false, not 'no' (options: agg, timezone, offset, label, closed, partial)",
+    );
+    fails(
+        "ts.resample(ts.create([date('1677-09-22')], [1]), '1y')",
+        "RuntimeError: ts.resample(): a bucket starts outside the times of a series (years 1677 to 2262)",
+    );
+    fails(
+        "ts.resample(5, '1h')",
+        "TypeError: ts.resample(): the series must be a SERIES, not INTEGER",
     );
 }

@@ -54,9 +54,13 @@ the same notes.
   time is in, to group rows by: `WITH ts.bucket(t.at, '1h') AS hour, avg(t.price) AS price`. Periods
   are strings such as `'5m'`, `'1d'` and `'1mo'` or durations, and follow the calendar of a time
   zone. `ts.gaps` takes them too. See [Periods](docs/Cypher.md#periods).
+- `ts.resample(series, period, options)` gives one point per hour, day, month or other period:
+  the first, last, smallest or largest value of a column, the sum, average, median, count or
+  deviation. Columns called open, high, low, close and volume get the right one without asking.
+  See [Resampling time series](docs/Cypher.md#resampling-time-series).
 - In Rust: `SeriesBuilder::from_columns` starts from whole columns, and `Series` has `select`,
   `rename`, `filter`, `shift_values`, `move_times`, `fill`, `drop_gaps`, `changes`, `cumulate`,
-  `merge` and `join`, which share what does not change.
+  `merge`, `join` and `resample`, which share what does not change.
 - A query's timeout, cancelling and memory limit hold during every long step on a time
   series: while its points are sorted, compressed, read from disk and written into HTTP and
   Bolt results, and before lists and texts such as those of `ts.toRows`, `ts.times` and
