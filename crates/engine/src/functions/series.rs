@@ -8,8 +8,9 @@
 //! * [`period`]: periods such as `'5m'`, and `ts.bucket`.
 //! * [`json`]: `ts.fromJson` and `ts.toJson`.
 //! * [`read`]: the functions that read a series, such as `ts.toRows` and `ts.at`.
-//! * [`resample`]: the function `ts.resample`, which gives one point per period.
+//! * [`resample`]: `ts.resample` and `ts.ohlc`, which give one point per period.
 //! * [`reshape`]: the functions that make a series of another, such as `ts.slice`.
+//! * [`rolling`]: `ts.rolling` and `ts.expanding`, over the points up to each one.
 //! * [`reader`]: the options, times and values that all functions making a series read alike.
 
 use std::collections::BTreeSet;
@@ -31,6 +32,7 @@ mod read;
 mod reader;
 mod resample;
 mod reshape;
+mod rolling;
 
 pub(crate) use collect::Collector;
 #[cfg(feature = "fuzzing")]
@@ -79,6 +81,9 @@ pub(super) fn series_function(
         "ts.gaps" => gaps::gaps(args, interrupt).map(Some),
         "ts.bucket" => period::bucket(args).map(Some),
         "ts.resample" => resample::resample(args, interrupt).map(Some),
+        "ts.ohlc" => resample::ohlc(args, interrupt).map(Some),
+        "ts.rolling" => rolling::rolling(args, interrupt).map(Some),
+        "ts.expanding" => rolling::expanding(args, interrupt).map(Some),
         "ts.merge" => combine::merge(args, interrupt).map(Some),
         "ts.join" => combine::join(args, interrupt).map(Some),
         "ts.diff" => changes::diff(args, interrupt).map(Some),
@@ -294,6 +299,12 @@ mod tests {
             ("ts.merge", vec![pair.clone()], 6),
             ("ts.join", vec![pair, prefixes], 7),
             ("ts.resample", vec![series.clone(), "1d".into()], 3),
+            (
+                "ts.rolling",
+                vec![series.clone(), "1d".into(), "sum".into()],
+                8,
+            ),
+            ("ts.expanding", vec![series.clone(), "median".into()], 4),
             ("ts.diff", vec![series.clone()], 3),
             ("ts.cumsum", vec![series.clone()], 3),
             ("ts.fill", vec![series.clone(), "linear".into()], 3),

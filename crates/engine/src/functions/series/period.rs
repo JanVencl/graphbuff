@@ -2,7 +2,7 @@
 
 use graphbuff_core::period::{Buckets, Period, Zone, parse_step};
 use graphbuff_core::temporal::{Duration, NANOS_PER_SECOND, Temporal};
-use graphbuff_core::{Result, Value};
+use graphbuff_core::{Error, Result, Value};
 
 use super::super::arity;
 use super::super::options::Options;
@@ -20,6 +20,18 @@ pub(super) fn step_arg(function: &str, what: &str, arg: &Value) -> Result<Option
         Value::Temporal(Temporal::Duration(d)) => Ok(Some(*d)),
         o => Err(wrong_type(function, what, EXPECTED, o)),
     }
+}
+
+/// An error unless `step`, which is `what`, goes on.
+pub(super) fn positive(function: &str, what: &str, step: &Duration) -> Result<()> {
+    let rest = i128::from(step.seconds) * i128::from(NANOS_PER_SECOND) + i128::from(step.nanos);
+    let parts = [step.months.into(), step.days.into(), rest];
+    if parts.iter().any(|&p| p < 0) || parts == [0; 3] {
+        return Err(Error::Runtime(format!(
+            "{function}(): {what} must be longer than zero, without a negative part"
+        )));
+    }
+    Ok(())
 }
 
 /// The period `arg` with which to make buckets. `None` for null.

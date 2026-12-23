@@ -9,7 +9,7 @@ use graphbuff_core::{Error, Fill, Result, Series, Value};
 
 use super::super::arity;
 use super::super::options::Options;
-use super::period::step_arg;
+use super::period::{positive, step_arg};
 use super::read::{column, date_time, series_arg};
 use super::reshape::{fixed_nanos, made, plus, wrong_type};
 
@@ -83,13 +83,7 @@ pub(super) fn gaps(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
         return Ok(Value::Null);
     };
     let step = &step;
-    let rest = i128::from(step.seconds) * i128::from(NANOS_PER_SECOND) + i128::from(step.nanos);
-    let parts = [step.months.into(), step.days.into(), rest];
-    if parts.iter().any(|&p| p < 0) || parts == [0; 3] {
-        return Err(Error::Runtime(format!(
-            "{NAME}(): the step must be longer than zero, without a negative part"
-        )));
-    }
+    positive(NAME, "the step", step)?;
     let Some(s) = series else {
         return Ok(Value::Null);
     };

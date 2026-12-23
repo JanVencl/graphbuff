@@ -58,9 +58,14 @@ the same notes.
   the first, last, smallest or largest value of a column, the sum, average, median, count or
   deviation. Columns called open, high, low, close and volume get the right one without asking.
   See [Resampling time series](docs/Cypher.md#resampling-time-series).
+- `ts.ohlc(series, period, options)` makes bars of a time series of prices, such as trades: open,
+  high, low, close and volume per minute, day or other period.
+- `ts.rolling(series, window, agg, options)` gives moving averages and other aggregates over the last
+  points, hours or days at each point, and `ts.expanding(series, agg, options)` over all so far. The
+  time does not grow with the window. See [Rolling windows](docs/Cypher.md#rolling-windows).
 - In Rust: `SeriesBuilder::from_columns` starts from whole columns, and `Series` has `select`,
   `rename`, `filter`, `shift_values`, `move_times`, `fill`, `drop_gaps`, `changes`, `cumulate`,
-  `merge`, `join` and `resample`, which share what does not change.
+  `merge`, `join`, `resample` and `rolling`, which share what does not change.
 - A query's timeout, cancelling and memory limit hold during every long step on a time
   series: while its points are sorted, compressed, read from disk and written into HTTP and
   Bolt results, and before lists and texts such as those of `ts.toRows`, `ts.times` and

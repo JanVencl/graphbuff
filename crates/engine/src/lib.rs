@@ -93,7 +93,7 @@ pub use dbms::{DEFAULT_DATABASE, SYSTEM_DATABASE, DatabaseInfo, DatabaseManager,
 pub use graphbuff_core::{
     Aggregate, BackupInfo, Borders, BoxedStore, BulkLoader, CheckReport, CommunityWeights, Crs, Csr, CsrAdjacency, DEFAULT_MAX_TRANSACTION_BYTES, Direction, Duplicates, Error, Fill, GraphStore, HybridGraph, HybridOptions, IndexDef, IndexEntity, IndexKind, Join, MemoryGraph,
     NodeId, Overlap, Path, PersistentGraph, PersistentOptions, Point, RelId, RelWeights, Result, Scan, Series, SeriesBuilder, Snapshot, StorageMode,
-    SyncPolicy, Temporal, Total, UndirectedGraph, Value, ValueRange, open_store, temporal, tz, tz::Tz,
+    SyncPolicy, Temporal, Total, UndirectedGraph, Value, ValueRange, Window, open_store, temporal, tz, tz::Tz,
 };
 pub use graphbuff_core::kernels::{
     self, Aggregates, Bits, CmpOp, Column, CpuKernels, ExpandBatch, Hop, KMeansMetric, Kernels, Mask, Num, color_classes,

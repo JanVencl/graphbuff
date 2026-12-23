@@ -90,7 +90,12 @@ pub fn percentile_cont(values: &mut [f64], p: f64) -> Option<f64> {
     values.sort_unstable_by(f64::total_cmp);
     let at = p * values.len().checked_sub(1)? as f64;
     let (low, high) = (values[at.floor() as usize], values[at.ceil() as usize]);
-    Some(low + (high - low) * (at - at.floor()))
+    Some(between_ranks(low, high, at - at.floor()))
+}
+
+/// The value at `share` of the way from `low` to `high`, the values at two ranks.
+pub(super) fn between_ranks(low: f64, high: f64, share: f64) -> f64 {
+    low + (high - low) * share
 }
 
 /// The standard deviation of `values`, which are a `sample` or else all there are. 0 if they

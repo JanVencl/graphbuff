@@ -1,4 +1,4 @@
-//! Periods: `ts.bucket` and `ts.resample`.
+//! Periods: `ts.bucket`, `ts.resample` and `ts.ohlc`.
 
 use graphbuff::{Database, ResultValue, json};
 
@@ -335,5 +335,112 @@ fn nulls_empty_series_and_errors_of_resample() {
     fails(
         "ts.resample(5, '1h')",
         "TypeError: ts.resample(): the series must be a SERIES, not INTEGER",
+    );
+}
+
+/// Trades from 09:59 on, a minute apart, with a price or a size missing here and there. The
+/// third hour has no price at all.
+fn trades(columns: &str) -> String {
+    let price = "[5, 7, null, 4, 6, null, null]";
+    let size = "[1, 2, 3, null, 5, 6, null]";
+    let columns = columns.replace("PRICE", price).replace("SIZE", size);
+    format!(
+        "ts.create([m IN [0, 1, 2, 3, 4, 61, 62] | datetime('2024-01-02T09:59Z') + duration({{minutes: m}})], {{{columns}}})"
+    )
+}
+
+#[test]
+fn bars_of_trades() {
+    let hours = r#"["2024-01-02T09:00","2024-01-02T10:00","2024-01-02T11:00"]"#;
+    let prices = r#"["open",[5.0,7.0,null]],["high",[5.0,7.0,null]],["low",[5.0,4.0,null]],["close",[5.0,6.0,null]]"#;
+    let with_volume = format!(r#"[{prices},["volume",[1.0,10.0,6.0]]]"#);
+    for (columns, options) in [
+        ("price: PRICE, volume: SIZE", "null"),
+        ("Price: PRICE, VOLUME: SIZE, other: SIZE", "null"),
+        ("value: PRICE, volume: SIZE", "null"),
+        ("p: PRICE, q: SIZE", "{price: 'p', volume: 'q'}"),
+        ("price: SIZE, bid: PRICE, volume: SIZE", "{price: 'bid'}"),
+    ] {
+        series(
+            &format!("ts.ohlc({}, '1h', {options})", trades(columns)),
+            hours,
+            &with_volume,
+        );
+    }
+    // No volume.
+    for (columns, options) in [
+        ("value: PRICE", "null"),
+        ("price: PRICE, size: SIZE", "null"),
+        ("volume: PRICE", "{price: 'volume'}"),
+    ] {
+        series(
+            &format!("ts.ohlc({}, '1h', {options})", trades(columns)),
+            hours,
+            &format!("[{prices}]"),
+        );
+    }
+}
+
+#[test]
+fn bars_are_those_of_resample() {
+    let s = trades("price: PRICE, volume: SIZE");
+    for options in [
+        "label: 'start'",
+        "timezone: 'Asia/Kolkata'",
+        "offset: '30m', label: 'end'",
+        "closed: 'end'",
+        "partial: false",
+    ] {
+        for period in ["2m", "1h", "1d"] {
+            let explicit = format!(
+                "ts.resample({s}, '{period}', {{agg: {{price: ['first', 'max', 'min', 'last'], volume: 'sum'}}, {options}}})"
+            );
+            let names =
+                "{price_first: 'open', price_max: 'high', price_min: 'low', price_last: 'close'}";
+            gives(
+                &format!(
+                    "ts.ohlc({s}, '{period}', {{{options}}}) = ts.rename({explicit}, {names})"
+                ),
+                "true",
+            );
+        }
+    }
+}
+
+#[test]
+fn unclear_columns_and_other_errors_of_bars() {
+    let ohlc =
+        |columns: &str, options: &str| format!("ts.ohlc({}, '1h', {options})", trades(columns));
+    let unclear = |option: &str, names: &str| {
+        format!(
+            "RuntimeError: ts.ohlc(): option `{option}` must name the column with the {option}s, as it could be any of {names}"
+        )
+    };
+    fails(
+        &ohlc("a: PRICE, b: PRICE, volume: SIZE", "null"),
+        &unclear("price", "`a`, `b`"),
+    );
+    fails(
+        &ohlc("price: PRICE, Volume: SIZE, volume: SIZE", "null"),
+        &unclear("volume", "`Volume`, `volume`"),
+    );
+    fails(&ohlc("volume: SIZE", "null"), &unclear("price", "`volume`"));
+    fails(
+        &ohlc("price: PRICE", "{volume: 'size'}"),
+        "RuntimeError: ts.ohlc(): the series has no column `size`, only `price`",
+    );
+    fails(
+        &ohlc("price: PRICE", "{agg: 'last'}"),
+        "SemanticError: ts.ohlc(): unknown option `agg` (options: price, volume, timezone, offset, label, closed, partial)",
+    );
+    gives("ts.ohlc(null, '1h')", "null");
+    gives(
+        &format!("ts.ohlc({}, null)", trades("price: PRICE")),
+        "null",
+    );
+    series(
+        "ts.ohlc(ts.create([], {price: []}), '1h')",
+        "[]",
+        r#"[["open",[]],["high",[]],["low",[]],["close",[]]]"#,
     );
 }
