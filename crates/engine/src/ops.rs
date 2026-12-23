@@ -4,6 +4,8 @@ use std::cmp::Ordering;
 
 use graphbuff_core::{Error, Result, Series, Temporal as T, Value, format_float, take_items};
 
+use crate::functions::arithmetic;
+
 /// Cypher `=`: `None` means the result is `null`.
 pub fn cypher_eq(a: &Value, b: &Value) -> Option<bool> {
     use Value::*;
@@ -202,7 +204,10 @@ pub fn add(a: Value, b: Value) -> Result<Value> {
             items.extend(take_items(y));
             Value::list(items)
         }
-        (a, b) => return Err(type_err("+", &a, &b)),
+        (a, b) => match arithmetic("+", &a, &b)? {
+            Some(series) => series,
+            None => return Err(type_err("+", &a, &b)),
+        },
     })
 }
 
@@ -263,7 +268,7 @@ pub fn arith(op: &str, a: Value, b: Value) -> Result<Value> {
                 _ => unreachable!("unknown arithmetic operator {op}"),
             }))
         }
-        _ => Err(type_err(op, &a, &b)),
+        _ => arithmetic(op, &a, &b)?.ok_or_else(|| type_err(op, &a, &b)),
     }
 }
 
@@ -329,7 +334,11 @@ mod tests {
         assert_eq!(cypher_eq(&a, &Value::Null), None);
         assert_eq!(cypher_cmp(&a, &a), None);
         assert_eq!(cypher_cmp(&a, &Value::Int(1)), None);
-        assert!(add(a.clone(), Value::Int(1)).is_err());
+        assert_eq!(
+            add(a.clone(), Value::Int(1)).unwrap(),
+            series("v", &[(1, 2.0), (2, f64::NAN)])
+        );
+        assert!(add(a.clone(), Value::from("x")).is_err());
 
         let sorted = [
             Value::map(Default::default()),

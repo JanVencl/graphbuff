@@ -420,15 +420,30 @@ RETURN p.owner, sector.name, sum(gain) AS gain ORDER BY p.owner, gain DESC
 ["Bob", "Technology", -40.0]
 ```
 
-**What was each portfolio worth, day by day?** `ts.toRows` gives a row per stock and day, and `ts.collect`
-makes a series of the sums:
+**What was each portfolio worth, day by day?** A series times a number is a series, and the aggregate
+`ts.sumAll` adds up those of all rows:
+
+```cypher
+MATCH (:Portfolio {owner: 'Ann'})-[h:HOLDS]->(s:Stock)
+RETURN ts.sumAll(ts.select(s.prices, 'close') * h.shares) AS value
+```
+```json
+{"$type": "series",
+ "times": ["2024-01-02T00:00Z", "2024-01-03T00:00Z", "2024-01-04T00:00Z", "2024-01-08T00:00Z", "2024-01-09T00:00Z"],
+ "columns": {"close": [3200.0, 3350.0, 3335.0, 3490.0, null]}}
+```
+
+The gap at the end is no mistake: only ACME has a price on 9 January, so there is no total. `ts.sumAll` does
+not leave out a stock unseen. The option `missing` chooses otherwise: `'previous'` counts the last price
+there is, `'drop'` leaves out the day, and `'skip'` adds up what is there
+([more](Cypher.md#combining-the-time-series-of-many-rows)).
+
+As with other aggregates, the rest of the row makes the groups:
 
 ```cypher
 MATCH (p:Portfolio)-[h:HOLDS]->(s:Stock)
-UNWIND ts.toRows(ts.slice(s.prices, null, date('2024-01-09'))) AS day
-WITH p, day.time AS time, sum(h.shares * day.close) AS value
-WITH p, ts.collect(time, value) AS worth
-RETURN p.owner, ts.values(worth), round(ts.last(ts.pctChange(worth, size(worth) - 1)).value * 100, 1) AS percent
+WITH p, ts.sumAll(ts.slice(ts.select(s.prices, 'close'), null, date('2024-01-09')) * h.shares) AS worth
+RETURN p.owner, ts.values(worth), round(ts.last(ts.pctChange(worth, size(worth) - 1)).close * 100, 1) AS percent
 ORDER BY p.owner
 ```
 ```json
@@ -436,12 +451,11 @@ ORDER BY p.owner
 ["Bob", [800.0, 840.0, 820.0, 760.0], -5.0]
 ```
 
-**How did each sector move on average?** `ts.merge` with `duplicates: 'avg'` makes one series of the changes
-of all its stocks:
+**How did each sector move on average?** `ts.avgAll` makes one series of the changes of all its stocks:
 
 ```cypher
 MATCH (sector:Sector)<-[:IN]-(s:Stock)
-WITH sector, ts.merge(collect(ts.pctChange(ts.select(s.prices, 'close'))), {duplicates: 'avg'}) AS moves
+WITH sector, ts.avgAll(ts.pctChange(ts.select(s.prices, 'close')), {missing: 'skip'}) AS moves
 RETURN sector.name, [x IN ts.values(moves) | round(x * 100, 2)] AS percent ORDER BY sector.name
 ```
 ```json
@@ -676,8 +690,6 @@ await driver.close()
 * **No index** looks into a series. `WHERE ts.last(s.prices).close > 100` reads every series that
   `MATCH` finds. If you search for such a value often, keep it as a property of its own as well
 * **Not in lists:** a property holds a series, but no list of them. Use a property or a node for each
-* **No arithmetic:** `s.prices * 2` is an error. Go through rows as for the
-  [portfolios](#series-in-a-graph)
 
 ## Size and speed
 
@@ -711,6 +723,13 @@ three lists (times, prices, volumes), and as the text of a JSON list of objects.
 | Add 100 points with `ts.append` | 0.07 (0.7 KB) | 0.14 (33 KB) |
 | Remove the oldest 100 with `ts.deleteRange` | 0.04 (60 B) | 0.34 (25 KB) |
 | Add 1 point with `SET` and `ts.merge` | 86 (4 MB) | 163 (4.1 MB) |
+
+| Compute with whole series in memory, in ms | 10,000 points | 100,000 points |
+|---|---:|---:|
+| `s.prices * 2.5`, one column | 0.01 | 0.2 |
+| One series plus another | 0.02 | 0.4 |
+| `ts.sumAll` of 100 series | 2.2 | 46 |
+| The same by way of `ts.toRows`, `sum` and `ts.collect` | 944 | |
 
 * **Reading and computing** is where series gain most, as nothing is parsed and no rows are made
 * **Writing a whole series** takes a little longer than lists in memory and hybrid storage, as it is checked

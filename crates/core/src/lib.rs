@@ -63,8 +63,8 @@ pub use persistent::{
     BulkLoader, DEFAULT_MAX_TRANSACTION_BYTES, PersistentGraph, PersistentOptions, sync_dir,
 };
 pub use series::{
-    Aggregate, Borders, Duplicates, Fill, Join, Overlap, Series, SeriesBuilder, SeriesPoint, Total,
-    Window,
+    Aggregate, Borders, Duplicates, Fill, Gather, Gathering, Join, Missing, Overlap, Series,
+    SeriesBuilder, SeriesPoint, Total, Window,
 };
 pub use sllpa::{LabelMemory, SllpaSettings, sllpa};
 pub use spatial::{Crs, Point};

@@ -3,9 +3,11 @@
 //! * `ts.create` and `ts.fromRows` make a series from Cypher values.
 //! * [`edit`]: the procedures `ts.append` and `ts.deleteRange`, which change stored series.
 //! * [`collect`]: the aggregate `ts.collect`.
+//! * [`arithmetic`]: operators such as `+`, and functions of single values such as `ts.abs`.
 //! * [`changes`]: changes between points and totals so far, such as `ts.diff`.
 //! * [`combine`]: the functions that make one series of several, `ts.merge` and `ts.join`.
 //! * [`gaps`]: the functions about gaps, such as `ts.fill`.
+//! * [`gather`]: the aggregates that make one series of many, such as `ts.sumAll`.
 //! * [`period`]: periods such as `'5m'`, and `ts.bucket`.
 //! * [`json`]: `ts.fromJson` and `ts.toJson`.
 //! * [`read`]: the functions that read a series, such as `ts.toRows` and `ts.at`.
@@ -23,11 +25,13 @@ use super::arity;
 use super::options::Options;
 use reader::Reader;
 
+mod arithmetic;
 mod changes;
 mod collect;
 mod combine;
 mod edit;
 mod gaps;
+mod gather;
 mod json;
 mod period;
 mod range;
@@ -37,8 +41,10 @@ mod resample;
 mod reshape;
 mod rolling;
 
+pub(crate) use arithmetic::{arithmetic, negated};
 pub(crate) use collect::Collector;
 pub(crate) use edit::{append, delete_range};
+pub(crate) use gather::{GatherKind, Gatherer};
 #[cfg(feature = "fuzzing")]
 pub(crate) use json::fuzz as fuzz_json;
 
@@ -90,6 +96,10 @@ pub(super) fn series_function(
         "ts.expanding" => rolling::expanding(args, interrupt).map(Some),
         "ts.merge" => combine::merge(args, interrupt).map(Some),
         "ts.join" => combine::join(args, interrupt).map(Some),
+        "ts.abs" => arithmetic::abs(args, interrupt).map(Some),
+        "ts.log" => arithmetic::log(args, interrupt).map(Some),
+        "ts.round" => arithmetic::round(args, interrupt).map(Some),
+        "ts.clip" => arithmetic::clip(args, interrupt).map(Some),
         "ts.diff" => changes::diff(args, interrupt).map(Some),
         "ts.pctchange" => changes::pct_change(args, interrupt).map(Some),
         "ts.logreturn" => changes::log_return(args, interrupt).map(Some),

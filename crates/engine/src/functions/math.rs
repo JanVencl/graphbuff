@@ -114,7 +114,7 @@ pub(super) fn next_random() -> f64 {
 
 /// Rounding modes of `round(x, precision, mode)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RoundMode {
+pub(super) enum RoundMode {
     Up,
     Down,
     Ceiling,
@@ -145,7 +145,7 @@ impl RoundMode {
 
 /// Rounds `x` to `precision` decimal places, on its shortest decimal form (so
 /// `round(2.675, 2)` is 2.68, as written, not 2.67 as the binary value would give).
-fn round_decimal(x: f64, precision: i64, mode: RoundMode) -> f64 {
+pub(super) fn round_decimal(x: f64, precision: i64, mode: RoundMode) -> f64 {
     if !x.is_finite() || x == 0.0 {
         return x;
     }

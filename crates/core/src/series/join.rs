@@ -57,7 +57,11 @@ impl Series {
 }
 
 /// The times of the join of `series`, in chunks.
-fn joined_times(series: &[&Series], how: Join, check: Check<'_>) -> Result<Vec<Arc<Vec<i64>>>> {
+pub(super) fn joined_times(
+    series: &[&Series],
+    how: Join,
+    check: Check<'_>,
+) -> Result<Vec<Arc<Vec<i64>>>> {
     let first = series[0];
     let mut same = true;
     if how != Join::Left {
@@ -93,7 +97,7 @@ fn equal(a: &[i64], b: &[i64]) -> bool {
 }
 
 /// Goes over a series along ascending times.
-struct Next<'a> {
+pub(super) struct Next<'a> {
     series: &'a Series,
     /// The first point that is not before the last time asked for: its chunk, and the place in
     /// it. After the last point, the number of chunks, and 0.
@@ -114,7 +118,7 @@ struct Place {
 }
 
 impl<'a> Next<'a> {
-    fn new(series: &'a Series) -> Next<'a> {
+    pub fn new(series: &'a Series) -> Next<'a> {
         Next {
             series,
             chunk: 0,
@@ -137,7 +141,7 @@ impl<'a> Next<'a> {
     }
 
     /// Adds the values at `times` to `columns`, one after the other.
-    fn columns(&mut self, times: &[i64], fill: Option<Fill>, columns: &mut Vec<Arc<Vec<f64>>>) {
+    pub fn columns(&mut self, times: &[i64], fill: Option<Fill>, columns: &mut Vec<Arc<Vec<f64>>>) {
         let (s, width) = (self.series, self.series.names.len());
         self.seek(times[0]);
         if self.starts_with(times) {

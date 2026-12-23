@@ -50,10 +50,11 @@ pub(crate) fn eval_unary(op: UnaryOp, v: Value) -> Result<Value> {
             Value::Null => Ok(Value::Null),
             Value::Int(i) => i.checked_neg().map(Value::Int).ok_or_else(|| Error::Runtime("integer overflow".into())),
             Value::Float(f) => Ok(Value::Float(-f)),
+            Value::Series(s) => crate::functions::negated(&s),
             o => Err(Error::Type(format!("cannot negate {}", o.type_name()))),
         },
         UnaryOp::Pos => match v {
-            Value::Null | Value::Int(_) | Value::Float(_) => Ok(v),
+            Value::Null | Value::Int(_) | Value::Float(_) | Value::Series(_) => Ok(v),
             o => Err(Error::Type(format!("unary '+' expects a number, got {}", o.type_name()))),
         },
     }

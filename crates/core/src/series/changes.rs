@@ -96,7 +96,7 @@ impl Series {
 
     /// The series with the values that `values` gives for each column and chunk. It is called
     /// for the chunks of a column in order, with a state that is new for each column.
-    fn map_columns<S: Default>(
+    pub(super) fn map_columns<S: Default>(
         &self,
         values: impl Fn(usize, usize, &mut S) -> Vec<f64>,
         check: Check<'_>,

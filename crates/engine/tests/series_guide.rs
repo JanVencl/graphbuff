@@ -130,11 +130,6 @@ fn claims() {
          RETURN size(ts.merge(years)), ts.first(ts.merge(years)).value"
     );
     assert_eq!(shown(&db, &years), "[4,1.0]");
-    for expression in [format!("{s} * 2"), format!("{s}.close")] {
-        assert!(
-            db.execute(&format!("RETURN {expression}")).is_err(),
-            "{expression}"
-        );
-    }
+    assert!(db.execute(&format!("RETURN {s}.close")).is_err());
     assert!(db.execute(&format!("CREATE (:N {{l: [{s}]}})")).is_err());
 }
