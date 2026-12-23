@@ -13,7 +13,7 @@ use graphbuff_core::{Duplicates, Error, Result, Series, Value};
 use super::super::arity;
 use super::super::options::Options;
 use super::read::{column, series_arg};
-use super::reader::{DUPLICATES, Reader, utc_nanos};
+use super::reader::{DUPLICATES, bounds, utc_nanos};
 
 pub(super) fn made(s: Series) -> Value {
     Value::Series(Arc::new(s))
@@ -38,23 +38,17 @@ pub(super) fn wrong_type(function: &str, what: &str, expected: &str, got: &Value
 pub(super) fn slice(args: &[Value]) -> Result<Value> {
     const NAME: &str = "ts.slice";
     arity(NAME, args, 2, 4)?;
-    let options = Options::new(NAME, &["unit"], args.get(3))?;
     let series = series_arg(NAME, &args[0])?;
-    let reader = Reader::for_times(NAME, &options, series.and_then(|s| s.zone()))?;
-    // Any time will do: one that no series can have is before or after all points.
-    let bound = |arg: Option<&Value>, name: &str| match arg {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => reader.instant(v, || name.to_string()).map(Some),
-    };
-    let (from, to) = (bound(Some(&args[1]), "from")?, bound(args.get(2), "to")?);
+    let arg = |i: usize| args.get(i).unwrap_or(&Value::Null);
+    let zone = || Ok(series.and_then(|s| s.zone()));
+    let (from, to) = bounds(NAME, [arg(1), arg(2), arg(3)], zone)?;
     let Some(s) = series else {
         return Ok(Value::Null);
     };
-    let start = from.map_or(0, |t| points_before(s, t));
-    let end = to.map_or(s.len(), |t| points_before(s, t));
-    Ok(match (start, end) {
-        (0, end) if end == s.len() => args[0].clone(),
-        (start, end) => made(s.slice(start..end)),
+    let range = s.range(from, to);
+    Ok(match range.len() == s.len() {
+        true => args[0].clone(),
+        false => made(s.slice(range)),
     })
 }
 

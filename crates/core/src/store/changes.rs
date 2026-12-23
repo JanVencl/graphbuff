@@ -1,6 +1,6 @@
 //! The entities changed by a store's commits.
 
-use crate::{NodeId, RelId};
+use crate::{Entity, NodeId, RelId};
 
 /// The entities changed by a store's commits ([`GraphStore::take_changes`]): node and
 /// relationship ids, possibly repeated, or `unknown`.
@@ -81,6 +81,13 @@ impl ChangeLog {
         if !self.changes.unknown {
             self.changes.rels.push(id.0);
             self.check();
+        }
+    }
+
+    pub fn entity(&mut self, entity: Entity) {
+        match entity {
+            Entity::Node(id) => self.node(id),
+            Entity::Relationship(id) => self.rel(id),
         }
     }
 

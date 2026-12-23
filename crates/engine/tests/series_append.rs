@@ -1,4 +1,5 @@
-//! Points added to stored series ([`GraphStore::append_series`]) in all storage modes.
+//! Points added to stored series ([`GraphStore::append_series`]) and removed from them
+//! ([`GraphStore::delete_series_range`]) in all storage modes.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -6,8 +7,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use graphbuff::{
-    BoxedStore, Entity, Error, GraphStore, HybridGraph, HybridOptions, MemoryGraph, NodeId,
-    PersistentGraph, PersistentOptions, RelId, Series, SeriesBuilder, SyncPolicy, Tz, Value,
+    Appended, BoxedStore, Entity, Error, GraphStore, HybridGraph, HybridOptions, MemoryGraph,
+    NodeId, PersistentGraph, PersistentOptions, RelId, Series, SeriesBuilder, SyncPolicy, Tz,
+    Value,
 };
 
 struct TempDir(PathBuf);
@@ -175,6 +177,41 @@ fn failures_change_nothing() {
     }
 }
 
+#[test]
+fn removes_a_range() {
+    let dir = TempDir::new("range");
+    for mut g in stores(&dir) {
+        let a = g.create_node(&[], BTreeMap::new()).unwrap();
+        let r = g.create_relationship(a, a, "R", BTreeMap::new()).unwrap();
+        for entity in [Entity::Node(a), Entity::Relationship(r)] {
+            let mut cut = |key: &str, from, to| g.delete_series_range(entity, key, from, to);
+            assert_eq!(cut("s", None, None).unwrap(), 0);
+            g.append_series(entity, "s", &series(&["x", "y"], 0..10, |t| t as f64))
+                .unwrap();
+            let before = g.snapshot().unwrap();
+            let mut cut = |from, to| g.delete_series_range(entity, "s", from, to).unwrap();
+            assert_eq!(cut(Some(3), Some(5)), 2);
+            assert_eq!((cut(Some(3), Some(5)), cut(Some(7), Some(2))), (0, 0));
+            assert_eq!((cut(None, Some(1)), cut(Some(9), None)), (1, 1));
+            let want = series(&["x", "y"], [1, 2, 5, 6, 7, 8], |t| t as f64);
+            assert_eq!(property(&*g, entity, "s"), Some(want.into()));
+            // The columns stay when all points go.
+            assert_eq!(g.delete_series_range(entity, "s", None, None).unwrap(), 6);
+            let none = series(&["x", "y"], [], |_| 0.0);
+            assert_eq!(property(&*g, entity, "s"), Some(none.into()));
+            let all = series(&["x", "y"], 0..10, |t| t as f64);
+            assert_eq!(property(&*before, entity, "s"), Some(all.into()));
+
+            set(&mut *g, entity, "i", Value::Int(1)).unwrap();
+            let e = g.delete_series_range(entity, "i", None, None).unwrap_err();
+            assert!(e.to_string().contains("is not a SERIES but INTEGER"), "{e}");
+        }
+        for gone in [Entity::Node(NodeId(77)), Entity::Relationship(RelId(77))] {
+            assert_eq!(g.delete_series_range(gone, "s", None, None).unwrap(), 0);
+        }
+    }
+}
+
 /// What listens to property writes hears of an append as it does of a SET.
 #[test]
 fn is_reported_as_a_change() {
@@ -194,6 +231,18 @@ fn is_reported_as_a_change() {
         let changes = g.take_changes();
         assert!(!changes.changes_structure());
         assert_eq!((changes.nodes, changes.rels), (vec![a.0], vec![r.0]));
+        // The same of a removal, if there was something to remove.
+        for (from, changed) in [(5, 0), (1, 1)] {
+            for entity in [Entity::Node(a), Entity::Relationship(r)] {
+                g.delete_series_range(entity, "s", Some(from), None)
+                    .unwrap();
+            }
+            let changes = g.take_changes();
+            assert_eq!(
+                (changes.nodes.len(), changes.rels.len()),
+                (changed, changed)
+            );
+        }
         assert!(g.property_keys().contains(&"s".to_string()));
     }
 }
@@ -220,6 +269,15 @@ fn hybrid_logs_the_new_points() {
             g.append_series(Entity::Node(a), "s", &new).unwrap();
             costs.push(g.wal_size() - before);
         }
+        let before = g.wal_size();
+        g.delete_series_range(Entity::Node(a), "s", Some(100), Some(points / 2))
+            .unwrap();
+        assert!(g.wal_size() - before < 80);
+        // Nothing to remove, nothing to log.
+        let before = g.wal_size();
+        g.delete_series_range(Entity::Node(a), "s", Some(100), Some(points / 2))
+            .unwrap();
+        assert_eq!(g.wal_size(), before);
     }
     // The values differ, and with them what they compress to.
     assert!(costs[0] < 150 && costs[2] < 150, "{costs:?}");
@@ -237,14 +295,22 @@ fn hybrid_log_cut_at_every_byte() {
         g.append_series(Entity::Node(n), "s", &series(&["x"], 0..5, |t| t as f64))
             .unwrap();
         let (mut at, mut values) = (vec![g.wal_size()], vec![g.node_property(n, "s").unwrap()]);
-        // One append, then a transaction of several.
+        // One append, a removal, then a transaction of several.
         g.append_series(Entity::Node(n), "s", &series(&["x"], 5..9, |t| t as f64))
+            .unwrap();
+        at.push(g.wal_size());
+        values.push(g.node_property(n, "s").unwrap());
+        g.delete_series_range(Entity::Node(n), "s", Some(1), Some(3))
             .unwrap();
         at.push(g.wal_size());
         values.push(g.node_property(n, "s").unwrap());
         g.begin().unwrap();
         for t in [20, 3] {
             g.append_series(Entity::Node(n), "s", &series(&["x"], [t], |_| -1.0))
+                .unwrap();
+            g.delete_series_range(Entity::Node(n), "s", None, Some(1))
+                .unwrap();
+            g.delete_series_range(Entity::Node(n), "s", Some(t + 1), None)
                 .unwrap();
         }
         g.commit().unwrap();
@@ -254,7 +320,7 @@ fn hybrid_log_cut_at_every_byte() {
     }
     let wal = dir.0.join("graph.wal");
     let whole = fs::read(&wal).unwrap();
-    for cut in sizes[0]..=sizes[2] {
+    for cut in sizes[0]..=sizes[3] {
         fs::write(&wal, &whole[..cut as usize]).unwrap();
         let g = dir.hybrid();
         let commits = sizes.iter().rposition(|&s| s <= cut).unwrap();
@@ -440,7 +506,36 @@ fn random(seed: u64, rounds: usize) {
             let key = KEYS[rng.below(3) as usize];
             let place = (e, key.to_string());
             match rng.below(100) {
-                0..70 => {
+                0..15 => {
+                    // Mostly a part, now and then all.
+                    let times: Vec<i64> = match model.get(&place) {
+                        Some(Plain::Series(_, all)) => all.keys().copied().collect(),
+                        _ => vec![0],
+                    };
+                    let mut end = || {
+                        let at = rng.below(times.len() as u64 + 1) as usize;
+                        let time = times.get(at).copied().unwrap_or(1 << 40);
+                        rng.chance(85).then_some(time)
+                    };
+                    let (from, to) = (end(), end());
+                    let ranges = from.zip(to).is_none_or(|(from, to)| from < to);
+                    let mut removed = Some(0);
+                    match model.get_mut(&place) {
+                        Some(Plain::Series(_, all)) => {
+                            let before = all.len();
+                            let (from, to) = (from.unwrap_or(i64::MIN), to.unwrap_or(i64::MAX));
+                            all.retain(|t, _| !ranges || *t < from || *t >= to);
+                            removed = Some(before - all.len());
+                        }
+                        Some(Plain::Int(_)) => removed = None,
+                        None => {}
+                    }
+                    for g in &mut stores {
+                        let done = g.delete_series_range(entity, key, from, to);
+                        assert_eq!(done.ok(), removed, "{from:?} {to:?}");
+                    }
+                }
+                15..70 => {
                     let last = match model.get(&place) {
                         Some(Plain::Series(_, all)) => all.last_key_value().map_or(0, |(t, _)| *t),
                         _ => 0,
@@ -468,9 +563,18 @@ fn random(seed: u64, rounds: usize) {
                         model.get(&place),
                         &Plain::of(&Value::Series(points.clone())),
                     );
+                    let mut want = Appended::default();
+                    for t in points.times() {
+                        match model.get(&place) {
+                            Some(Plain::Series(_, all)) if all.contains_key(&t) => {
+                                want.replaced += 1
+                            }
+                            _ => want.added += 1,
+                        }
+                    }
+                    let want = (live && new.is_some()).then_some(want);
                     for g in &mut stores {
-                        let done = g.append_series(entity, key, &points);
-                        assert_eq!(done.is_ok(), live && new.is_some(), "{done:?}");
+                        assert_eq!(g.append_series(entity, key, &points).ok(), want);
                     }
                     if let Some(new) = new.filter(|_| live) {
                         model.insert(place, new);

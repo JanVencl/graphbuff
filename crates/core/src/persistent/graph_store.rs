@@ -1,6 +1,7 @@
 //! The [`GraphStore`] implementations of [`PersistentGraph`] and [`PersistentSnapshot`].
 
 use super::*;
+use crate::Appended;
 use crate::series::append::part;
 
 /// The read methods of [`GraphStore`], shared by [`PersistentGraph`] and
@@ -304,18 +305,29 @@ impl GraphStore for PersistentGraph {
         Ok(())
     }
 
-    fn append_series(&mut self, entity: Entity, key: &str, points: &Arc<Series>) -> Result<()> {
-        match entity {
-            Entity::Node(id) => {
-                self.writer(|t| t.append_to_node(id, key, points))?;
-                self.changes.node(id);
-            }
-            Entity::Relationship(id) => {
-                self.writer(|t| t.append_to_rel(id, key, points))?;
-                self.changes.rel(id);
-            }
+    fn append_series(
+        &mut self,
+        entity: Entity,
+        key: &str,
+        points: &Arc<Series>,
+    ) -> Result<Appended> {
+        let done = self.writer(|t| t.append_to(entity, key, points))?;
+        self.changes.entity(entity);
+        Ok(done)
+    }
+
+    fn delete_series_range(
+        &mut self,
+        entity: Entity,
+        key: &str,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<usize> {
+        let removed = self.writer(|t| t.delete_from(entity, key, from, to))?;
+        if removed > 0 {
+            self.changes.entity(entity);
         }
-        Ok(())
+        Ok(removed)
     }
 
     fn add_label(&mut self, id: NodeId, label: &str) -> Result<bool> {

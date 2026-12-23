@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use crate::series::append::{appended, part};
+use crate::series::append::{appended, cut, part};
 use crate::{Error, NodeId, RelId, Result, Series, Value};
 
 mod changes;
@@ -58,6 +58,26 @@ impl Entity {
         match self {
             Entity::Node(id) => format!("property `{key}` of node {id}"),
             Entity::Relationship(id) => format!("property `{key}` of relationship {id}"),
+        }
+    }
+}
+
+/// What [`GraphStore::append_series`] did, in points.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Appended {
+    /// Points at times that the series did not have.
+    pub added: usize,
+    /// Points at times that it had already, also where they have only gaps.
+    pub replaced: usize,
+}
+
+impl Appended {
+    /// Of `points` points added to a series that then has `after` instead of `before`.
+    pub(crate) fn of(points: usize, before: usize, after: usize) -> Appended {
+        let added = after - before;
+        Appended {
+            added,
+            replaced: points - added,
         }
     }
 }
@@ -163,16 +183,54 @@ pub trait GraphStore {
     ///
     /// The result is that of setting the property to the longer series. Durable stores write
     /// less for it.
-    fn append_series(&mut self, entity: Entity, key: &str, points: &Arc<Series>) -> Result<()> {
+    fn append_series(
+        &mut self,
+        entity: Entity,
+        key: &str,
+        points: &Arc<Series>,
+    ) -> Result<Appended> {
         let old = match entity {
             Entity::Node(id) => self.node_property(id, key)?,
             Entity::Relationship(id) => self.relationship_property(id, key)?,
         };
-        let new = Value::Series(appended(old.as_ref(), points, || entity.property(key))?);
+        let new = appended(old.as_ref(), points, || entity.property(key))?;
+        let before = old.as_ref().map_or(0, Value::points);
+        let done = Appended::of(points.len(), before, new.len());
         match entity {
-            Entity::Node(id) => self.set_node_property(id, key, new),
-            Entity::Relationship(id) => self.set_relationship_property(id, key, new),
+            Entity::Node(id) => self.set_node_property(id, key, new.into())?,
+            Entity::Relationship(id) => self.set_relationship_property(id, key, new.into())?,
         }
+        Ok(done)
+    }
+
+    /// Removes the points from `from` (inclusive) up to `to` (exclusive) from the series in
+    /// property `key`, and returns how many these were; `None` leaves that side open. A series
+    /// without points, but with its columns and time zone, remains when all go. Does nothing if
+    /// the entity does not have the property, and fails if it holds something other than a
+    /// series.
+    ///
+    /// The result is that of setting the property to the shorter series. Durable stores write
+    /// less for it.
+    fn delete_series_range(
+        &mut self,
+        entity: Entity,
+        key: &str,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<usize> {
+        let old = match entity {
+            Entity::Node(id) => self.node_property(id, key)?,
+            Entity::Relationship(id) => self.relationship_property(id, key)?,
+        };
+        let new = old.map(|v| cut(&v, from, to, || entity.property(key)));
+        let Some((new, removed)) = new.transpose()?.flatten() else {
+            return Ok(0);
+        };
+        match entity {
+            Entity::Node(id) => self.set_node_property(id, key, new.into())?,
+            Entity::Relationship(id) => self.set_relationship_property(id, key, new.into())?,
+        }
+        Ok(removed)
     }
 
     /// Returns `true` if the label was newly added.
@@ -538,8 +596,22 @@ impl<T: GraphStore + ?Sized> GraphStore for Box<T> {
     ) -> Result<Option<Arc<Series>>> {
         (**self).series_range(entity, key, from, to)
     }
-    fn append_series(&mut self, entity: Entity, key: &str, points: &Arc<Series>) -> Result<()> {
+    fn append_series(
+        &mut self,
+        entity: Entity,
+        key: &str,
+        points: &Arc<Series>,
+    ) -> Result<Appended> {
         (**self).append_series(entity, key, points)
+    }
+    fn delete_series_range(
+        &mut self,
+        entity: Entity,
+        key: &str,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<usize> {
+        (**self).delete_series_range(entity, key, from, to)
     }
     fn add_label(&mut self, id: NodeId, label: &str) -> Result<bool> {
         (**self).add_label(id, label)

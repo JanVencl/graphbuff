@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use graphbuff_core::interrupt::Check;
 use graphbuff_core::temporal::{NANOS_PER_DAY, Temporal};
-use graphbuff_core::{Duplicates, Error, Result, SeriesBuilder, Tz, Value};
+use graphbuff_core::{Duplicates, Entity, Error, GraphStore, Result, SeriesBuilder, Tz, Value};
 
 use super::super::options::Options;
 
@@ -179,6 +179,49 @@ impl Reader {
             e => e,
         }
     }
+}
+
+/// Reads the arguments `from`, `to` and `options` of `function`, which take part of a series:
+/// the times from `from` (inclusive) up to `to` (exclusive); null leaves a side open. Any time
+/// will do: one that no series can have is before or after all points.
+///
+/// `zone` gives the time zone of the series, for dates and local times.
+pub(super) fn bounds(
+    function: &'static str,
+    [from, to, options]: [&Value; 3],
+    zone: impl FnOnce() -> Result<Option<Tz>>,
+) -> Result<(Option<i64>, Option<i64>)> {
+    /// No time is in it.
+    const NONE: (Option<i64>, Option<i64>) = (Some(i64::MAX), Some(i64::MIN));
+    let options = Options::new(function, &["unit"], Some(options))?;
+    let is_local = |v: &Value| {
+        matches!(
+            v,
+            Value::Temporal(Temporal::Date(_) | Temporal::LocalDateTime { .. })
+        )
+    };
+    let zone = match is_local(from) || is_local(to) {
+        true => zone()?,
+        false => None,
+    };
+    let reader = Reader::for_times(function, &options, zone)?;
+    let bound = |v: &Value, name: &str| match v {
+        Value::Null => Ok(None),
+        v => reader.instant(v, || name.to_string()).map(Some),
+    };
+    let (from, to) = (bound(from, "from")?, bound(to, "to")?);
+    let (least, most) = (i128::from(i64::MIN), i128::from(i64::MAX));
+    if from.is_some_and(|t| t > most) || to.is_some_and(|t| t <= least) {
+        return Ok(NONE);
+    }
+    let within = |t: Option<i128>| t.and_then(|t| i64::try_from(t).ok());
+    Ok((within(from), within(to)))
+}
+
+/// The time zone of the series in property `key` of `entity`, for which no points are read.
+pub(super) fn stored_zone(store: &dyn GraphStore, entity: Entity, key: &str) -> Result<Option<Tz>> {
+    let none = store.series_range(entity, key, Some(i64::MAX), Some(i64::MIN))?;
+    Ok(none.and_then(|s| s.zone()))
 }
 
 fn epoch_nanos(days: i64, nanos: i64) -> i128 {

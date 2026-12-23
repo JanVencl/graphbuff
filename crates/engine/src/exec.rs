@@ -11,11 +11,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use graphbuff_core::clock::Instant;
 
 use graphbuff_core::{
-    ConstraintDef, ConstraintKind, Direction, Error, IndexDef, IndexEntity, NodeId, Path, RelId, Result, Value,
+    ConstraintDef, ConstraintKind, Direction, Entity, Error, IndexDef, IndexEntity, NodeId, Path,
+    RelId, Result, Value,
 };
 use graphbuff_cypher::ast::{
-    Clause, Expr, IndexTarget, IndexType, NodePattern, PatternPart, Projection, ProjectionItem, Query, QueryMode,
-    RelDirection, RemoveItem, SetItem, SingleQuery, SortItem,
+    Clause, Expr, IndexTarget, IndexType, NodePattern, PatternPart, Projection, ProjectionItem,
+    Query, QueryMode, RelDirection, RemoveItem, SetItem, SingleQuery, SortItem,
 };
 
 use crate::aggregate::{Accumulator, AggSpec, extract_aggregates};
@@ -23,6 +24,7 @@ use crate::compiled::{Compiled, Layout};
 use crate::context::{Env, Executor, Frame, Row, Scope};
 use crate::ops::{cypher_eq, order_cmp};
 use crate::plan::{Item, Operator, PartPlan, QueryPlan};
+use crate::procedures::SeriesChange;
 
 /// Raw result of a query before entities are materialized for the caller.
 pub(crate) struct RawResult {
@@ -341,11 +343,12 @@ impl Executor<'_> {
                 embedder: self.embedder.as_ref(),
                 writes: Some(Default::default()),
             };
-            let out = procedure.call(&ctx, &values)?;
+            let mut out = procedure.call(&ctx, &values)?;
             let writes = ctx.writes.expect("set above").into_inner();
             for w in writes {
                 match w {
                     W::Property { target, key, value } => self.set_property(&target, &key, value)?,
+                    W::Series { entity, key, change } => out.push(self.change_series(entity, &key, change)?),
                     W::Label { node, label, add: true } => {
                         if self.store_mut()?.add_label(node, &label)? {
                             self.stats.labels_added += 1;
@@ -1123,6 +1126,39 @@ impl Executor<'_> {
         }
         self.stats.properties_set += 1;
         Ok(())
+    }
+
+    /// Changes the series in a property and gives the row that says what changed. Counts as a
+    /// property set, but for a removal of no points.
+    fn change_series(
+        &mut self,
+        entity: Entity,
+        key: &str,
+        change: SeriesChange,
+    ) -> Result<Vec<Value>> {
+        self.check_not_deleted(&match entity {
+            Entity::Node(id) => Value::Node(id),
+            Entity::Relationship(id) => Value::Rel(id),
+        })?;
+        let store = self.store_mut()?;
+        let (row, changed) = match change {
+            SeriesChange::Append(points) => {
+                let done = store.append_series(entity, key, &points)?;
+                (vec![done.added, done.replaced], true)
+            }
+            SeriesChange::DeleteRange(from, to) => {
+                let removed = store.delete_series_range(entity, key, from, to)?;
+                (vec![removed], removed > 0)
+            }
+        };
+        if changed {
+            match entity {
+                Entity::Node(id) => self.touch(id),
+                Entity::Relationship(id) => self.touch_rel(id),
+            }
+            self.stats.properties_set += 1;
+        }
+        Ok(row.into_iter().map(|n| Value::Int(n as i64)).collect())
     }
 
     fn property_map(&self, v: Value) -> Result<BTreeMap<String, Value>> {

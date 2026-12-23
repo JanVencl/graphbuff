@@ -86,41 +86,54 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock, TryLockError};
 use std::thread::ThreadId;
 
+pub use accel::{KernelMode, KernelStats, kernel_stats};
 pub use csv::{CsvUrls, UrlOpener};
-pub use import::{IdType, ImportFiles, ImportOptions, ImportSummary, import_csv, parse_index};
+pub use dbms::{
+    DEFAULT_DATABASE, DatabaseInfo, DatabaseManager, SYSTEM_DATABASE, Session, StorageKind,
+};
 pub use demo::{DEMOS, DemoSummary, demo_script, load_demo};
-pub use dbms::{DEFAULT_DATABASE, SYSTEM_DATABASE, DatabaseInfo, DatabaseManager, Session, StorageKind};
-pub use graphbuff_core::{
-    Aggregate, BackupInfo, Borders, BoxedStore, BulkLoader, CheckReport, CommunityWeights, Crs, Csr, CsrAdjacency, DEFAULT_MAX_TRANSACTION_BYTES, Direction, Duplicates, Entity, Error, Fill, GraphStore, HybridGraph, HybridOptions, IndexDef, IndexEntity, IndexKind, Join, MemoryGraph,
-    NodeId, Overlap, Path, PersistentGraph, PersistentOptions, Point, RelId, RelWeights, Result, Scan, Series, SeriesBuilder, SeriesPoint, Snapshot, StorageMode,
-    SyncPolicy, Temporal, Total, UndirectedGraph, Value, ValueRange, Window, open_store, temporal, tz, tz::Tz,
+pub use embed::{
+    Chunk, ChunkOptions, EmbedOptions, EmbedStats, EmbedTask, Embedder, HashEmbedder, ModelInfo,
+    TokenSpans, chunk_spans,
 };
-pub use graphbuff_core::kernels::{
-    self, Aggregates, Bits, CmpOp, Column, CpuKernels, ExpandBatch, Hop, KMeansMetric, Kernels, Mask, Num, color_classes,
-    label_mask,
-};
-pub use graphbuff_core::leiden::{self, LeidenSettings, Refinement};
-pub use graphbuff_core::louvain::{self, Levels, LocalMoving, LouvainSettings, dense_communities, move_classes};
-pub use graphbuff_core::sllpa::{self, LabelMemory, SllpaSettings};
-pub use graphbuff_core::maintenance::BACKUP_MARKER;
+pub use graphbuff_core::Changes;
 pub use graphbuff_core::accounting;
 pub use graphbuff_core::interrupt as checks;
+pub use graphbuff_core::kernels::{
+    self, Aggregates, Bits, CmpOp, Column, CpuKernels, ExpandBatch, Hop, KMeansMetric, Kernels,
+    Mask, Num, color_classes, label_mask,
+};
+pub use graphbuff_core::leiden::{self, LeidenSettings, Refinement};
+pub use graphbuff_core::louvain::{
+    self, Levels, LocalMoving, LouvainSettings, dense_communities, move_classes,
+};
+pub use graphbuff_core::maintenance::BACKUP_MARKER;
 pub use graphbuff_core::period;
+pub use graphbuff_core::sllpa::{self, LabelMemory, SllpaSettings};
+pub use graphbuff_core::{
+    Aggregate, Appended, BackupInfo, Borders, BoxedStore, BulkLoader, CheckReport,
+    CommunityWeights, Crs, Csr, CsrAdjacency, DEFAULT_MAX_TRANSACTION_BYTES, Direction, Duplicates,
+    Entity, Error, Fill, GraphStore, HybridGraph, HybridOptions, IndexDef, IndexEntity, IndexKind,
+    Join, MemoryGraph, NodeId, Overlap, Path, PersistentGraph, PersistentOptions, Point, RelId,
+    RelWeights, Result, Scan, Series, SeriesBuilder, SeriesPoint, Snapshot, StorageMode,
+    SyncPolicy, Temporal, Total, UndirectedGraph, Value, ValueRange, Window, open_store, temporal,
+    tz, tz::Tz,
+};
 pub use graphbuff_cypher as cypher;
 pub use graphbuff_cypher::ast::{ExistingDatabase, QueryMode};
-pub use procedures::{
-    Procedure, ProcedureContext, ProcedureFn, ProcedureMode, ProcedureParam, ProcedureRows, ProcedureSignature, ProcedureType,
-    Procedures,
-};
-pub use transaction::Transaction;
-pub use plan_cache::PreparedStatement;
-pub use locks::{LockHolder, LockStatus, LockWaiter};
-pub use graphbuff_core::Changes;
-pub use schema::{EntitySchema, GraphSchema, NodeTypeSchema, Pattern, PropertySchema, property_type};
-pub use embed::{Chunk, ChunkOptions, EmbedOptions, EmbedStats, EmbedTask, Embedder, HashEmbedder, ModelInfo, TokenSpans, chunk_spans};
-pub use accel::{KernelMode, KernelStats, kernel_stats};
 #[cfg(feature = "gpu")]
 pub use graphbuff_gpu::WgpuKernels;
+pub use import::{IdType, ImportFiles, ImportOptions, ImportSummary, import_csv, parse_index};
+pub use locks::{LockHolder, LockStatus, LockWaiter};
+pub use plan_cache::PreparedStatement;
+pub use procedures::{
+    Procedure, ProcedureContext, ProcedureFn, ProcedureMode, ProcedureParam, ProcedureRows,
+    ProcedureSignature, ProcedureType, Procedures,
+};
+pub use schema::{
+    EntitySchema, GraphSchema, NodeTypeSchema, Pattern, PropertySchema, property_type,
+};
+pub use transaction::Transaction;
 
 /// The GPU kernel backend ([`WgpuKernels`] on the highest-performance adapter), for
 /// [`Database::set_kernels`] or [`DatabaseManager::set_kernels`]. `Unsupported` when no

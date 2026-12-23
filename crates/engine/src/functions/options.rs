@@ -76,6 +76,12 @@ impl<'a> Options<'a> {
         self.given?.get(key).filter(|v| !v.is_null())
     }
 
+    /// The first option that is given and not null.
+    pub fn first_given(&self) -> Option<&'a str> {
+        let mut given = self.given?.iter().filter(|(_, v)| !v.is_null());
+        given.next().map(|(name, _)| name.as_str())
+    }
+
     /// Option `key`, a string.
     pub fn string(&self, key: &str) -> Result<Option<&'a str>> {
         match self.get(key) {

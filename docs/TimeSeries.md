@@ -32,8 +32,8 @@ function and option is in the [reference](Cypher.md#creating-time-series).
 Both can be used together: keep trades as nodes, and make a series of them with
 [`ts.collect`](#from-rows-and-nodes) for the computing.
 
-A series is read and written as one value. That makes it small and fast to compute with, but adding a
-point writes the whole series anew. How much that is, is under [Size and speed](#size-and-speed).
+A series is one value for `SET` and `RETURN`. To add points to a stored one, use
+[`ts.append`](#adding-and-correcting-points), which does not write the whole series.
 
 ## First steps
 
@@ -202,26 +202,42 @@ under [Reading time series](Cypher.md#reading-time-series) and
 
 ## Adding and correcting points
 
-[`ts.merge`](Cypher.md#combining-time-series) puts series together. With new points in a series of
-their own, it adds them:
+`ts.append` adds a point to the series in a property:
 
 ```cypher
 MATCH (s:Stock {symbol: 'ACME'})
-SET s.prices = ts.merge([s.prices, ts.create([date('2024-01-09')], {close: [108], volume: [350]})])
-RETURN size(s.prices), ts.last(s.prices).close
+CALL ts.append(s, 'prices', {time: date('2024-01-09'), close: 108, volume: 350}) YIELD added, replaced
+RETURN added, replaced, size(s.prices), ts.last(s.prices).close
 ```
 ```json
-[5, 108.0]
+[1, 0, 5, 108.0]
 ```
 
-* **The same time again** replaces the value, as the last series in the list wins. So this also corrects
-  points, and running it twice does no harm
-* **Gaps** in the new series leave the values that are there
-* **A first point** works too: a property that does not exist is null, and `ts.merge` leaves nulls out
-* **Several points at once** cost no more than one, as the whole series is written either way. Collect
-  points in the client, and add them once a minute rather than one by one
+* **The same time again** replaces the value. So this also corrects points, and running it twice does no
+  harm
+* **Gaps** in the new points leave the values that are there
+* **A first point** works too: the series is made if there is none
+* **Several points at once** are a list of rows, lists by column (`{time: [...], close: [...]}`) or a
+  series. They cost little more than one point
 
-To remove old points, store a part: `SET s.prices = ts.slice(s.prices, $from)`.
+`ts.deleteRange` removes the points from a time on and before another. Here a point lands on a Sunday by
+mistake, and is taken out again:
+
+```cypher
+MATCH (s:Stock {symbol: 'ACME'})
+CALL ts.append(s, 'prices', {time: date('2024-01-07'), close: 1}) YIELD added
+CALL ts.deleteRange(s, 'prices', date('2024-01-07'), date('2024-01-08')) YIELD removed
+RETURN added, removed, size(s.prices)
+```
+```json
+[1, 1, 5]
+```
+
+Null leaves a side open: `ts.deleteRange(s, 'prices', null, $from)` drops old points.
+
+More under [Changing stored time series](Cypher.md#changing-stored-time-series). For changes that these
+do not make, `SET` the property to a new series, such as `ts.filter(s.prices, 'volume', '>', 0)`. That
+writes all of it.
 
 ## Computing
 
@@ -654,8 +670,8 @@ await driver.close()
 * **Numbers only.** Values are 64-bit floats or gaps. Integers beyond 2^53 lose digits. Texts, booleans and
   lists do not fit in a series
 * **Times** are from 1677-09-21 to 2262-04-11, to the nanosecond, and each comes once
-* **One value.** A point cannot be changed alone: adding one writes the series anew. Changes to one node
-  wait for each other, so many clients that add to one series are slow
+* **One writer at a time.** Transactions that change the graph wait for each other. Clients with many points
+  should add them in batches
 * **No index** looks into a series. `WHERE ts.last(s.prices).close > 100` reads every series that
   `MATCH` finds. If you search for such a value often, keep it as a property of its own as well
 * **Not in lists:** a property holds a series, but no list of them. Use a property or a node for each
@@ -681,19 +697,25 @@ three lists (times, prices, volumes), and as the text of a JSON list of objects.
 
 | Add one point, in ms (bytes of log) | Series | Lists | JSON, at the end of the text |
 |---|---:|---:|---:|
-| 1,000 points, hybrid | 0.06 (4 KB) | 0.08 (27 KB) | 0.12 (39 KB) |
-| 1,000 points, persistent | 0.28 (8 KB) | 0.5 (33 KB) | 0.13 (17 KB) |
-| 100,000 points, hybrid | 8 (0.4 MB) | 12 (2.7 MB) | 12 (3.9 MB) |
-| 100,000 points, persistent | 16 (0.4 MB) | 83 (1.9 MB) | 21 (17 KB) |
-| 1,000,000 points, hybrid | 86 (4 MB) | 223 (27 MB) | 156 (39 MB) |
-| 1,000,000 points, persistent | 158 (4.1 MB) | 971 (19 MB) | 345 (17 KB) |
+| 1,000 points, hybrid | 0.02 (120 B) | 0.09 (27 KB) | 0.14 (39 KB) |
+| 1,000 points, persistent | 0.17 (8 KB) | 0.5 (33 KB) | 0.13 (17 KB) |
+| 100,000 points, hybrid | 0.02 (120 B) | 13 (2.7 MB) | 15 (3.9 MB) |
+| 100,000 points, persistent | 0.12 (17 KB) | 83 (1.9 MB) | 15 (17 KB) |
+| 1,000,000 points, hybrid | 0.05 (120 B) | 204 (27 MB) | 215 (39 MB) |
+| 1,000,000 points, persistent | 0.26 (17 KB) | 1050 (19 MB) | 242 (17 KB) |
+
+| Change a series with 1,000,000 points, in ms (bytes of log) | Hybrid | Persistent |
+|---|---:|---:|
+| Add 1 point with `ts.append` | 0.05 (120 B) | 0.26 (17 KB) |
+| Add 100 points with `ts.append` | 0.07 (0.7 KB) | 0.14 (33 KB) |
+| Remove the oldest 100 with `ts.deleteRange` | 0.04 (60 B) | 0.34 (25 KB) |
+| Add 1 point with `SET` and `ts.merge` | 86 (4 MB) | 163 (4.1 MB) |
 
 * **Reading and computing** is where series gain most, as nothing is parsed and no rows are made
 * **Writing a whole series** takes a little longer than lists in memory and hybrid storage, as it is checked
-  and compressed. In memory, adding a point is fast at any length (0.02 ms at 100,000 points)
-* **Adding a point** to a stored series writes all of it to the log, so the time grows with its length.
-  100 points at once cost the same as one. For a long history that grows all the time, keep a node per
-  year or month, and put them together with `ts.merge(collect(y.prices))` when reading
+  and compressed
+* **Adding a point** with `ts.append` costs the same at any length, so a long history can stay in one
+  series. `SET` writes all of a stored series to the log
 * **Persistent storage** reads the whole series from its pages even for a few points: 5 ms for 100,000
   points, and 39 ms for a million. Other properties of the node are read without it. In memory and hybrid storage it is there already
 * **JSON text** in persistent storage logs little when points are added at its end, as only the changed

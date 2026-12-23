@@ -32,7 +32,7 @@ record page, or 512 label-index keys, at a time), so scanning a huge label never
 in memory, and a match that stops early reads only what it needs.
 
 Long time series have files and methods of their own: the persistent store keeps them outside the
-other properties, in `series.db`, and `append_series` and `series_range` add points or read a part
+other properties, in `series.db`, and `append_series`, `delete_series_range` and `series_range` add, remove or read points
 without the rest. See [Storage modes](Storage.md#time-series).
 
 ## In-memory storage (`MemoryGraph`)

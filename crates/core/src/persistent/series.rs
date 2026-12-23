@@ -10,6 +10,8 @@
 //! * Late points change the pages that they fall into. A closed page that overflows is split
 //!   into two halves.
 //! * A range of times is read from the pages that overlap it.
+//! * Removing a range frees the pages wholly inside it. What the two at its ends keep is put
+//!   together.
 //!
 //! ## Page layout
 //!
@@ -24,9 +26,10 @@ use std::ops::Range;
 
 use super::*;
 use crate::interrupt;
-use crate::series::append::appended;
+use crate::series::append::{appended, cut};
 use crate::series::merge::Points;
 use crate::series::{CHUNK_POINTS, Chunk};
+use crate::store::Appended;
 use crate::tz::Tz;
 use crate::{Entity, Series};
 
@@ -60,6 +63,14 @@ impl Stored {
         match self {
             Stored::Value(v) => Some(v),
             Stored::Long(_) => None,
+        }
+    }
+
+    /// The number of points, if it is a series.
+    fn points(&self) -> usize {
+        match self {
+            Stored::Value(v) => v.points(),
+            Stored::Long(s) => s.points as usize,
         }
     }
 
@@ -427,7 +438,8 @@ impl<P: PageRead> Rd<'_, P> {
                     pages.extend(wanted);
                 }
                 Closed::Tree(root) => {
-                    let start = from.map_or(Vec::new(), |from| time_key(from).to_vec());
+                    // Leaves before the first point can be empty, and are passed over.
+                    let start = time_key(from.map_or(s.first, |from| from.max(s.first))).to_vec();
                     let mut cursor = btree::Cursor::range(*root, start, None);
                     while !cursor.done() && pages.last().is_none_or(before_end) {
                         interrupt::check()?;
@@ -471,11 +483,26 @@ impl<P: PageRead> Rd<'_, P> {
 
     fn series_page(&mut self, at: PageRef, columns: usize) -> Result<Unpacked> {
         let page = at.page;
+        let (header, bytes) = self.page_contents(page)?;
+        let chunks = unpack(page, &header, &bytes, columns)?;
+        let times = (
+            chunks[0].0.first_time(),
+            chunks[chunks.len() - 1].0.last_time(),
+        );
+        if times != (at.first, at.last) {
+            return Err(corrupt(format!(
+                "series page {page} holds other points than its entry says"
+            )));
+        }
+        Ok(Unpacked { bytes, chunks })
+    }
+
+    /// The header of a page and its chunks, as they are but for the checksum, which is right.
+    fn page_contents(&mut self, page: u64) -> Result<([u8; HEADER], Vec<u8>)> {
         if page >= self.m.series.next {
             return Err(corrupt(format!("series page {page} is out of range")));
         }
-        let (header, bytes) = self
-            .p
+        self.p
             .read(PageKey { file: SERIES, page }, |b| {
                 let end = HEADER + usize::from(u16::from_le_bytes([b[4], b[5]]));
                 (end <= PAGE_SIZE && crc32(&b[4..end]) == get32(b, 0)).then(|| {
@@ -489,18 +516,7 @@ impl<P: PageRead> Rd<'_, P> {
                 corrupt(format!(
                     "series page {page} is missing or damaged: its checksum is wrong"
                 ))
-            })?;
-        let chunks = unpack(page, &header, &bytes, columns)?;
-        let times = (
-            chunks[0].0.first_time(),
-            chunks[chunks.len() - 1].0.last_time(),
-        );
-        if times != (at.first, at.last) {
-            return Err(corrupt(format!(
-                "series page {page} holds other points than its entry says"
-            )));
-        }
-        Ok(Unpacked { bytes, chunks })
+            })
     }
 
     /// The number of points in a page of `s`, all of which is decoded (for the consistency
@@ -675,6 +691,146 @@ impl Tx<'_> {
             .try_for_each(|page| self.add_closed(&mut s.closed, page))
     }
 
+    /// What a property that holds `old` holds without the points from `from` (inclusive) up to
+    /// `to` (exclusive), and how many these are; `None` if there are none (see
+    /// [`GraphStore::delete_series_range`]).
+    fn delete_range(
+        &mut self,
+        old: &Stored,
+        from: Option<i64>,
+        to: Option<i64>,
+        what: impl Fn() -> String,
+    ) -> Result<Option<(Stored, usize)>> {
+        let s = match old {
+            Stored::Value(v) => {
+                let new = cut(v, from, to, what)?;
+                return Ok(new.map(|(s, removed)| (Stored::Value(Value::from(s)), removed)));
+            }
+            Stored::Long(s) => s,
+        };
+        if from.zip(to).is_some_and(|(from, to)| from >= to) {
+            return Ok(None);
+        }
+        let pages = self.rd().series_pages(s, from, to)?;
+        let (Some(&start), Some(&end)) = (pages.first(), pages.last()) else {
+            return Ok(None);
+        };
+
+        // What the pages at the ends keep. Those between go whole.
+        let mut points = 0;
+        for page in pages.iter().skip(1).rev().skip(1) {
+            interrupt::check()?;
+            points += get32(&self.rd().page_contents(page.page)?.0, 8) as usize;
+        }
+        let first = self.page_points(s, start)?;
+        points += first.len();
+        let mut last = first.clone();
+        if end != start {
+            last = self.page_points(s, end)?;
+            points += last.len();
+        }
+        let before = from.map_or(0, |from| first.range(Some(from), None).start);
+        let after = to.map_or(last.len(), |to| last.range(Some(to), None).start);
+        let (before, after) = (first.slice(0..before), last.slice(after..last.len()));
+        let removed = points - before.len() - after.len();
+        if removed == 0 {
+            return Ok(None);
+        }
+        if removed as u64 == s.points {
+            self.free_series([old])?;
+            let none = Series::from_chunks(s.names.clone(), s.zone, Vec::new());
+            return Ok(Some((Stored::Value(Value::from(none)), removed)));
+        }
+        let kept = before
+            .chunks()
+            .iter()
+            .chain(after.chunks())
+            .cloned()
+            .collect();
+        let kept = Series::from_chunks(s.names.clone(), None, kept);
+        let contents = match kept.is_empty() {
+            true => Vec::new(),
+            false => pack(Packed::default(), &kept)?,
+        };
+
+        let mut s = s.clone();
+        for page in pages.iter().filter(|p| **p != s.tail) {
+            interrupt::check()?;
+            self.remove_closed(&mut s.closed, *page)?;
+        }
+        let mut old_pages = pages.iter().map(|p| p.page);
+        let mut refs = Vec::with_capacity(contents.len());
+        for contents in &contents {
+            let page = match old_pages.next() {
+                Some(page) => page,
+                None => self.alloc_series_page()?,
+            };
+            contents.write(self.p.write(PageKey { file: SERIES, page })?);
+            refs.push(contents.at(page));
+        }
+        for page in old_pages {
+            interrupt::check()?;
+            btree::release_in(SERIES, self.p, &mut self.m.series, page)?;
+        }
+        if end == s.tail {
+            s.tail = match refs.pop() {
+                Some(page) => page,
+                None => self.take_last(&mut s.closed)?,
+            };
+        }
+        for page in refs {
+            self.add_closed(&mut s.closed, page)?;
+        }
+        self.shorten_list(&mut s)?;
+        let points = s.points.checked_sub(removed as u64);
+        s.points = points.ok_or_else(|| corrupt("a series has more points than it counts"))?;
+        Ok(Some((Stored::Long(s), removed)))
+    }
+
+    /// The points of a page of `s`.
+    fn page_points(&mut self, s: &LongSeries, page: PageRef) -> Result<Series> {
+        let chunks = self.rd().series_page(page, s.names.len())?.chunks;
+        let chunks = chunks.into_iter().map(|(c, _)| c).collect();
+        Ok(Series::from_chunks(s.names.clone(), None, chunks))
+    }
+
+    /// Takes the last page out of `closed`.
+    fn take_last(&mut self, closed: &mut Closed) -> Result<PageRef> {
+        let last = match closed {
+            Closed::Listed(pages) => pages.pop(),
+            Closed::Tree(root) => match btree::last(&mut *self.p, *root)? {
+                Some(key) => {
+                    btree::remove(self.p, *root, &key)?;
+                    Some(PageRef::of_key(&key)?)
+                }
+                None => None,
+            },
+        };
+        last.ok_or_else(|| corrupt("a series has fewer pages than it needs for its points"))
+    }
+
+    /// Sets the first time of `s` anew after points were removed, and replaces a tree by a
+    /// list if that is long enough now.
+    fn shorten_list(&mut self, s: &mut LongSeries) -> Result<()> {
+        let mut pages = Vec::new();
+        match &s.closed {
+            Closed::Listed(listed) => pages.extend(listed.first().copied().map(Ok)),
+            Closed::Tree(root) => {
+                let mut cursor = btree::Cursor::range(*root, time_key(s.first).to_vec(), None);
+                cursor.next_batch(self.p, LISTED + 1, |key| pages.push(PageRef::of_key(key)))?;
+            }
+        }
+        let pages = pages.into_iter().collect::<Result<Vec<_>>>()?;
+        s.first = pages.first().map_or(s.tail.first, |p| p.first);
+        if let Closed::Tree(root) = s.closed
+            && pages.len() <= LISTED
+        {
+            btree::destroy(self.p, &mut self.m.index_pages, root)?;
+            s.closed = Closed::Listed(pages);
+        }
+        Ok(())
+    }
+
     fn add_closed(&mut self, closed: &mut Closed, page: PageRef) -> Result<()> {
         match closed {
             Closed::Listed(pages) => {
@@ -734,44 +890,78 @@ impl Tx<'_> {
         })
     }
 
-    pub(super) fn append_to_node(
+    /// [`GraphStore::append_series`].
+    pub(super) fn append_to(
         &mut self,
-        id: NodeId,
+        entity: Entity,
         key: &str,
         points: &Arc<Series>,
-    ) -> Result<()> {
-        let Some(mut rec) = self.rd().node(id)? else {
-            return Err(missing_node(id));
-        };
+    ) -> Result<Appended> {
         let k = self.m.keys.intern(key);
-        let old = self.rd().node_data(&rec)?;
-        let added =
-            self.append_series(old.props.get(&k), points, || Entity::Node(id).property(key))?;
-        let mut new = old.clone();
-        new.props.insert(k, added);
-        if new != old {
-            self.update_node(id.0, &mut rec, &old, new)?;
-        }
-        Ok(())
+        self.change_property(entity, k, |t, old| {
+            let new = t.append_series(old, points, || entity.property(key))?;
+            let done = Appended::of(points.len(), old.map_or(0, Stored::points), new.points());
+            Ok((Some(new), done))
+        })
     }
 
-    pub(super) fn append_to_rel(
+    /// [`GraphStore::delete_series_range`].
+    pub(super) fn delete_from(
         &mut self,
-        id: RelId,
+        entity: Entity,
         key: &str,
-        points: &Arc<Series>,
-    ) -> Result<()> {
-        let Some(rec) = self.rd().rel(id)? else {
-            return Err(missing_rel(id));
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<usize> {
+        let exists = match entity {
+            Entity::Node(id) => self.rd().node(id)?.is_some(),
+            Entity::Relationship(id) => self.rd().rel(id)?.is_some(),
         };
-        let k = self.m.keys.intern(key);
-        let old = self.rd().rel_props(&rec)?;
-        let added = self.append_series(old.get(&k), points, || {
-            Entity::Relationship(id).property(key)
-        })?;
-        let mut new = old.clone();
-        new.insert(k, added);
-        self.update_rel(id.0, rec, &old, new)
+        let Some(k) = self.m.keys.get(key).filter(|_| exists) else {
+            return Ok(0);
+        };
+        self.change_property(entity, k, |t, old| {
+            let new = match old {
+                None => None,
+                Some(old) => t.delete_range(old, from, to, || entity.property(key))?,
+            };
+            Ok(new.map_or((None, 0), |(new, removed)| (Some(new), removed)))
+        })
+    }
+
+    /// Sets property `k` of `entity` to what `change` makes of what it holds; `None` leaves it.
+    fn change_property<T>(
+        &mut self,
+        entity: Entity,
+        k: Token,
+        change: impl FnOnce(&mut Self, Option<&Stored>) -> Result<(Option<Stored>, T)>,
+    ) -> Result<T> {
+        match entity {
+            Entity::Node(id) => {
+                let mut rec = self.rd().node(id)?.ok_or_else(|| missing_node(id))?;
+                let old = self.rd().node_data(&rec)?;
+                let (value, done) = change(self, old.props.get(&k))?;
+                if let Some(value) = value {
+                    let mut new = old.clone();
+                    new.props.insert(k, value);
+                    if new != old {
+                        self.update_node(id.0, &mut rec, &old, new)?;
+                    }
+                }
+                Ok(done)
+            }
+            Entity::Relationship(id) => {
+                let rec = self.rd().rel(id)?.ok_or_else(|| missing_rel(id))?;
+                let old = self.rd().rel_props(&rec)?;
+                let (value, done) = change(self, old.get(&k))?;
+                if let Some(value) = value {
+                    let mut new = old.clone();
+                    new.insert(k, value);
+                    self.update_rel(id.0, rec, &old, new)?;
+                }
+                Ok(done)
+            }
+        }
     }
 }
 
