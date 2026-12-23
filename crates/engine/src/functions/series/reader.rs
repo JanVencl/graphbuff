@@ -24,16 +24,18 @@ pub(super) struct Reader {
     /// Nanoseconds per unit of integer times.
     pub unit: Option<i64>,
     pub zone: Option<Tz>,
-    duplicates: Duplicates,
+    pub duplicates: Duplicates,
 }
+
+/// The choices of the option `duplicates`.
+pub(super) const DUPLICATES: &[(&str, Duplicates)] = &[
+    ("last", Duplicates::Last),
+    ("first", Duplicates::First),
+    ("error", Duplicates::Error),
+];
 
 impl Reader {
     pub fn new(function: &'static str, options: &Options<'_>) -> Result<Reader> {
-        const DUPLICATES: &[(&str, Duplicates)] = &[
-            ("last", Duplicates::Last),
-            ("first", Duplicates::First),
-            ("error", Duplicates::Error),
-        ];
         Ok(Reader {
             function,
             unit: options.choice("unit", UNITS)?,

@@ -5,7 +5,7 @@
 //! * [`SeriesBuilder`]: makes one from points in any order, and settles points at the same
 //!   time ([`Duplicates`]).
 //! * [`Chunk`]: up to [`CHUNK_POINTS`] points, column by column. Series share chunks, so
-//!   cloning or slicing one copies few points. A slice may leave short chunks anywhere in
+//!   cloning or slicing one copies few points, and chunks share times and columns. A slice may leave short chunks anywhere in
 //!   a series; how points are split into chunks never shows in equality or hashing.
 
 use std::collections::HashSet;
@@ -19,6 +19,7 @@ use crate::value::canonical_float_bits;
 use crate::{Error, Result, Temporal, Tz};
 
 pub(crate) mod compress;
+mod reshape;
 
 /// The most points in one [`Chunk`].
 pub const CHUNK_POINTS: usize = 1024;
@@ -26,9 +27,9 @@ pub const CHUNK_POINTS: usize = 1024;
 /// A run of consecutive points of a [`Series`]: 1 to [`CHUNK_POINTS`] of them.
 #[derive(Clone, Debug)]
 pub struct Chunk {
-    times: Vec<i64>,
+    times: Arc<Vec<i64>>,
     /// One vector per column, each as long as `times`.
-    columns: Vec<Vec<f64>>,
+    columns: Vec<Arc<Vec<f64>>>,
 }
 
 impl Chunk {
@@ -39,7 +40,10 @@ impl Chunk {
             (1..=CHUNK_POINTS).contains(&times.len()) && times.is_sorted_by(|a, b| a < b)
         );
         debug_assert!(columns.iter().all(|c| c.len() == times.len()));
-        Chunk { times, columns }
+        Chunk {
+            times: Arc::new(times),
+            columns: columns.into_iter().map(Arc::new).collect(),
+        }
     }
 
     /// The number of points, at least 1.
@@ -66,10 +70,13 @@ impl Chunk {
     }
 
     fn part(&self, range: Range<usize>) -> Chunk {
-        Chunk {
-            times: self.times[range.clone()].to_vec(),
-            columns: self.columns.iter().map(|c| c[range.clone()].to_vec()).collect(),
-        }
+        Chunk::new(
+            self.times[range.clone()].to_vec(),
+            self.columns
+                .iter()
+                .map(|c| c[range.clone()].to_vec())
+                .collect(),
+        )
     }
 }
 
@@ -475,24 +482,19 @@ impl SeriesBuilder {
             }
             let range = start..(start + CHUNK_POINTS).min(len);
             let chunk = match &order {
-                None => Chunk {
-                    times: self.times[range.clone()].to_vec(),
-                    columns: self
-                        .columns
-                        .iter()
-                        .map(|c| c[range.clone()].to_vec())
-                        .collect(),
-                },
+                None => Chunk::new(
+                    self.times[range.clone()].to_vec(),
+                    self.columns.iter().map(|c| c[range.clone()].to_vec()).collect(),
+                ),
                 Some(order) => {
                     let order = &order[range];
-                    Chunk {
-                        times: order.iter().map(|&(time, _)| time).collect(),
-                        columns: self
-                            .columns
+                    Chunk::new(
+                        order.iter().map(|&(time, _)| time).collect(),
+                        self.columns
                             .iter()
                             .map(|c| order.iter().map(|&(_, i)| c[i]).collect())
                             .collect(),
-                    }
+                    )
                 }
             };
             chunks.push(Arc::new(chunk));

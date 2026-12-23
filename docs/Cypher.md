@@ -501,6 +501,66 @@ The `time` in the map is that of the point found, so it tells how old a value is
 stays null: no mode looks further for a value. With `'linear'`, a column is null if either
 point has a gap in it.
 
+### Cutting and reshaping time series
+
+These functions make a new series and leave the one given as it is:
+
+| Function | Gives |
+|----------|-------|
+| `ts.slice(s, from, to, options)` | the points from the time `from` on and before `to`. Null, or no `to`, leaves a side open |
+| `ts.tail(s, n)` | the last `n` points |
+| `ts.tail(s, duration)` | the points later than that long before the last one |
+| `ts.filter(s, column, op, value)` | the points whose value in the column compares so with a number. `op` is `'='`, `'<>'`, `'<'`, `'<='`, `'>'` or `'>='` |
+| `ts.select(s, columns)` | only these columns, in this order: a name or a list of names |
+| `ts.drop(s, columns)` | all columns but these |
+| `ts.rename(s, {old: 'new'})` | the columns under new names, in their old order |
+| `ts.shift(s, n)` | the values `n` points later (earlier if negative), at the same times. Places that get no value are gaps |
+| `ts.shift(s, duration)` | the points that much later (earlier if negative) |
+
+```cypher
+WITH ts.create([date('2024-01-02'), date('2024-01-03'), date('2024-01-04')], {close: [100, 104, 103], volume: [7, null, 9]}) AS s
+RETURN {
+  slice: ts.times(ts.slice(s, date('2024-01-02'), date('2024-01-04'))),
+  days: ts.times(ts.tail(s, duration('P2D'))),
+  busy: ts.times(ts.filter(s, 'volume', '>=', 7)),
+  previous: ts.values(ts.shift(s, 1), 'close'),
+  tomorrow: ts.first(ts.shift(ts.select(s, 'close'), duration('P1D')))
+}
+```
+```json
+{"busy":["2024-01-02T00:00Z","2024-01-04T00:00Z"],
+ "days":["2024-01-03T00:00Z","2024-01-04T00:00Z"],
+ "previous":[null,100.0,104.0],
+ "slice":["2024-01-02T00:00Z","2024-01-03T00:00Z"],
+ "tomorrow":{"close":100.0,"time":"2024-01-03T00:00Z"}}
+```
+
+All new names count at once, so two columns can swap theirs:
+
+```cypher
+RETURN ts.rename(ts.create([0], {bid: [2], ask: [1]}, {unit: 's'}), {bid: 'ask', ask: 'bid'})
+```
+```json
+{"$type":"series","times":["1970-01-01T00:00Z"],"columns":{"bid":[1.0],"ask":[2.0]}}
+```
+
+* **Times** in `ts.slice` are as in `ts.at`: integers need the option `unit`. If `to` is not after
+  `from`, the series is empty
+* **Durations** with months or days follow the calendar of the series' zone, or UTC without one: a day
+  may have 23 or 25 hours. The point exactly as long ago as the duration is not in `ts.tail`, so
+  `duration('PT5M')` gives 5 points of a series with one a minute
+* **Points that meet** after `ts.shift` are an error, unless the option `duplicates` says to keep the
+  `'last'` or the `'first'` of them. 30 and 31 January both move to the end of February with
+  `duration('P1M')`. With a time zone, days can bring together times in the hour that the clocks
+  repeat or skip; `duration('PT24H')` avoids that. Points that change their order are sorted. A
+  time that would leave the range of a series is an error
+* **Gaps** never pass `ts.filter`, not even `'<>'`
+* **Columns** that do not exist are an error, and so are two of the same name and a series without
+  any
+* **Null** as any argument gives null, except for the times of `ts.slice`. An empty series works
+* **Memory:** what does not change is shared with the series given, so that slices and other columns of
+  a long series are cheap. Stored in a property, each is a series of its own
+
 ## Not supported
 
 What is missing fails rather than giving a wrong result. Features graphbuff knows about

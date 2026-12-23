@@ -4,6 +4,7 @@
 //! * [`collect`]: the aggregate `ts.collect`.
 //! * [`json`]: `ts.fromJson` and `ts.toJson`.
 //! * [`read`]: the functions that read a series, such as `ts.toRows` and `ts.at`.
+//! * [`reshape`]: the functions that make a series of another, such as `ts.slice`.
 //! * [`reader`]: the options, times and values that all functions making a series read alike.
 
 use std::collections::BTreeSet;
@@ -19,6 +20,7 @@ mod collect;
 mod json;
 mod read;
 mod reader;
+mod reshape;
 
 pub(crate) use collect::Collector;
 #[cfg(feature = "fuzzing")]
@@ -55,6 +57,13 @@ pub(super) fn series_function(
         "ts.last" => read::end(args, true).map(Some),
         "ts.info" => read::info(args, interrupt).map(Some),
         "ts.at" => read::at(args).map(Some),
+        "ts.slice" => reshape::slice(args).map(Some),
+        "ts.tail" => reshape::tail(args).map(Some),
+        "ts.select" => reshape::select(args).map(Some),
+        "ts.drop" => reshape::drop_columns(args).map(Some),
+        "ts.rename" => reshape::rename(args).map(Some),
+        "ts.shift" => reshape::shift(args, interrupt).map(Some),
+        "ts.filter" => reshape::filter(args, interrupt).map(Some),
         _ => Ok(None),
     }
 }
@@ -181,6 +190,7 @@ mod tests {
 
     use graphbuff_core::Error;
     use graphbuff_core::interrupt::CHECK_EVERY;
+    use graphbuff_core::temporal::{Duration, Temporal};
 
     use super::*;
 
@@ -225,6 +235,10 @@ mod tests {
         let series = series_function("ts.fromjson", &arrays, &|| Ok(()))
             .unwrap()
             .unwrap();
+        let day = Value::Temporal(Temporal::Duration(Duration {
+            days: 1,
+            ..Duration::default()
+        }));
         // Of three parts: one call before each but the first while points are read, and while
         // they are put into chunks; twice as many while reading rows whose columns must be
         // found first, and times and values in lists of their own. One more before memory is
@@ -242,7 +256,14 @@ mod tests {
             ("ts.torows", vec![series.clone()], 3),
             ("ts.times", vec![series.clone()], 3),
             ("ts.values", vec![series.clone()], 3),
-            ("ts.info", vec![series], 3),
+            ("ts.info", vec![series.clone()], 3),
+            ("ts.shift", vec![series.clone(), Value::Int(1)], 3),
+            ("ts.shift", vec![series.clone(), day], 3),
+            (
+                "ts.filter",
+                vec![series, "value".into(), ">".into(), Value::Int(5)],
+                3,
+            ),
         ] {
             for at in 1..=calls {
                 assert!(
