@@ -120,27 +120,33 @@ pub(super) fn values(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
 
 /// The column of `s` that `arg` names. It may be missing or null if `s` has only one.
 fn column_arg(function: &str, s: &Series, arg: Option<&Value>) -> Result<usize> {
-    let columns = || {
-        let names: Vec<String> = s.names().iter().map(|name| format!("`{name}`")).collect();
-        names.join(", ")
-    };
     match arg {
         None | Some(Value::Null) if s.names().len() == 1 => Ok(0),
         None | Some(Value::Null) => Err(Error::Runtime(format!(
             "{function}(): a series with several columns needs the name of one: {}",
-            columns()
+            column_names(s)
         ))),
-        Some(Value::String(name)) => s.column_index(name).ok_or_else(|| {
-            Error::Runtime(format!(
-                "{function}(): the series has no column `{name}`, only {}",
-                columns()
-            ))
-        }),
+        Some(Value::String(name)) => column(function, s, name),
         Some(o) => Err(Error::Type(format!(
             "{function}(): the column must be a string, not {}",
             o.type_name()
         ))),
     }
+}
+
+/// The position of the column `name` of `s`.
+pub(super) fn column(function: &str, s: &Series, name: &str) -> Result<usize> {
+    s.column_index(name).ok_or_else(|| {
+        Error::Runtime(format!(
+            "{function}(): the series has no column `{name}`, only {}",
+            column_names(s)
+        ))
+    })
+}
+
+fn column_names(s: &Series) -> String {
+    let names: Vec<String> = s.names().iter().map(|name| format!("`{name}`")).collect();
+    names.join(", ")
 }
 
 /// `ts.columns(series)`.

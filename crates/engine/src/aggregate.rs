@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use graphbuff_core::{Error, Result, Value};
 use graphbuff_cypher::ast::{Expr, MapProjectionItem};
 
+use crate::functions::Collector;
 use crate::ops::order_cmp;
 
 /// One aggregate call found in a projection.
@@ -13,7 +14,7 @@ use crate::ops::order_cmp;
 pub(crate) struct AggSpec {
     pub name: String,
     pub distinct: bool,
-    /// `None` for `count(*)`.
+    /// `None` for `count(*)`. Several arguments are a list.
     pub arg: Option<Expr>,
 }
 
@@ -31,10 +32,14 @@ pub(crate) fn extract_aggregates(e: &Expr, aggs: &mut Vec<AggSpec>) -> Result<Ex
                 distinct,
                 args,
             } if x.is_aggregate_call() => {
-                if name.starts_with("percentile") {
-                    // The value and the percentile travel together as a two-element list.
-                    if args.len() != 2 {
-                        return Err(Error::Semantic(format!("{name}() expects exactly two arguments")));
+                let several = match name.as_str() {
+                    "percentilecont" | "percentiledisc" => Some((2..=2, "exactly two")),
+                    "ts.collect" => Some((2..=3, "two or three")),
+                    _ => None,
+                };
+                if let Some((count, expected)) = several {
+                    if !count.contains(&args.len()) {
+                        return Err(Error::Semantic(format!("{name}() expects {expected} arguments")));
                     }
                     if args.iter().any(Expr::contains_aggregate) {
                         return Err(Error::Semantic("aggregate functions cannot be nested".into()));
@@ -210,6 +215,8 @@ enum Acc {
         p: Option<f64>,
         cont: bool,
     },
+    /// `ts.collect`.
+    Series(Box<Collector>),
 }
 
 pub(crate) struct Accumulator {
@@ -250,6 +257,7 @@ impl Accumulator {
                 p: None,
                 cont: spec.name == "percentilecont",
             },
+            "ts.collect" => Acc::Series(Box::default()),
             other => {
                 return Err(Error::Semantic(format!(
                     "unknown aggregate function '{other}'"
@@ -306,6 +314,20 @@ impl Accumulator {
                 }
             }
             return Ok(());
+        }
+        if let Acc::Series(points) = &mut self.acc {
+            let Value::List(args) = &v else {
+                unreachable!("planned as a list")
+            };
+            let (time, value) = (&args[0], &args[1]);
+            // Rows without a time are skipped, so not worth remembering.
+            if let Some(seen) = &mut self.seen
+                && !time.is_null()
+                && !seen.insert(Value::list(vec![time.clone(), value.clone()]))
+            {
+                return Ok(());
+            }
+            return points.add(time, value, args.get(2).unwrap_or(&Value::Null));
         }
         if let Some(seen) = &mut self.seen
             && !insert_new(seen, &v)
@@ -366,7 +388,7 @@ impl Accumulator {
                 }
             }
             Acc::Collect(items) => items.push(v),
-            Acc::Percentile { .. } => unreachable!("handled above"),
+            Acc::Percentile { .. } | Acc::Series(_) => unreachable!("handled above"),
             Acc::Stdev { values, .. } => match v.as_float() {
                 Some(f) => values.push(f),
                 None => {
@@ -380,8 +402,9 @@ impl Accumulator {
         Ok(())
     }
 
-    pub fn finish(self) -> Value {
-        match self.acc {
+    pub fn finish(self) -> Result<Value> {
+        Ok(match self.acc {
+            Acc::Series(points) => points.finish()?,
             Acc::Count(n) => Value::Int(n),
             Acc::Sum {
                 int,
@@ -410,7 +433,7 @@ impl Accumulator {
                 cont,
             } => {
                 let (Some(p), false) = (p, values.is_empty()) else {
-                    return Value::Null;
+                    return Ok(Value::Null);
                 };
                 values.sort_by(f64::total_cmp);
                 let n = values.len();
@@ -428,12 +451,12 @@ impl Accumulator {
                 let n = values.len();
                 let denom = if sample { n.saturating_sub(1) } else { n };
                 if denom == 0 {
-                    return Value::Float(0.0);
+                    return Ok(Value::Float(0.0));
                 }
                 let mean = values.iter().sum::<f64>() / n as f64;
                 let var = values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / denom as f64;
                 Value::Float(var.sqrt())
             }
-        }
+        })
     }
 }

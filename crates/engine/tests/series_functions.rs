@@ -608,7 +608,8 @@ fn documented_examples() {
         .split("\n## ")
         .next()
         .unwrap();
-    let blocks: Vec<&str> = section.split("```").skip(1).step_by(2).collect();
+    let blocks = section.split("```").skip(1).step_by(2);
+    let blocks: Vec<&str> = blocks.filter(|b| !b.starts_with("text\n")).collect();
     let (pairs, rest) = blocks.as_chunks::<2>();
     assert!(pairs.len() >= 3 && rest.is_empty(), "{blocks:?}");
     for [query, expected] in pairs {

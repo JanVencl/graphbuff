@@ -134,7 +134,7 @@ feature are in [`integration-tests/tck`](../integration-tests/tck/README.md).
   `COLLECT { … }` subqueries (a pattern with an optional `WHERE`, or a full read-only query; they
   see every outer variable)
 * **Aggregates:** `count`, `count(*)`, `sum`, `avg`, `min`, `max`, `collect`, `stdev`, `stdevp`,
-  `percentileCont`, `percentileDisc` (with `DISTINCT`), implicit grouping by the items without
+  `percentileCont`, `percentileDisc`, [`ts.collect`](#time-series-from-rows) (with `DISTINCT`), implicit grouping by the items without
   aggregates. Next to an aggregate, only grouping keys, their properties, literals and
   parameters may appear (`RETURN me.age + count(*)` without `me` as a key is an error, as in
   Neo4j); a map projection groups by its own variable (`RETURN p {.name, friends:
@@ -311,6 +311,53 @@ and one that no row has gives a column of gaps.
   from lists that are there, and the series takes 8 bytes per point for the time and for each
   column. The maps for `ts.fromRows` take far more: a million with two columns about 0.8 GB
 
+### Time series from rows
+
+`ts.collect(time, value, options)` is an aggregate, like `collect()`: it makes one series per
+group, with a point per row. A number as value gives the column `value`:
+
+```cypher
+UNWIND [['ACME', 60, 102], ['ACME', 0, 101.5], ['INIT', 0, 7]] AS bar
+WITH bar[0] AS symbol, ts.collect(1704186000 + bar[1], bar[2], {unit: 's'}) AS close, count(*) AS bars
+RETURN collect({symbol: symbol, bars: bars, first: ts.first(close)})
+```
+```json
+[{"bars":2,"first":{"time":"2024-01-02T09:00Z","value":101.5},"symbol":"ACME"},
+ {"bars":1,"first":{"time":"2024-01-02T09:00Z","value":7.0},"symbol":"INIT"}]
+```
+
+A map gives a column per key, in the order of their names. Rows may have different keys: a point has
+gaps in the columns that its row did not have.
+
+```cypher
+UNWIND [{day: '2024-01-03', close: 102, volume: 250}, {day: '2024-01-02', close: 101.5}] AS row
+RETURN ts.collect(date(row.day), {close: row.close, volume: row.volume})
+```
+```json
+{"$type":"series",
+ "times":["2024-01-02T00:00Z","2024-01-03T00:00Z"],
+ "columns":{"close":[101.5,102.0],"volume":[null,250.0]}}
+```
+
+`LOAD CSV` gives strings, so convert them:
+
+```text
+LOAD CSV WITH HEADERS FROM 'file:///bars.csv' AS row
+WITH row.symbol AS symbol, ts.collect(datetime(row.at), toFloat(row.close)) AS close
+MERGE (s:Stock {symbol: symbol}) SET s.close = close
+```
+
+* **Times** and values are as in `ts.create`, and rows may come in any order. The options are its
+  `unit`, `timezone` and `duplicates`, and must be the same in all rows of a group
+* **Duplicates:** the last of several rows at the same time is kept, in the order of the rows. If that
+  matters, set the order with `WITH … ORDER BY` before
+* **A null time** skips its row, as other aggregates skip null. **A null value** or map is a gap, as in
+  `ts.create`
+* **No rows** (or only skipped ones) give null
+* **`DISTINCT`** leaves out rows with the same time and value as one before
+* **Many rows** are cheap: the points are collected as numbers, not as a list of maps. A million rows
+  with two columns take about 60 MB, where `ts.fromRows(collect({…}))` takes 0.9 GB
+
 ### Time series from and to JSON
 
 `ts.fromJson(text, options)` reads JSON text, such as a property that holds one:
@@ -453,6 +500,66 @@ RETURN {previous: ts.at(s, date('2024-01-03')), linear: ts.at(s, date('2024-01-0
 The `time` in the map is that of the point found, so it tells how old a value is. A gap in that point
 stays null: no mode looks further for a value. With `'linear'`, a column is null if either
 point has a gap in it.
+
+### Cutting and reshaping time series
+
+These functions make a new series and leave the one given as it is:
+
+| Function | Gives |
+|----------|-------|
+| `ts.slice(s, from, to, options)` | the points from the time `from` on and before `to`. Null, or no `to`, leaves a side open |
+| `ts.tail(s, n)` | the last `n` points |
+| `ts.tail(s, duration)` | the points later than that long before the last one |
+| `ts.filter(s, column, op, value)` | the points whose value in the column compares so with a number. `op` is `'='`, `'<>'`, `'<'`, `'<='`, `'>'` or `'>='` |
+| `ts.select(s, columns)` | only these columns, in this order: a name or a list of names |
+| `ts.drop(s, columns)` | all columns but these |
+| `ts.rename(s, {old: 'new'})` | the columns under new names, in their old order |
+| `ts.shift(s, n)` | the values `n` points later (earlier if negative), at the same times. Places that get no value are gaps |
+| `ts.shift(s, duration)` | the points that much later (earlier if negative) |
+
+```cypher
+WITH ts.create([date('2024-01-02'), date('2024-01-03'), date('2024-01-04')], {close: [100, 104, 103], volume: [7, null, 9]}) AS s
+RETURN {
+  slice: ts.times(ts.slice(s, date('2024-01-02'), date('2024-01-04'))),
+  days: ts.times(ts.tail(s, duration('P2D'))),
+  busy: ts.times(ts.filter(s, 'volume', '>=', 7)),
+  previous: ts.values(ts.shift(s, 1), 'close'),
+  tomorrow: ts.first(ts.shift(ts.select(s, 'close'), duration('P1D')))
+}
+```
+```json
+{"busy":["2024-01-02T00:00Z","2024-01-04T00:00Z"],
+ "days":["2024-01-03T00:00Z","2024-01-04T00:00Z"],
+ "previous":[null,100.0,104.0],
+ "slice":["2024-01-02T00:00Z","2024-01-03T00:00Z"],
+ "tomorrow":{"close":100.0,"time":"2024-01-03T00:00Z"}}
+```
+
+All new names count at once, so two columns can swap theirs:
+
+```cypher
+RETURN ts.rename(ts.create([0], {bid: [2], ask: [1]}, {unit: 's'}), {bid: 'ask', ask: 'bid'})
+```
+```json
+{"$type":"series","times":["1970-01-01T00:00Z"],"columns":{"bid":[1.0],"ask":[2.0]}}
+```
+
+* **Times** in `ts.slice` are as in `ts.at`: integers need the option `unit`. If `to` is not after
+  `from`, the series is empty
+* **Durations** with months or days follow the calendar of the series' zone, or UTC without one: a day
+  may have 23 or 25 hours. The point exactly as long ago as the duration is not in `ts.tail`, so
+  `duration('PT5M')` gives 5 points of a series with one a minute
+* **Points that meet** after `ts.shift` are an error, unless the option `duplicates` says to keep the
+  `'last'` or the `'first'` of them. 30 and 31 January both move to the end of February with
+  `duration('P1M')`. With a time zone, days can bring together times in the hour that the clocks
+  repeat or skip; `duration('PT24H')` avoids that. Points that change their order are sorted. A
+  time that would leave the range of a series is an error
+* **Gaps** never pass `ts.filter`, not even `'<>'`
+* **Columns** that do not exist are an error, and so are two of the same name and a series without
+  any
+* **Null** as any argument gives null, except for the times of `ts.slice`. An empty series works
+* **Memory:** what does not change is shared with the series given, so that slices and other columns of
+  a long series are cheap. Stored in a property, each is a series of its own
 
 ## Not supported
 

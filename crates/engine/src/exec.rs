@@ -1566,7 +1566,10 @@ impl Grouping {
         }
         let mut out = Vec::with_capacity(groups.len());
         for ((first_row, accs), key) in groups.into_iter().zip(keys) {
-            let agg_values: Vec<Value> = accs.into_iter().map(Accumulator::finish).collect();
+            let agg_values = accs
+                .into_iter()
+                .map(Accumulator::finish)
+                .collect::<Result<Vec<_>>>()?;
             let mut vals = Vec::with_capacity(rewritten.len() + first_row.len());
             let mut keys = key.into_iter();
             for (i, e) in rewritten.iter().enumerate() {

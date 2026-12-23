@@ -2139,7 +2139,7 @@ fn show_functions_lists_every_builtin() {
     assert_eq!(rows(&run(&db, "SHOW ALL FUNCTIONS")).len(), names.len());
     assert!(run(&db, "SHOW USER DEFINED FUNCTIONS").rows.is_empty());
     let agg = scalar(&db, "CALL dbms.functions() YIELD name, aggregating WHERE aggregating RETURN count(*)");
-    assert_eq!(agg.as_int(), Some(10));
+    assert_eq!(agg.as_int(), Some(11));
     let sig = scalar(&db, "CALL dbms.functions() YIELD name, signature WHERE name = 'toUpper' RETURN signature");
     assert_eq!(sig.as_str(), Some("toUpper(input :: STRING) :: STRING"));
 }

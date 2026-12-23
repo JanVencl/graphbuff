@@ -18,6 +18,10 @@ the same notes.
   maps such as `collect({time: b.at, close: b.close})` gives. Times are date-times, dates or
   integers (with `unit`); `timezone`, `duplicates`, `time` and `columns` are the other
   options. See [Creating time series](docs/Cypher.md#creating-time-series).
+- `ts.collect(time, value, options)`, an aggregate, makes a time series of the rows of each
+  group: `MATCH (b:Bar) RETURN b.symbol, ts.collect(b.at, {close: b.close})`. It takes far
+  less memory than `ts.fromRows(collect({…}))`. See
+  [Time series from rows](docs/Cypher.md#time-series-from-rows).
 - `ts.fromJson(text, options)` reads a time series from JSON text: a list of objects or of
   arrays, an object of lists, or the form in query results. It turns properties with JSON
   text into series: `SET s.prices = ts.fromJson(s.pricesJson, {time: 't', unit: 'ms'})`.
@@ -27,7 +31,12 @@ the same notes.
   after, the nearest, or one on the line between the two), `ts.toRows`, `ts.times`,
   `ts.values`, `ts.columns`, `ts.first`, `ts.last` and `ts.info`. `size` gives the number of
   points. See [Reading time series](docs/Cypher.md#reading-time-series).
-- In Rust: `SeriesBuilder::from_columns` starts from whole columns.
+- Functions that cut and reshape a time series: `ts.slice`, `ts.tail` and `ts.filter` keep some
+  of its points, `ts.select`, `ts.drop` and `ts.rename` change its columns, and `ts.shift` moves
+  its values by points or its times by a duration. See
+  [Cutting and reshaping time series](docs/Cypher.md#cutting-and-reshaping-time-series).
+- In Rust: `SeriesBuilder::from_columns` starts from whole columns, and `Series` has `select`,
+  `rename`, `filter`, `shift_values` and `move_times`, which share what does not change.
 - A query's timeout, cancelling and memory limit hold during every long step on a time
   series: while its points are sorted, compressed, read from disk and written into HTTP and
   Bolt results, and before lists and texts such as those of `ts.toRows`, `ts.times` and
