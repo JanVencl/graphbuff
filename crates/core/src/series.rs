@@ -21,10 +21,14 @@ use crate::{Error, Result, Temporal, Tz};
 mod changes;
 pub(crate) mod compress;
 mod gaps;
+mod join;
+mod merge;
 mod reshape;
 
 pub use changes::Total;
 pub use gaps::{Fill, between};
+pub use join::Join;
+pub use merge::Overlap;
 
 /// The most points in one [`Chunk`].
 pub const CHUNK_POINTS: usize = 1024;

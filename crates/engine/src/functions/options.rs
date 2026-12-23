@@ -164,15 +164,25 @@ impl<'a> Options<'a> {
         expected: &str,
         convert: impl Fn(&str) -> Option<T>,
     ) -> Result<Option<T>> {
+        self.converted(key, expected, |v| match v {
+            Value::String(s) => convert(s),
+            _ => None,
+        })
+    }
+
+    /// [`Self::parsed`] for an option that may be other than a string.
+    pub fn converted<T>(
+        &self,
+        key: &str,
+        expected: &str,
+        convert: impl Fn(&Value) -> Option<T>,
+    ) -> Result<Option<T>> {
         let Some(v) = self.get(key) else {
             return Ok(None);
         };
-        match v {
-            Value::String(s) => convert(s),
-            _ => None,
-        }
-        .map(Some)
-        .ok_or_else(|| self.wrong(key, expected, v))
+        convert(v)
+            .map(Some)
+            .ok_or_else(|| self.wrong(key, expected, v))
     }
 }
 

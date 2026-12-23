@@ -20,30 +20,37 @@ fn columns_option(function: &str, options: &Options<'_>, s: &Series) -> Result<V
     }
 }
 
+/// What [`filling`] takes.
+pub(super) const FILLINGS: &str = "'previous', 'next', 'linear' or a number";
+
+/// What `v` tells to put into gaps.
+pub(super) fn filling(v: &Value) -> Option<Fill> {
+    match v {
+        Value::String(how) => match &**how {
+            "previous" => Some(Fill::Previous),
+            "next" => Some(Fill::Next),
+            "linear" => Some(Fill::Linear),
+            _ => None,
+        },
+        v => v.as_float().map(Fill::Value),
+    }
+}
+
 /// `ts.fill(series, 'previous' | 'next' | 'linear' | number, options)`.
 pub(super) fn fill(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
     const NAME: &str = "ts.fill";
-    const EXPECTED: &str = "'previous', 'next', 'linear' or a number";
     arity(NAME, args, 2, 3)?;
     let options = Options::new(NAME, &["limit", "columns"], args.get(2))?;
     let limit = options.positive("limit")?.unwrap_or(usize::MAX);
     let series = series_arg(NAME, &args[0])?;
     let fill = match &args[1] {
         Value::Null => return Ok(Value::Null),
-        Value::String(how) => match &**how {
-            "previous" => Fill::Previous,
-            "next" => Fill::Next,
-            "linear" => Fill::Linear,
-            _ => {
-                return Err(Error::Semantic(format!(
-                    "{NAME}(): the filling must be {EXPECTED}, not '{how}'"
-                )));
-            }
-        },
-        v => Fill::Value(
-            v.as_float()
-                .ok_or_else(|| wrong_type(NAME, "the filling", EXPECTED, v))?,
-        ),
+        v => filling(v).ok_or_else(|| match v {
+            Value::String(how) => Error::Semantic(format!(
+                "{NAME}(): the filling must be {FILLINGS}, not '{how}'"
+            )),
+            v => wrong_type(NAME, "the filling", FILLINGS, v),
+        })?,
     };
     let Some(s) = series else {
         return Ok(Value::Null);
