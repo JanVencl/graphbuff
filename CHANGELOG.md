@@ -32,7 +32,10 @@ the same notes.
   - **Changing a stored series:** the procedures `ts.append` (adds and corrects points) and
     `ts.deleteRange` (removes those between two times) do not write the whole series, so their cost does
     not grow with its length. Adding a point to a million takes 0.05 ms in hybrid storage and 0.3 ms
-    in persistent, without waiting for the disk, instead of 86 and 163 ms with `SET`.
+    in persistent, without waiting for the disk, instead of 85 ms and more with `SET`.
+  - **Reading a part of a stored series:** `ts.range` gives the points between two times, and persistent
+    storage reads only the pages that have some of them: 100 points out of a million in 0.1 ms instead
+    of 36 ms. `ts.slice` of a property does the same.
 - **Time series outside Cypher functions:**
   - They can be compared with `=`, sorted and checked by constraints. `valueType` gives `SERIES NOT NULL`.
     Property indexes skip them, so a search for one scans.

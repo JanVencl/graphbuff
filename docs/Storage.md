@@ -144,8 +144,8 @@ series:
   at times that the series has already are put in their place, and a new value replaces the old one.
 * **`ts.deleteRange`** in Cypher, `GraphStore::delete_series_range` in Rust: removes the points between two
   times.
-* **`GraphStore::series_range`** in Rust gives the points between two times. Persistent storage reads only the pages that
-  have some of them.
+* **`ts.range`** in Cypher, `GraphStore::series_range` in Rust: gives the points between two times. Persistent
+  storage reads only the pages that have some of them. `ts.slice` of a property does the same.
 
 | From Rust, two columns, no wait for the disk | 1,000 points | 100,000 | 1,000,000 |
 |---|---:|---:|---:|

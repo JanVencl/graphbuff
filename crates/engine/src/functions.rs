@@ -156,6 +156,9 @@ impl Executor<'_> {
         if let Some(v) = series::series_function(name, args, &interrupt)? {
             return Ok(v);
         }
+        if name == "ts.range" {
+            return self.series_range(args);
+        }
         if let Some(v) = self.graph_function(name, args)? {
             return Ok(v);
         }

@@ -740,6 +740,29 @@ For both functions:
 * **Memory:** `ts.merge` shares long stretches without points of other series, so putting months
   together is cheap. `ts.join` shares times and values where series have the same times
 
+### Reading a part of a stored time series
+
+`ts.range(entity, key, from, to, options)` gives the points of the series in property `key` of a node or
+relationship from the time `from` on and before `to`. It is `ts.slice(entity[key], from, to, options)`,
+without reading the points outside the range:
+
+```cypher
+CREATE (s:Stock {prices: ts.create([date('2024-01-02'), date('2024-01-03'), date('2024-01-04')], {close: [100, 104, 103]})})
+WITH s
+RETURN ts.values(ts.range(s, 'prices', date('2024-01-03'), null))
+```
+```json
+[104.0,103.0]
+```
+
+* **Persistent storage** reads only the pages with points in the range, so a part of a long series is fast to
+  get ([Size and speed](TimeSeries.md#size-and-speed))
+* **`ts.slice`** does the same when its first argument is written as a property of a variable:
+  `ts.slice(s.prices, $from, $to)`. After `WITH s.prices AS prices`, the whole series has been read
+* **Times** and the option `unit` are as in `ts.slice`. Null, or no `to`, leaves a side open
+* **Null** as the entity or key, and a property that does not exist, give null
+* **Another type** in the property is an error
+
 ### Changing stored time series
 
 Two procedures change the series in a property of a node or relationship. Unlike `SET`, they do not

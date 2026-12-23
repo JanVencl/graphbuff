@@ -30,6 +30,7 @@ mod edit;
 mod gaps;
 mod json;
 mod period;
+mod range;
 mod read;
 mod reader;
 mod resample;

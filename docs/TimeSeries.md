@@ -180,7 +180,8 @@ RETURN {
 
 * **`ts.at`** gives the point at a time. If there is none, it gives the one before, whose `time` tells how
   old it is. Other modes give the next one, the nearest, or a value on the line between two
-* **`ts.slice`** includes the first time and leaves out the second
+* **`ts.slice`** includes the first time and leaves out the second. Of a stored property, as here, it reads
+  only the points it needs, as does `ts.range(s, 'prices', $from, $to)` with the property's name as a string
 
 `ts.toRows` turns points into rows, to go on in plain Cypher:
 
@@ -716,8 +717,11 @@ three lists (times, prices, volumes), and as the text of a JSON list of objects.
   and compressed
 * **Adding a point** with `ts.append` costs the same at any length, so a long history can stay in one
   series. `SET` writes all of a stored series to the log
-* **Persistent storage** reads the whole series from its pages even for a few points: 5 ms for 100,000
-  points, and 39 ms for a million. Other properties of the node are read without it. In memory and hybrid storage it is there already
+* **Persistent storage** reads only the pages it needs for `ts.range(s, 'prices', $from, $to)` and
+  `ts.slice(s.prices, $from, $to)`: 100 points take 0.07 ms out of 100,000 and 0.11 ms out of a million. All
+  other functions read the whole series first, which takes 3 to 6 ms and about 37 ms. So cut first, then
+  compute: `ts.rolling(ts.slice(s.prices, $from, $to), 20, 'avg')`. Other properties of the node are read
+  without the series. In memory and hybrid storage it is there already
 * **JSON text** in persistent storage logs little when points are added at its end, as only the changed
   pages are logged. The time still grows with the text, all of which is read and compared
 * **Lists** suffer from being read in Cypher. A client that reads them whole computes faster than this,
