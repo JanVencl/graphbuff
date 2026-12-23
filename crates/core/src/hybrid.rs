@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::codec::{Decoder, Encoder, FRAME_HEADER, Records, crc32, frame_in_place};
-use crate::persistent::{newer_format, older_format, sync_dir};
+use crate::persistent::{other_format, sync_dir};
 use crate::store::{
     Adjacency, ConstraintDef, Direction, Entity, GraphStore, IndexDef, Scan, Snapshot,
 };
@@ -465,6 +465,7 @@ impl HybridGraph {
                 return Err(other_format(
                     &bytes[..8],
                     b"GBWAL_",
+                    b"10",
                     &wal_path,
                     "write-ahead log",
                 ));
@@ -515,6 +516,7 @@ impl HybridGraph {
                 return Err(other_format(
                     m.unwrap_or_default(),
                     b"GBSNAP",
+                    b"10",
                     path,
                     "snapshot",
                 ));
@@ -728,20 +730,6 @@ impl HybridGraph {
             return Err(e);
         }
         Ok(())
-    }
-}
-
-/// The error for a file whose first bytes are `magic`, neither in this format nor in one
-/// that is still read. All magics of its kind start with `prefix`.
-fn other_format(magic: &[u8], prefix: &[u8], path: &Path, kind: &str) -> Error {
-    let what = path.display().to_string();
-    match magic.strip_prefix(prefix) {
-        // Up to version 9: a `v` and the number.
-        Some([b'v', _]) => older_format(&what),
-        Some([a, b]) if a.is_ascii_digit() && b.is_ascii_digit() && [*a, *b] > *b"10" => {
-            newer_format(&what)
-        }
-        _ => Error::Storage(format!("{what} is not a graphbuff {kind}")),
     }
 }
 

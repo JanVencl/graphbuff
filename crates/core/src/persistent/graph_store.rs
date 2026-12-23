@@ -1,6 +1,7 @@
 //! The [`GraphStore`] implementations of [`PersistentGraph`] and [`PersistentSnapshot`].
 
 use super::*;
+use crate::series::append::part;
 
 /// The read methods of [`GraphStore`], shared by [`PersistentGraph`] and
 /// [`PersistentSnapshot`]: both have `meta`, `pager`, `reader`, `type_filter` and `at`.
@@ -51,11 +52,8 @@ macro_rules! persistent_reads {
             let Some(rec) = r.node(id)? else {
                 return Ok(BTreeMap::new());
             };
-            Ok(r.node_data(&rec)?
-                .props
-                .into_iter()
-                .map(|(k, v)| (r.m.keys.name(k).to_string(), v))
-                .collect())
+            let props = r.node_data(&rec)?.props;
+            r.named(props)
         })
     }
 
@@ -85,10 +83,37 @@ macro_rules! persistent_reads {
             let Some(rec) = r.rel(id)? else {
                 return Ok(BTreeMap::new());
             };
-            Ok(r.rel_props(&rec)?
-                .into_iter()
-                .map(|(k, v)| (r.m.keys.name(k).to_string(), v))
-                .collect())
+            let props = r.rel_props(&rec)?;
+            r.named(props)
+        })
+    }
+
+    fn series_range(
+        &self,
+        entity: Entity,
+        key: &str,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<Option<Arc<Series>>> {
+        let Some(k) = self.meta.keys.get(key) else {
+            return Ok(None);
+        };
+        self.reader(|r| {
+            let stored = match entity {
+                Entity::Node(id) => match r.node(id)? {
+                    Some(rec) => r.stored_node_property(&rec, k)?,
+                    None => None,
+                },
+                Entity::Relationship(id) => match r.rel(id)? {
+                    Some(rec) => r.stored_rel_property(&rec, k)?,
+                    None => None,
+                },
+            };
+            match stored {
+                None => Ok(None),
+                Some(Stored::Long(s)) => Ok(Some(Arc::new(r.series_between(&s, from, to)?))),
+                Some(Stored::Value(v)) => part(v, from, to, || entity.property(key)).map(Some),
+            }
         })
     }
 
@@ -276,6 +301,20 @@ impl GraphStore for PersistentGraph {
     fn set_relationship_property(&mut self, id: RelId, key: &str, value: Value) -> Result<()> {
         self.writer(|t| t.set_rel_prop(id, key, value))?;
         self.changes.rel(id);
+        Ok(())
+    }
+
+    fn append_series(&mut self, entity: Entity, key: &str, points: &Arc<Series>) -> Result<()> {
+        match entity {
+            Entity::Node(id) => {
+                self.writer(|t| t.append_to_node(id, key, points))?;
+                self.changes.node(id);
+            }
+            Entity::Relationship(id) => {
+                self.writer(|t| t.append_to_rel(id, key, points))?;
+                self.changes.rel(id);
+            }
+        }
         Ok(())
     }
 

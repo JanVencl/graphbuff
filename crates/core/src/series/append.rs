@@ -16,7 +16,7 @@ impl Series {
     /// Chunks that end before the first of `points` are shared, but for a last one with room
     /// in it. Fails if both have a time zone, and not the same.
     pub fn append(&self, points: &Series, check: Check<'_>) -> Result<Series> {
-        let zone = self.zone_with(points)?;
+        let zone = common_zone(self.zone, points.zone)?;
         let places: Option<Vec<usize>> =
             points.names.iter().map(|n| self.column_index(n)).collect();
         let Some(places) = places else {
@@ -47,17 +47,17 @@ impl Series {
         let chunks = self.chunks[..kept].iter().cloned().chain(added).collect();
         Ok(Series::from_chunks(self.names.clone(), zone, chunks))
     }
+}
 
-    /// The time zone that this series and `other` have, if one of them has one.
-    pub(crate) fn zone_with(&self, other: &Series) -> Result<Option<Tz>> {
-        match (self.zone, other.zone) {
-            (Some(a), Some(b)) if a != b => Err(Error::Runtime(format!(
-                "points in time zone {} cannot be added to a series in {}",
-                b.name(),
-                a.name()
-            ))),
-            (a, b) => Ok(a.or(b)),
-        }
+/// The time zone of a series in `zone` once points in `added` are in it.
+pub(crate) fn common_zone(zone: Option<Tz>, added: Option<Tz>) -> Result<Option<Tz>> {
+    match (zone, added) {
+        (Some(a), Some(b)) if a != b => Err(Error::Runtime(format!(
+            "points in time zone {} cannot be added to a series in {}",
+            b.name(),
+            a.name()
+        ))),
+        (a, b) => Ok(a.or(b)),
     }
 }
 
@@ -74,8 +74,23 @@ pub(crate) fn appended(
     }
 }
 
+/// The points of the series `value`, held by property `what`, from `from` (inclusive) up to `to`
+/// (exclusive).
+pub(crate) fn part(
+    value: crate::Value,
+    from: Option<i64>,
+    to: Option<i64>,
+    what: impl Fn() -> String,
+) -> Result<Arc<Series>> {
+    match value {
+        crate::Value::Series(s) if from.is_none() && to.is_none() => Ok(s),
+        crate::Value::Series(s) => Ok(Arc::new(s.slice(s.range(from, to)))),
+        other => Err(not_a_series(what(), &other)),
+    }
+}
+
 /// The error for points added to, or read from, property `what` that holds `value`.
-pub(crate) fn not_a_series(what: String, value: &crate::Value) -> Error {
+fn not_a_series(what: String, value: &crate::Value) -> Error {
     Error::Type(format!("{what} is not a SERIES but {}", value.type_name()))
 }
 

@@ -202,7 +202,7 @@ pub(super) fn points_before(times: &[i64], time: i64) -> usize {
 }
 
 /// Collects points in time order into chunks.
-pub(super) struct Points {
+pub(crate) struct Points {
     chunks: Vec<Arc<Chunk>>,
     /// Points that do not fill a chunk yet.
     times: Vec<i64>,

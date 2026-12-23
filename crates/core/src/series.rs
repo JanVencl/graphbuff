@@ -24,7 +24,7 @@ mod changes;
 pub(crate) mod compress;
 mod gaps;
 mod join;
-mod merge;
+pub(crate) mod merge;
 mod resample;
 mod reshape;
 mod rolling;

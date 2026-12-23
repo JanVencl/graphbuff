@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use crate::series::append::appended;
+use crate::series::append::{appended, part};
 use crate::{Error, NodeId, RelId, Result, Series, Value};
 
 mod changes;
@@ -134,6 +134,27 @@ pub trait GraphStore {
 
     /// Sets a property; setting `Value::Null` removes it.
     fn set_relationship_property(&mut self, id: RelId, key: &str, value: Value) -> Result<()>;
+
+    /// The points of the series in property `key` from `from` (inclusive) up to `to` (exclusive);
+    /// `None` leaves that side open. `None` if the entity does not have the property. Fails if
+    /// it holds something other than a series.
+    ///
+    /// Persistent storage reads only the parts of a long series that overlap the range.
+    fn series_range(
+        &self,
+        entity: Entity,
+        key: &str,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<Option<Arc<Series>>> {
+        let value = match entity {
+            Entity::Node(id) => self.node_property(id, key)?,
+            Entity::Relationship(id) => self.relationship_property(id, key)?,
+        };
+        value
+            .map(|v| part(v, from, to, || entity.property(key)))
+            .transpose()
+    }
 
     /// Adds `points` to the series in property `key`, as [`Series::append`] does: a value
     /// replaces the one at its time, a gap does not. The property becomes `points` if the
@@ -507,6 +528,15 @@ impl<T: GraphStore + ?Sized> GraphStore for Box<T> {
     }
     fn set_relationship_property(&mut self, id: RelId, key: &str, value: Value) -> Result<()> {
         (**self).set_relationship_property(id, key, value)
+    }
+    fn series_range(
+        &self,
+        entity: Entity,
+        key: &str,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<Option<Arc<Series>>> {
+        (**self).series_range(entity, key, from, to)
     }
     fn append_series(&mut self, entity: Entity, key: &str, points: &Arc<Series>) -> Result<()> {
         (**self).append_series(entity, key, points)

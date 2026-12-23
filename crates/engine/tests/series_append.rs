@@ -588,8 +588,29 @@ fn compare(g: &dyn GraphStore, entities: &[(Entity, bool)], model: &Model) {
             .range((e, String::new())..(e + 1, String::new()))
             .collect();
         assert!(props.iter().eq(want), "{} {entity:?}", g.describe());
-        for (_, key) in props.keys() {
+        for ((_, key), value) in &props {
             assert!(property(g, *entity, key).is_some());
+            let Plain::Series(names, all) = value else {
+                assert!(g.series_range(*entity, key, None, None).is_err());
+                continue;
+            };
+            let times: Vec<i64> = all.keys().copied().collect();
+            let Some(&last) = times.last() else { continue };
+            let (a, b) = (times[times.len() / 3], times[times.len() / 2]);
+            for (from, to) in [
+                (None, Some(a)),
+                (Some(a), Some(b + 1)),
+                (Some(b), Some(b)),
+                (Some(last), None),
+                (Some(last + 1), None),
+            ] {
+                let part = g.series_range(*entity, key, from, to).unwrap().unwrap();
+                let within = |t: i64| from.is_none_or(|f| t >= f) && to.is_none_or(|e| t < e);
+                let want = all.iter().filter(|(t, _)| within(**t));
+                let want =
+                    Plain::Series(names.clone(), want.map(|(t, v)| (*t, v.clone())).collect());
+                assert!(Plain::of(&Value::Series(part)) == want, "{from:?} {to:?}");
+            }
         }
     }
 }

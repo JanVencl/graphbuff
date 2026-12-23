@@ -21,7 +21,8 @@ From Rust: `DatabaseManager::backup_database`, `restore_database` and `check_dat
 * **Check** (persistent storage only) reads every record and verifies
   adjacency lists in both directions (links, list ends, endpoints, relationship groups of
   dense nodes, degrees and self-loop counts), node, relationship, label and type counts,
-  blob chains and free lists, every B+tree (page use, key order, leaf links) against the
+  blob chains and free lists, the pages of long time series (checksums, order, number of points; an
+  error names the node or relationship and the property), every B+tree (page use, key order, leaf links) against the
   entries the records call for, index counts, and constraints. Lost space (blocks neither
   used nor free) is a warning. 200,000 nodes and 400,000 relationships: check 1.0 s, backup
   0.4 s (102 MiB).

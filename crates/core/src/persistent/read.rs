@@ -216,6 +216,15 @@ impl<P: PageRead> Rd<'_, P> {
 
     /// Property `key` of a node, decoding only that value.
     pub(super) fn node_property(&mut self, rec: &NodeRec, key: Token) -> Result<Option<Value>> {
+        let stored = self.stored_node_property(rec, key)?;
+        stored.map(|v| self.load(v)).transpose()
+    }
+
+    pub(super) fn stored_node_property(
+        &mut self,
+        rec: &NodeRec,
+        key: Token,
+    ) -> Result<Option<Stored>> {
         let m = self.m;
         self.with_blob(rec.blob, |bytes| {
             if bytes.is_empty() {
@@ -231,6 +240,15 @@ impl<P: PageRead> Rd<'_, P> {
 
     /// Property `key` of a relationship, decoding only that value.
     pub(super) fn rel_property(&mut self, rec: &RelRec, key: Token) -> Result<Option<Value>> {
+        let stored = self.stored_rel_property(rec, key)?;
+        stored.map(|v| self.load(v)).transpose()
+    }
+
+    pub(super) fn stored_rel_property(
+        &mut self,
+        rec: &RelRec,
+        key: Token,
+    ) -> Result<Option<Stored>> {
         let m = self.m;
         self.with_blob(rec.blob, |bytes| {
             if bytes.is_empty() {
@@ -248,6 +266,13 @@ impl<P: PageRead> Rd<'_, P> {
             }
             decode_props(&mut Decoder::numbered(bytes, "relationship blob", rec.blob), &m.keys)
         })
+    }
+
+    /// Stored properties by their names, with all of their values.
+    pub(super) fn named(&mut self, props: Props) -> Result<BTreeMap<String, Value>> {
+        let m = self.m;
+        let named = |(k, v)| Ok((m.keys.name(k).to_string(), self.load(v)?));
+        props.into_iter().map(named).collect()
     }
 
     /// The relationships of one adjacency list, in order.
@@ -310,7 +335,7 @@ impl<P: PageRead> Rd<'_, P> {
             let mut kept = Vec::with_capacity(ids.len());
             for id in ids {
                 let Some(props) = self.entity_props(entity, id)? else { continue };
-                let got: Vec<Option<Value>> = keys.iter().map(|k| props.get(k).map(index_key)).collect();
+                let got: Vec<Option<Value>> = keys.iter().map(|k| props.get(k)?.value().map(index_key)).collect();
                 if got.iter().zip(&want).all(|(g, w)| g.as_ref() == Some(w)) {
                     kept.push(id);
                 }
