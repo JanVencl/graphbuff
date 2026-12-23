@@ -211,7 +211,7 @@ fn check_days(days: i64) -> Result<i64> {
 }
 
 /// Adds `months` to a date, clamping the day to the length of the target month.
-fn add_months(days: i64, months: i64) -> Result<i64> {
+pub(crate) fn add_months(days: i64, months: i64) -> Result<i64> {
     if months == 0 {
         return Ok(days);
     }

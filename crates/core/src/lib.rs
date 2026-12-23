@@ -61,7 +61,7 @@ pub use store::{
     CompressionConfig, HnswConfig, IndexDef, IndexEntity, IndexKind, IndexOrder, IndexStats, MAX_INDEX_PROPERTIES, MAX_VECTOR_DIMENSIONS, Scan, Snapshot,
     ValueRange, VectorSimilarity, Analyzer,
 };
-pub use series::{Aggregate, Borders, Duplicates, Fill, Join, Overlap, Series, SeriesBuilder, SeriesPoint, Total};
+pub use series::{Aggregate, Borders, Duplicates, Fill, Join, Overlap, Series, SeriesBuilder, SeriesPoint, Total, Window};
 pub use spatial::{Crs, Point};
 pub use temporal::{Duration, Temporal, TemporalKind};
 pub use tz::Tz;

@@ -2,6 +2,7 @@
 //!
 //! * [`parse_step`] reads a period as a [`Duration`].
 //! * [`Period`] is one that makes sensible buckets, and [`Buckets`] finds the bucket of a time.
+//! * [`Before`] finds the time one step before another.
 //!
 //! # Buckets
 //!
@@ -18,7 +19,8 @@
 use std::ops::Range;
 
 use crate::temporal::{
-    Duration, NANOS_PER_DAY, NANOS_PER_SECOND, civil_from_days, days_from_civil,
+    Duration, NANOS_PER_DAY, NANOS_PER_SECOND, Temporal, add_months, civil_from_days,
+    days_from_civil,
 };
 use crate::tz::{Stretch, Tz};
 use crate::{Error, Result};
@@ -186,11 +188,7 @@ impl Buckets {
             period,
             zone,
             offset: Offset::default(),
-            last: Stretch {
-                offset: 0,
-                from: 0,
-                until: 0,
-            },
+            last: NOWHERE,
         }
     }
 
@@ -335,13 +333,92 @@ impl Buckets {
     }
 
     fn stretch(&mut self, time: i128) -> Stretch {
-        if !(from(&self.last)..until(&self.last)).contains(&time) {
-            let second = time.div_euclid(SECOND);
-            let second = second.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
-            self.last = self.zone.stretch(second);
-        }
-        self.last
+        around(&mut self.last, self.zone, time)
     }
+}
+
+/// Finds the times that are a step earlier than others, as [`Temporal::plus`] does. Fast when
+/// the times are close to each other.
+#[derive(Clone, Debug)]
+pub struct Before {
+    /// The step back.
+    back: Duration,
+    zone: Zone,
+    /// The stretches of the zone that were used last, for times and for those earlier ones.
+    here: Stretch,
+    there: Stretch,
+    /// A day, and the one that many months and days before.
+    day: Option<(i64, i64)>,
+}
+
+impl Before {
+    /// `step` has no negative part. Months and days follow the calendar of `zone`, or UTC.
+    pub fn new(step: Duration, zone: Option<Tz>) -> Before {
+        let back = Duration::from_nanos(-step.months, -step.days, -clock_nanos(&step));
+        Before {
+            // Only a step as long as all time fails to turn around.
+            back: back.unwrap_or(Duration {
+                months: i64::MIN,
+                ..step
+            }),
+            zone: zone.into(),
+            here: NOWHERE,
+            there: NOWHERE,
+            day: None,
+        }
+    }
+
+    /// The instant one step before `time`. One before all others if no date is so early.
+    pub fn of(&mut self, time: i64) -> i128 {
+        let time = i128::from(time);
+        if self.back.months == 0 && self.back.days == 0 {
+            return time + clock_nanos(&self.back);
+        }
+        self.by_day(time).unwrap_or(i128::MIN / 2)
+    }
+
+    fn by_day(&mut self, time: i128) -> Result<i128> {
+        let offset = around(&mut self.here, self.zone, time).offset;
+        let clock = time + i128::from(offset) * SECOND;
+        let day = clock.div_euclid(DAY) as i64;
+        let earlier = match self.day {
+            Some((of, earlier)) if of == day => earlier,
+            _ => add_months(day, self.back.months)?.saturating_add(self.back.days),
+        };
+        self.day = Some((day, earlier));
+        // The same time of that day, if it has the same offset. Otherwise the clocks may have
+        // skipped it, or shown it twice.
+        let there = time - i128::from(day - earlier) * DAY;
+        if around(&mut self.there, self.zone, there).offset == offset {
+            return Ok(there + clock_nanos(&self.back));
+        }
+        let time = match self.zone {
+            Zone::Named(zone) => Temporal::at_instant_in(time, zone)?,
+            Zone::Fixed(_) => Temporal::from_epoch_nanos(time)?,
+        };
+        match time.plus(&self.back)?.canonical() {
+            Temporal::DateTime { days, nanos, .. } => {
+                Ok(i128::from(days) * DAY + i128::from(nanos))
+            }
+            _ => unreachable!("a zoned date-time"),
+        }
+    }
+}
+
+/// A stretch of no time.
+const NOWHERE: Stretch = Stretch {
+    offset: 0,
+    from: 0,
+    until: 0,
+};
+
+/// The stretch of `zone` around `time`. `last` is the one used before.
+fn around(last: &mut Stretch, zone: Zone, time: i128) -> Stretch {
+    if !(from(last)..until(last)).contains(&time) {
+        let second = time.div_euclid(SECOND);
+        *last = zone.stretch(second.clamp(i64::MIN.into(), i64::MAX.into()) as i64);
+    }
+    *last
 }
 
 /// The first instant of `stretch`. If it has no start, one before all others.
@@ -363,7 +440,6 @@ fn until(stretch: &Stretch) -> i128 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Temporal;
 
     const MINUTE: i128 = 60 * SECOND;
 
@@ -808,5 +884,41 @@ mod tests {
         let start = instant("2024-01-01T23:00Z");
         assert_eq!(days.around(start), start..start + DAY);
         assert_eq!(days.around(start - 1).end, start);
+    }
+
+    /// Around every change of clocks and end of a month, the same as the calendar gives.
+    #[test]
+    fn times_before_are_those_of_the_calendar() {
+        for name in [
+            "Europe/Prague",
+            "America/Havana",
+            "Australia/Lord_Howe",
+            "Pacific/Apia",
+        ] {
+            let tz = Tz::find(name).unwrap();
+            for step in ["P1D", "P20D", "P1M", "P3M1D", "P1DT5H", "P1Y", "P9000Y"] {
+                let step = duration(step);
+                let mut before = Before::new(step, Some(tz));
+                let first = instant("2011-01-30T00:07Z");
+                for i in 0..40_000 {
+                    let time = first + i * 23 * MINUTE;
+                    let by_calendar = Temporal::at_instant_in(time, tz).unwrap();
+                    let by_calendar = by_calendar.plus(&step.negate().unwrap()).unwrap();
+                    let Temporal::DateTime { days, nanos, .. } = by_calendar.canonical() else {
+                        unreachable!()
+                    };
+                    let want = i128::from(days) * DAY + i128::from(nanos);
+                    assert_eq!(before.of(time as i64), want, "{step} in {name} at {time}");
+                }
+            }
+        }
+        let mut never = Before::new(
+            Duration {
+                months: i64::MAX,
+                ..Duration::default()
+            },
+            None,
+        );
+        assert!(never.of(0) < i128::from(i64::MIN));
     }
 }

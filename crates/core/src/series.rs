@@ -26,6 +26,7 @@ mod join;
 mod merge;
 mod resample;
 mod reshape;
+mod rolling;
 
 pub use aggregate::{Aggregate, percentile_cont, stdev};
 pub use changes::Total;
@@ -33,6 +34,7 @@ pub use gaps::{Fill, between};
 pub use join::Join;
 pub use merge::Overlap;
 pub use resample::Borders;
+pub use rolling::Window;
 
 /// The most points in one [`Chunk`].
 pub const CHUNK_POINTS: usize = 1024;

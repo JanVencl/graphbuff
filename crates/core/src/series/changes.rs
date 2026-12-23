@@ -123,10 +123,10 @@ impl Series {
 }
 
 /// A sum with the rounding errors made so far.
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Sum {
-    sum: f64,
-    lost: f64,
+    pub sum: f64,
+    pub lost: f64,
 }
 
 impl Sum {

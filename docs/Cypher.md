@@ -861,6 +861,60 @@ RETURN ts.toRows(ts.ohlc(trades, '1h'))
 * **Other options** are those of `ts.resample`, except `agg`, and so are the periods. A period with
   points but no price has gaps for the prices, and still its volume
 
+### Rolling windows
+
+`ts.rolling(s, window, agg, options)` gives an aggregate over a window that ends at each point, such as
+a moving average. It has a point at the same time as every point of `s`, so `ts.join` puts both side
+by side:
+
+```cypher
+WITH ts.create(
+  [date('2024-01-02'), date('2024-01-03'), date('2024-01-04'), date('2024-01-05')],
+  {close: [100, 104, 103, 108]}
+) AS prices
+RETURN ts.toRows(ts.join([prices, ts.rolling(prices, 3, 'avg')], {prefixes: ['', 'avg_']}))
+```
+```json
+[{"avg_close":null,"close":100.0,"time":"2024-01-02T00:00Z"},
+ {"avg_close":null,"close":104.0,"time":"2024-01-03T00:00Z"},
+ {"avg_close":102.33333333333333,"close":103.0,"time":"2024-01-04T00:00Z"},
+ {"avg_close":105.0,"close":108.0,"time":"2024-01-05T00:00Z"}]
+```
+
+`ts.expanding(s, agg, options)` takes all points up to and including each one, as for the highest price
+so far:
+
+```cypher
+WITH ts.create([1, 2, 3], {close: [100, 104, 103]}, {unit: 's'}) AS prices
+RETURN {
+  highest: ts.values(ts.expanding(prices, 'max')),
+  two_seconds: ts.last(ts.rolling(prices, '2s', ['min', 'max']))
+}
+```
+```json
+{"highest":[100.0,104.0,104.0],
+ "two_seconds":{"close_max":104.0,"close_min":103.0,"time":"1970-01-01T00:00:03Z"}}
+```
+
+* **A number as the window** counts points, the one it ends at included, whether they have values or
+  gaps
+* **A string or a duration as the window** is a time, such as `'1h'`, `'20d'` or `duration('P1M')`. The
+  window has the points later than that long before, so `'1h'` at 10:00 starts after 09:00 and
+  includes 10:00. Days and months follow the calendar in the time zone of the series, or UTC: a day
+  before 12:00 is 12:00, also if the clocks changed between. Windows never go back to points that
+  one before has left
+* **`agg`** is the name of an aggregate, a list of them or a map with those of each column, as in
+  [`ts.resample`](#resampling-time-series), and gives columns of the same names. It must be given
+* **Option `minPoints`** is the fewest values that a window needs, or else the result is a gap. Gaps
+  are not values. It is the number of points for a window of points, and 1 for a window of time and
+  for `ts.expanding`. `'count'` always tells how many values there are, also below that
+* **Precision:** the results are those of `ts.resample` for the same values. For `'sum'`, `'avg'` and
+  `'stdev'` the last digits can differ. A value that has left the window has no effect at all, however
+  large it was, and equal values have a deviation of exactly 0
+* **Speed:** a point takes the same time however long the window is, except for `'median'`, where it
+  grows slowly
+* **Null** as the series or the window gives null
+
 ## Not supported
 
 What is missing fails rather than giving a wrong result. Features graphbuff knows about
