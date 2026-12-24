@@ -236,6 +236,106 @@ fn steps_as_strings() {
     );
 }
 
+/// From the last day of a month, steps of months go to last days.
+#[test]
+fn ends_of_months() {
+    // 41 last days, `months` apart and at the time of day of `first`, less those in `out`.
+    let count = |first: &str, months: i64, zone: &str, out: &str, step: &str, expected: &str| {
+        let i = format!("i IN range(0, 40) WHERE NOT i IN {out}");
+        let next = format!("localdatetime('{first}') + duration({{months: i * {months} + 1}})");
+        let s =
+            format!("ts.create([{i} | {next} - duration('P1D')], [{i} | i], {{timezone: {zone}}})");
+        gives(
+            &format!("[g IN ts.gaps({s}, '{step}') | g.missing]"),
+            expected,
+        );
+    };
+    for zone in ["'UTC'", "'Europe/Prague'", "'America/New_York'"] {
+        for first in ["2023-01-01T00:00", "2023-01-01T16:00", "2023-02-01T23:59"] {
+            for (months, step) in [(1, "1mo"), (2, "2mo"), (3, "1q"), (12, "1y")] {
+                count(first, months, zone, "[]", step, "[]");
+                count(first, months, zone, "[3, 4, 9]", step, "[2,1]");
+            }
+        }
+    }
+    let dates = |dates: &str| format!("ts.create([d IN {dates} | date(d)], [d IN {dates} | 1])");
+    for (points, step, expected) in [
+        ("['2024-01-31', '2024-03-31']", "'1mo'", "[1]"),
+        ("['2023-02-28', '2024-02-29']", "'1y'", "[]"),
+        ("['2023-02-28', '2025-02-28']", "'1y'", "[1]"),
+        // Series on the 28th, 29th and 30th, where February has no such day.
+        (
+            "['2023-01-28', '2023-02-28', '2023-03-28', '2023-05-28']",
+            "'1mo'",
+            "[1]",
+        ),
+        (
+            "['2023-01-29', '2023-02-28', '2023-03-29', '2023-05-29']",
+            "'1mo'",
+            "[1]",
+        ),
+        (
+            "['2023-01-30', '2023-02-28', '2023-03-30', '2023-04-30', '2023-06-30']",
+            "'1mo'",
+            "[1]",
+        ),
+        (
+            "['2023-02-28', '2023-05-28', '2023-08-28']",
+            "'1mo'",
+            "[2,2]",
+        ),
+        (
+            "['2023-02-28', '2023-05-30', '2023-08-30']",
+            "'1mo'",
+            "[2,2]",
+        ),
+        // Other days, and steps with days, are as far on as they say.
+        ("['2023-02-27', '2023-03-28']", "'1mo'", "[1]"),
+        ("['2023-02-28', '2023-03-31']", "duration('P1M1D')", "[1]"),
+    ] {
+        let s = dates(points);
+        gives(
+            &format!("[g IN ts.gaps({s}, {step}) | g.missing]"),
+            expected,
+        );
+    }
+}
+
+/// `ts.gaps` finds as many missing points as `ts.asFreq` adds.
+#[test]
+fn agrees_with_as_freq() {
+    let mut state = 7_u64;
+    let mut random = |below: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % below
+    };
+    let db = Database::in_memory();
+    for round in 0..200 {
+        let zone = ["UTC", "Europe/Prague", "America/New_York"][random(3) as usize];
+        let step = ["1mo", "2mo", "1q", "1y", "5mo"][round % 5];
+        // A day from the start of the month, or the last one.
+        let (day, hour) = (random(29) as i64 - 1, 4 + random(20));
+        let out: Vec<u64> = (0..30).filter(|_| random(4) == 0).collect();
+        let query = format!(
+            "WITH ts.times(ts.asFreq(ts.create([], [], {{timezone: '{zone}'}}), '{step}', \
+               {{offset: duration({{days: {day}, hours: {hour}}}), \
+                from: date('1980-01-01'), to: date('2000-01-01')}})) AS all \
+             WITH [i IN range(0, size(all) - 1) WHERE NOT i IN {out:?} | all[i]] AS times \
+             WITH ts.create(times, [t IN times | 1], {{timezone: '{zone}'}}) AS s \
+             RETURN size(ts.asFreq(s, '{step}')) - size(s), \
+               reduce(n = 0, g IN ts.gaps(s, '{step}') | n + g.missing)"
+        );
+        let row = db
+            .execute(&query)
+            .unwrap_or_else(|e| panic!("{query}: {e}"))
+            .rows
+            .remove(0);
+        assert_eq!(row[0], row[1], "round {round}: {query}");
+    }
+}
+
 #[test]
 fn nulls_and_empty_series() {
     let one_gap = "ts.create([0], [null], {unit: 's'})";
