@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use graphbuff_core::interrupt::Check;
+use graphbuff_core::period::Before;
 use graphbuff_core::temporal::{Duration, NANOS_PER_DAY, NANOS_PER_SECOND, Temporal};
 use graphbuff_core::{Duplicates, Error, Result, Series, Value};
 
@@ -85,6 +86,11 @@ pub(super) fn tail(args: &[Value]) -> Result<Value> {
             if start > last.into() {
                 return Err(negative());
             }
+            // Back from the last day of a month as the windows of ts.rolling().
+            let start = match (d.months, d.days, d.seconds, d.nanos) {
+                (1.., 0, 0, 0) => Before::window(*d, s.zone()).of(last),
+                _ => start,
+            };
             // The point at the start is not within the duration any more.
             Ok(points_before(s, start + 1))
         }

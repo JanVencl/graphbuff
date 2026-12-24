@@ -553,7 +553,10 @@ RETURN ts.rename(ts.create([0], {bid: [2], ask: [1]}, {unit: 's'}), {bid: 'ask',
   `from`, the series is empty
 * **Durations** with months or days follow the calendar of the series' zone, or UTC without one: a day
   may have 23 or 25 hours. The point exactly as long ago as the duration is not in `ts.tail`, so
-  `duration('PT5M')` gives 5 points of a series with one a minute
+  `duration('PT5M')` gives 5 points of a series with one a minute. In `ts.tail`, months go back from the last
+  day of a month to a last day, as in the [windows](#rolling-windows) of `ts.rolling`
+* **Months in `ts.shift`** move each point to the same day of another month, as in `date + duration`: from
+  28 February to 28 March. So a series on last days of months does not stay one
 * **Points that meet** after `ts.shift` are an error, unless the option `duplicates` says to keep the
   `'last'` or the `'first'` of them. 30 and 31 January both move to the end of February with
   `duration('P1M')`. With a time zone, days can bring together times in the hour that the clocks
@@ -1215,6 +1218,10 @@ RETURN {
   includes 10:00. Days and months follow the calendar in the time zone of the series, or UTC: a day
   before 12:00 is 12:00, also if the clocks changed between. Windows never go back to points that
   one before has left
+* **Ends of months:** from the last day of a month, a window of months (or quarters, or years) goes back to a
+  last day: at 30 April, `'1mo'` starts after 31 March, not after 30 March. So it has the days of April, or
+  one point of a series on last days, and `'3mo'` has three. From other days, and with days or a time in the
+  window as in `duration('P1M1D')`, months go back to the same day
 * **`agg`** is the name of an aggregate, a list of them or a map with those of each column, as in
   [`ts.resample`](#resampling-time-series), and gives columns of the same names. It must be given
 * **Option `minPoints`** is the fewest values that a window needs, or else the result is a gap. Gaps

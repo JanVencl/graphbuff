@@ -92,7 +92,8 @@ fn columns_are_named_as_in_resample() {
     }
 }
 
-/// A day back is 23 hours when clocks went forward, and a month back ends with the month.
+/// A day back is 23 hours when clocks went forward, and a month back from the end of February
+/// is the end of January.
 #[test]
 fn time_follows_the_calendar_of_the_zone() {
     let count = |times: &str, zone: &str, window: &str| {
@@ -106,7 +107,74 @@ fn time_follows_the_calendar_of_the_zone() {
     gives(&count(hours, "null", "1d"), "[1.0,2.0,3.0,3.0]");
     let days =
         "['2024-01-31T00:00Z', '2024-02-01T00:00Z', '2024-02-29T00:00Z', '2024-03-31T00:00Z']";
-    gives(&count(days, "null", "1mo"), "[1.0,2.0,3.0,1.0]");
+    gives(&count(days, "null", "1mo"), "[1.0,2.0,2.0,1.0]");
+}
+
+/// From the last day of a month, windows of months and `ts.tail` go back to a last day.
+#[test]
+fn months_back_from_a_last_day() {
+    let db = Database::in_memory();
+    // How many points there are in each window, and in that of `ts.tail` up to each point.
+    let counts = |times: &str, zone: &str, window: &str| {
+        let query = format!(
+            "WITH {times} AS times \
+             WITH ts.create(times, [t IN times | 1], {{timezone: '{zone}'}}) AS s \
+             RETURN [n IN ts.values(ts.rolling(s, duration('{window}'), 'count')) | toInteger(n)], \
+               [t IN ts.times(s) | \
+                 size(ts.tail(ts.slice(s, null, t + duration('PT1S')), duration('{window}')))]"
+        );
+        let row = db.execute(&query).unwrap().rows.remove(0);
+        assert_eq!(row[0], row[1], "ts.tail differs: {query}");
+        let mut text = String::new();
+        json::write_row(&mut text, &row[..1]);
+        text
+    };
+    for zone in ["UTC", "Europe/Prague", "America/New_York"] {
+        for time in ["00:00", "02:30", "16:00", "23:59:59"] {
+            // Points on the last day of 40 months, or on the 28th, 29th or 30th, which February
+            // moves to its last day.
+            for day in ["last", "28", "29", "30"] {
+                let times = match day {
+                    "last" => format!(
+                        "[i IN range(1, 40) | localdatetime('2022-12-01T{time}') \
+                         + duration({{months: i}}) - duration('P1D')]"
+                    ),
+                    day => format!(
+                        "[i IN range(1, 40) | localdatetime('2022-12-{day}T{time}') \
+                         + duration({{months: i}})]"
+                    ),
+                };
+                for (window, points) in [("P1M", 1), ("P2M", 2), ("P3M", 3), ("P1Y", 12)] {
+                    let want: Vec<String> =
+                        (1..=40).map(|i: i32| i.min(points).to_string()).collect();
+                    assert_eq!(
+                        counts(&times, zone, window),
+                        format!("[[{}]]", want.join(",")),
+                        "{day} {time} {zone} {window}"
+                    );
+                }
+            }
+        }
+        // Every day: at the end of a month, those of that month.
+        let days =
+            "[i IN range(0, 1500) | localdatetime('2023-01-01T12:00') + duration({days: i})]";
+        let query = format!(
+            "WITH {days} AS days \
+             WITH ts.rolling(ts.create(days, [d IN days | 1], {{timezone: '{zone}'}}), '1mo', 'count') AS s \
+             UNWIND ts.toRows(s) AS row WITH row \
+             WHERE (row.time + duration('P1D')).day = 1 AND row.value <> row.time.day \
+             RETURN count(*)"
+        );
+        assert_eq!(
+            db.execute(&query).unwrap().rows[0][0].as_int(),
+            Some(0),
+            "{zone}"
+        );
+    }
+    // Not with days in the window: from 30 March and 29 March on.
+    let ends = "[date('2024-03-30'), date('2024-03-31'), date('2024-04-30')]";
+    assert_eq!(counts(ends, "UTC", "P1M"), "[[1,2,1]]");
+    assert_eq!(counts(ends, "UTC", "P1M1D"), "[[1,2,3]]");
 }
 
 #[test]
