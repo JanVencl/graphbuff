@@ -4,14 +4,14 @@
 use std::ops::Range;
 
 use graphbuff_core::interrupt::{Check, list};
-use graphbuff_core::temporal::{Duration, NANOS_PER_SECOND};
+use graphbuff_core::temporal::{Duration, NANOS_PER_SECOND, Temporal, civil_from_days};
 use graphbuff_core::{Error, Fill, Result, Series, Value};
 
 use super::super::arity;
 use super::super::options::Options;
 use super::period::{positive, step_arg};
 use super::read::{column, date_time, series_arg};
-use super::reshape::{fixed_nanos, made, plus, wrong_type};
+use super::reshape::{fixed_nanos, made, plus, wrong_type, zoned};
 
 /// The columns that the option `columns` names, or all.
 fn columns_option(function: &str, options: &Options<'_>, s: &Series) -> Result<Vec<usize>> {
@@ -118,14 +118,21 @@ pub(super) fn gaps(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
 }
 
 /// How many times one, two or more `step`s after `from` are before `to`, by the calendar.
-/// Each is counted from `from`, so that months after the 31st do not drift to the 28th.
+/// Each is counted from `from`, so that months after the 31st do not drift to the 28th. Steps of
+/// only months go from the last day of a month to last days.
 fn steps_between(s: &Series, from: i64, to: i64, step: &Duration) -> i128 {
+    let only_months = step.days == 0 && step.seconds == 0 && step.nanos == 0;
+    // From the first day of the next month, one day less makes last days.
+    let (from, back) = match only_months.then(|| after_month(s, from)).flatten() {
+        Some(first) => (first, 1),
+        None => (from, 0),
+    };
     let before = |n: i64| {
         let nanos =
             i128::from(step.seconds) * i128::from(NANOS_PER_SECOND) + i128::from(step.nanos);
         Duration::from_nanos(
             step.months.saturating_mul(n),
-            step.days.saturating_mul(n),
+            step.days.saturating_mul(n) - back,
             nanos * i128::from(n),
         )
         .and_then(|steps| plus(s, from, &steps))
@@ -148,4 +155,14 @@ fn steps_between(s: &Series, from: i64, to: i64, step: &Duration) -> i128 {
         }
     }
     low.into()
+}
+
+/// The time a day after `time`, if that is on the last day of a month.
+fn after_month(s: &Series, time: i64) -> Option<i64> {
+    let Ok(Temporal::DateTime { days, .. }) = zoned(s, time) else {
+        return None;
+    };
+    let (.., day) = civil_from_days(days + 1);
+    let next = (day == 1).then(|| plus(s, time, &Duration::from_nanos(0, 1, 0).ok()?).ok());
+    i64::try_from(next??).ok()
 }

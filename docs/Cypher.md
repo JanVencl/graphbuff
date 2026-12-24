@@ -616,9 +616,12 @@ RETURN {
 * **Missing points** are the times one step, two steps and so on after `from` that are before `to`.
   Steps are durations or [periods](#periods) such as `'5m'`, `'1d'` or `'1mo'`, here also longer than
   a day in hours. With months or days, they follow the calendar of the series' zone, or UTC without
-  one. `ts.gaps`
-  knows no weekends or holidays, and does not see what is missing before the first point or after the
-  last
+  one. `ts.gaps` knows no weekends or holidays, and does not see what is missing before the first point
+  or after the last
+* **Ends of months:** from the last day of a month, a step of months (or quarters, or years) goes to a last
+  day: from 29 February to 31 March, and not to 29 March. So points at the end of each month have no false
+  gaps, nor have those on the 29th or 30th that February moves to its last day. From other days, and with
+  days or a time in the step as in `duration('P1M1D')`, months go to the same day
 * **Null** instead of the series, the filling or the step gives null. An empty series works
 
 ### Changes and running totals

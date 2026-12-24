@@ -104,13 +104,17 @@ pub(super) fn tail(args: &[Value]) -> Result<Value> {
     }
 }
 
+/// `time` in the zone of `s`, or UTC without one.
+pub(super) fn zoned(s: &Series, time: i64) -> Result<Temporal> {
+    match s.zone() {
+        Some(zone) => Temporal::at_instant_in(time.into(), zone),
+        None => Temporal::from_epoch_nanos(time.into()),
+    }
+}
+
 /// The instant `d` after `time`, by the calendar of the zone of `s`, or UTC without one.
 pub(super) fn plus(s: &Series, time: i64, d: &Duration) -> Result<i128> {
-    let time = match s.zone() {
-        Some(zone) => Temporal::at_instant_in(time.into(), zone)?,
-        None => Temporal::from_epoch_nanos(time.into())?,
-    };
-    Ok(utc_nanos(&time.plus(d)?))
+    Ok(utc_nanos(&zoned(s, time)?.plus(d)?))
 }
 
 /// The nanoseconds of `d`, if it is always as long in `s`: months need a calendar, and so do
