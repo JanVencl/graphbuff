@@ -26,6 +26,7 @@ mod changes;
 pub(crate) mod compress;
 mod gaps;
 mod gather;
+mod grid;
 mod join;
 pub(crate) mod merge;
 mod resample;

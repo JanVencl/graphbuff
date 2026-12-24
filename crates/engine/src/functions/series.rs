@@ -9,6 +9,7 @@
 //! * [`combine`]: the functions that make one series of several, `ts.merge` and `ts.join`.
 //! * [`gaps`]: the functions about gaps, such as `ts.fill`.
 //! * [`gather`]: the aggregates that make one series of many, such as `ts.sumAll`.
+//! * [`grid`]: `ts.asFreq` and `ts.inferPeriod`, for series with a point at every step of a period.
 //! * [`period`]: periods such as `'5m'`, and `ts.bucket`.
 //! * [`json`]: `ts.fromJson` and `ts.toJson`.
 //! * [`read`]: the functions that read a series, such as `ts.toRows` and `ts.at`.
@@ -34,6 +35,7 @@ mod combine;
 mod edit;
 mod gaps;
 mod gather;
+mod grid;
 mod json;
 mod period;
 mod range;
@@ -93,6 +95,8 @@ pub(super) fn series_function(
         "ts.gaps" => gaps::gaps(args, interrupt).map(Some),
         "ts.bucket" => period::bucket(args).map(Some),
         "ts.resample" => resample::resample(args, interrupt).map(Some),
+        "ts.asfreq" => grid::as_freq(args, interrupt).map(Some),
+        "ts.inferperiod" => grid::infer_period(args, interrupt).map(Some),
         "ts.ohlc" => resample::ohlc(args, interrupt).map(Some),
         "ts.rolling" => rolling::rolling(args, interrupt).map(Some),
         "ts.expanding" => rolling::expanding(args, interrupt).map(Some),

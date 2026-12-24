@@ -24,6 +24,8 @@ the same notes.
     `ts.cumMax`, `ts.cumMin`.
   - **Periods** such as `'5m'`, `'1d'` and `'1mo'`, which follow the calendar of a time zone:
     `ts.resample` makes one point of each, `ts.ohlc` bars of prices, and `ts.bucket` groups rows by them.
+  - **Regular steps:** `ts.asFreq` adds the points that are missing in every hour, day or month, with gaps or
+    filled, and `ts.inferPeriod` finds the period of a series.
   - **Windows:** `ts.rolling` gives moving averages and other aggregates over the last points or time, and
     `ts.expanding` over all so far. The time per point does not grow with the window, except a little
     for the median.

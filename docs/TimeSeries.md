@@ -331,6 +331,27 @@ RETURN ts.toRows(ts.ohlc(trades, '1m'))
  {"close": 99.0, "high": 99.0, "low": 99.0, "open": 99.0, "time": "2024-01-02T09:01Z", "volume": 2.0}]
 ```
 
+### A full calendar
+
+`ts.asFreq` adds the days without a point, here each with the price of the day before:
+
+```cypher
+MATCH (s:Stock {symbol: 'ACME'})
+WITH ts.select(s.prices, 'close') AS close
+RETURN ts.inferPeriod(close) AS period, ts.toRows(ts.tail(ts.asFreq(close, '1d', {fill: 'previous'}), 5)) AS days
+```
+```json
+["1d", [{"close": 103.0, "time": "2024-01-05T00:00Z"},
+        {"close": 103.0, "time": "2024-01-06T00:00Z"},
+        {"close": 103.0, "time": "2024-01-07T00:00Z"},
+        {"close": 110.0, "time": "2024-01-08T00:00Z"},
+        {"close": 108.0, "time": "2024-01-09T00:00Z"}]]
+```
+
+Without `fill`, the new days are gaps. A point that is not at the start of a day would be an error, so that
+none gets lost; `ts.resample` makes one per day first. More under
+[Regular steps](Cypher.md#regular-steps).
+
 ### Rolling windows
 
 `ts.rolling` gives an aggregate over the last points, or over the last time such as `'20d'`, at each
@@ -750,6 +771,7 @@ three lists (times, prices, volumes), and as the text of a JSON list of objects.
 | `s.prices * 2.5`, one column | 0.01 | 0.2 |
 | One series plus another | 0.02 | 0.4 |
 | `ts.asof` with ten times as many quotes, two columns | 0.3 | 4.8 |
+| `ts.asFreq` where every tenth minute is missing | 0.7 | 7.6 |
 | `ts.sumAll` of 100 series | 2.2 | 46 |
 | The same by way of `ts.toRows`, `sum` and `ts.collect` | 944 | |
 

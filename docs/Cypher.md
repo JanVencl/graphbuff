@@ -1104,6 +1104,75 @@ RETURN ts.toRows(ts.ohlc(trades, '1h'))
 * **Other options** are those of `ts.resample`, except `agg`, and so are the periods. A period with
   points but no price has gaps for the prices, and still its volume
 
+### Regular steps
+
+`ts.asFreq(s, period, options)` gives a series a point at every step of a [period](#periods), from the first
+point to the last. The new points are gaps, or what `fill` makes of them:
+
+```cypher
+WITH ts.create([date('2024-01-03'), date('2024-01-04'), date('2024-01-05'), date('2024-01-08')], {close: [104, 103, 105, 110]}) AS s
+RETURN {
+  days: ts.toRows(ts.tail(ts.asFreq(s, '1d'), 4)),
+  carried: ts.values(ts.asFreq(s, '1d', {fill: 'previous', limit: 1})),
+  week: ts.values(ts.asFreq(s, '1d', {from: date('2024-01-02'), to: date('2024-01-10')})),
+  period: ts.inferPeriod(s)
+}
+```
+```json
+{"carried":[104.0,103.0,105.0,105.0,null,110.0],
+ "days":[{"close":105.0,"time":"2024-01-05T00:00Z"},
+         {"close":null,"time":"2024-01-06T00:00Z"},
+         {"close":null,"time":"2024-01-07T00:00Z"},
+         {"close":110.0,"time":"2024-01-08T00:00Z"}],
+ "period":"1d",
+ "week":[null,104.0,103.0,105.0,null,null,110.0,null]}
+```
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `fill` | gaps | what new points get: `'previous'`, `'next'`, `'linear'` or a number, as in `ts.fill` |
+| `limit` | none | the most new points in a row to fill, as in `ts.fill` |
+| `from` | the first point | adds the steps from this time on |
+| `to` | the last point | adds the steps before this time |
+| `timezone` | that of the series | the time zone for the periods, and of the new series |
+| `offset` | see below | moves the start of every period, as in `ts.bucket` |
+| `unit` | none | the unit of `from` and `to` if they are integers: `'s'`, `'ms'`, `'us'` or `'ns'` |
+
+* **Steps** are where `ts.resample` has the starts of its periods, with the same time zone and offset. So
+  they follow the calendar over changes of the clocks, ends of months and leap years
+* **Other starts:** if the points are not there, but all at the same place in their period, that is where the
+  steps are: daily points at 16:00 get steps at 16:00, and months counted from their last day get steps on
+  last days. `ts.resample` needs the option `offset` for the same periods. With `offset` here too, only
+  that one is tried
+* **A point between the steps** is an error, so that none is lost. `ts.resample` with the same period makes
+  one point of each period first, and tells how
+* **`fill`** is for new points only, as in `ts.join`: gaps that points of the series have stay, and one next
+  to new points counts as the value there. `ts.fill(ts.asFreq(s, '1d'), 'previous')` fills both
+* **`from` and `to`** only add steps. They never remove points, which `ts.slice` does. New points before the
+  first one have no value before them, so only `'next'` or a number fills them. An empty series with
+  both gets all steps between, and stays empty otherwise
+* **Back again:** `ts.resample` to the longer period gives back the values of a series after `ts.asFreq` to a
+  shorter one that fits into it, such as `'1h'` into `'1d'`, if the points are at the usual starts of the
+  longer one. This is so with the aggregates
+  `'first'`, `'last'`, `'min'`, `'max'`, `'sum'`, `'avg'` and `'median'` without `fill`; `'first'`, `'last'`,
+  `'min'`, `'max'` and `'median'` with `'previous'` (`'avg'` up to the last digit); `'first'` with
+  `'linear'`, and with `'next'` or a number if the series has no gaps. Longer periods that the series did
+  not have are then points too, as in `ts.asFreq` with the longer period
+* **Size:** more than 100 million steps are an error, before any is made
+* **Null** as the series or the period gives null
+
+`ts.inferPeriod(s)` gives the period of a series as a string, such as `'5m'`, `'1d'` or `'1mo'`, which these
+functions take, or null if there is none:
+
+* **The period** is one at whose steps all points are, as `ts.asFreq` finds them, and more than half of the
+  points must be one step after the one before. The longest unit comes first: `'1mo'`, not `'31d'`
+* **Missing points** do not matter as long as they are fewer than that. So prices on working days have the
+  period `'1d'`, and `ts.asFreq(s, ts.inferPeriod(s))` adds the weekends
+* **Without missing points,** that changes nothing
+* **No period:** fewer than three points, or times without a pattern. Also steps that the calendar does not
+  have: the 30th of each month, as February has none, and `'7h'` going on over midnight, where
+  [periods](#periods) start again
+
 ### Rolling windows
 
 `ts.rolling(s, window, agg, options)` gives an aggregate over a window that ends at each point, such as
