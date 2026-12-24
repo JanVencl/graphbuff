@@ -49,7 +49,11 @@ fn list_arg<'v>(function: &str, arg: &'v Value) -> Result<Option<Vec<Option<&'v 
 
 /// The time zone for a series made of `series`: `chosen` if given, or else the one that all of
 /// them with a zone have.
-fn common_zone(function: &str, series: &[&Series], chosen: Option<Tz>) -> Result<Option<Tz>> {
+pub(super) fn common_zone(
+    function: &str,
+    series: &[&Series],
+    chosen: Option<Tz>,
+) -> Result<Option<Tz>> {
     if chosen.is_some() {
         return Ok(chosen);
     }
@@ -69,6 +73,44 @@ pub(super) fn zones_differ(function: &str, a: Tz, b: Tz) -> Error {
         a.name(),
         b.name()
     ))
+}
+
+/// Fails unless the option `prefixes` has a string for each of `series` series.
+pub(super) fn one_each(function: &str, prefixes: Option<&[&str]>, series: usize) -> Result<()> {
+    match prefixes {
+        Some(prefixes) if prefixes.len() != series => Err(Error::Runtime(format!(
+            "{function}(): option `prefixes` must have one string per series, but there are {} \
+             for {series}",
+            prefixes.len(),
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// The names for the columns of all `series`, with a prefix for those of each, and that of one
+/// `more` column. No two may be the same.
+pub(super) fn joined_names(
+    function: &str,
+    series: &[&Series],
+    prefixes: Option<&[&str]>,
+    more: Option<&str>,
+) -> Result<Vec<Arc<str>>> {
+    let mut names: Vec<Arc<str>> = Vec::new();
+    for (i, s) in series.iter().enumerate() {
+        match prefixes.map_or("", |p| p[i]) {
+            "" => names.extend(s.names().iter().cloned()),
+            prefix => names.extend(s.names().iter().map(|n| format!("{prefix}{n}").into())),
+        }
+    }
+    names.extend(more.map(Arc::from));
+    let mut seen = HashSet::with_capacity(names.len());
+    if let Some(name) = names.iter().find(|name| !seen.insert(*name)) {
+        return Err(Error::Runtime(format!(
+            "{function}(): two columns would be called `{name}`: option `prefixes` takes a string \
+             per series to put before its column names, such as ['', 'b_']"
+        )));
+    }
+    Ok(names)
 }
 
 /// `ts.merge([series, …], options)`.
@@ -111,15 +153,7 @@ pub(super) fn join(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
     let Some(series) = list_arg(NAME, &args[0])? else {
         return Ok(Value::Null);
     };
-    if let Some(prefixes) = &prefixes
-        && prefixes.len() != series.len()
-    {
-        return Err(Error::Runtime(format!(
-            "{NAME}(): option `prefixes` must have one string per series, but there are {} for {}",
-            prefixes.len(),
-            series.len()
-        )));
-    }
+    one_each(NAME, prefixes.as_deref(), series.len())?;
     // Nothing tells the columns of a series that is not there.
     let Some(shared) = series.into_iter().collect::<Option<Vec<_>>>() else {
         return Ok(Value::Null);
@@ -127,20 +161,7 @@ pub(super) fn join(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
     let series: Vec<&Series> = shared.iter().map(|s| &***s).collect();
     let zone = common_zone(NAME, &series, zone)?;
 
-    let mut names: Vec<Arc<str>> = Vec::new();
-    for (i, s) in series.iter().enumerate() {
-        match prefixes.as_ref().map_or("", |p| p[i]) {
-            "" => names.extend(s.names().iter().cloned()),
-            prefix => names.extend(s.names().iter().map(|n| format!("{prefix}{n}").into())),
-        }
-    }
-    let mut seen = HashSet::with_capacity(names.len());
-    if let Some(name) = names.iter().find(|name| !seen.insert(*name)) {
-        return Err(Error::Runtime(format!(
-            "{NAME}(): two columns would be called `{name}`: option `prefixes` takes a string per \
-             series to put before its column names, such as ['', 'b_']"
-        )));
-    }
+    let names = joined_names(NAME, &series, prefixes.as_deref(), None)?;
     match shared[..] {
         [] => Ok(Value::Null),
         [one] if one.zone() == zone && one.names() == names => Ok(Value::Series(one.clone())),

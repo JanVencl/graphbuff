@@ -21,6 +21,7 @@ use crate::{Error, Result, Temporal, Tz};
 mod aggregate;
 pub(crate) mod append;
 mod arithmetic;
+mod asof;
 mod changes;
 pub(crate) mod compress;
 mod gaps;
@@ -32,6 +33,7 @@ mod reshape;
 mod rolling;
 
 pub use aggregate::{Aggregate, percentile_cont, stdev};
+pub use asof::{Asof, Seek};
 pub use changes::Total;
 pub use gaps::{Fill, between};
 pub use gather::{Gather, Gathering, Missing};

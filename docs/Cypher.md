@@ -768,7 +768,8 @@ RETURN {
 | `prefixes` | none | a list with a string for each series, which is put before its column names. It may be empty |
 | `timezone` | that of the series | the time zone of the new series |
 
-* **Equal times** are needed for a match: a second apart is not one. `fill` helps there
+* **Equal times** are needed for a match: a second apart is not one. `fill` helps there, and so does
+  [`ts.asof`](#matching-the-nearest-points)
 * **`fill`** looks at the series' own points before and after the time, as `ts.at` does, also at those
   whose times are not in the result. Gaps that were in a series stay, and a gap in the point it takes
   the value from gives a gap. To fill those too, use `ts.fill` first
@@ -785,6 +786,55 @@ For both functions:
 * **Empty series** add their columns, but no points. An `'inner'` join with one is empty
 * **Memory:** `ts.merge` shares long stretches without points of other series, so putting months
   together is cheap. `ts.join` shares times and values where series have the same times
+
+### Matching the nearest points
+
+`ts.asof(a, b, options)` is for series whose times differ, such as trades and quotes. It gives the points of
+`a`, and beside its columns those of `b` from the last point at or before each time:
+
+```cypher
+WITH ts.create([10, 20, 30], {price: [100, 101, 99]}, {unit: 's'}) AS trades,
+     ts.create([8, 19, 20, 24], {bid: [99, 100, 102, 98]}, {unit: 's'}) AS quotes
+RETURN {
+  before: ts.toRows(ts.asof(trades, quotes, {age: 'seconds'})),
+  strict: ts.values(ts.asof(trades, quotes, {exact: false}), 'bid'),
+  recent: ts.values(ts.asof(trades, quotes, {tolerance: '5s'}), 'bid'),
+  nearest: ts.values(ts.asof(trades, quotes, {direction: 'nearest'}), 'bid')
+}
+```
+```json
+{"before":[{"bid":99.0,"price":100.0,"seconds":2.0,"time":"1970-01-01T00:00:10Z"},
+           {"bid":102.0,"price":101.0,"seconds":0.0,"time":"1970-01-01T00:00:20Z"},
+           {"bid":98.0,"price":99.0,"seconds":6.0,"time":"1970-01-01T00:00:30Z"}],
+ "nearest":[99.0,102.0,98.0],
+ "recent":[99.0,102.0,null],
+ "strict":[99.0,100.0,98.0]}
+```
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `direction` | `'backward'` | the point of `b` that matches a time: the last one at or before it (`'backward'`), the first one at or after it (`'forward'`), or the closer of the two (`'nearest'`) |
+| `tolerance` | none | the longest time between the two, a duration or a [period](#periods) such as `'5s'`. A match further away gives gaps |
+| `exact` | `true` | `false` leaves out points of `b` at the very time, as a quote with the time of a trade may in truth have come after it |
+| `age` | none | the name of a further column, with the seconds from the matched point to the time |
+| `prefixes` | none | two strings to put before the column names of `a` and of `b`, as in `ts.join` |
+| `timezone` | that of the series | the time zone of the new series |
+
+* **Nothing from later** is used unless `direction` says so: with `'backward'`, the result at a time stays the
+  same whatever comes after it in `b`
+* **`'nearest'`** takes the earlier point if both are as close, as `ts.at` does
+* **`tolerance`** is counted back from the later of the two points, and a point exactly that far away
+  matches. Months and days follow the calendar of the new series' zone, or UTC: with `'1mo'`, 29 February
+  matches 31 March, and 28 February does not
+* **A gap** in the matched point stays a gap, as in `ts.at` and `ts.join`. To get the last value before it
+  instead, use `ts.dropGaps(b)`, or `ts.fill(b, 'previous')` if `b` has several columns
+* **`ts.join`** with `{how: 'left', fill: 'previous'}` gives the same as `ts.asof` without options. The other
+  options are only here
+* **`age`** is 0 for equal times, and negative for a point after the time. It is a gap without a match. As a
+  float it is exact to the microsecond for ages up to 200 years, and to the nanosecond up to 50 days
+* **Names** that both series have, or that `age` repeats, are an error unless `prefixes` makes them differ
+* **Time zones**, null and empty series are as in `ts.join`: with an empty `b`, its columns are gaps
+* **Memory:** the times and columns of `a` are shared, not copied
 
 ### Combining the time series of many rows
 

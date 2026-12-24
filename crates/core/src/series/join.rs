@@ -101,8 +101,8 @@ pub(super) struct Next<'a> {
     series: &'a Series,
     /// The first point that is not before the last time asked for: its chunk, and the place in
     /// it. After the last point, the number of chunks, and 0.
-    chunk: usize,
-    at: usize,
+    pub chunk: usize,
+    pub at: usize,
     /// A place per time of the last chunk of times.
     places: Vec<Place>,
 }
@@ -128,7 +128,7 @@ impl<'a> Next<'a> {
     }
 
     /// Goes on to the first point at `time` or after it.
-    fn seek(&mut self, time: i64) {
+    pub fn seek(&mut self, time: i64) {
         let chunks = &self.series.chunks;
         let ahead = chunks[self.chunk..].iter();
         let skip = ahead.take_while(|c| c.last_time() < time).count();
@@ -145,8 +145,7 @@ impl<'a> Next<'a> {
         let (s, width) = (self.series, self.series.names.len());
         self.seek(times[0]);
         if self.starts_with(times) {
-            let from = (s.start(self.chunk) + self.at) as i128;
-            columns.extend((0..width).map(|c| s.window(c, from, times.len())));
+            self.run(times.len(), columns);
             return;
         }
         self.places.clear();
@@ -176,8 +175,15 @@ impl<'a> Next<'a> {
         }
     }
 
+    /// Adds the values of the next `len` points to `columns`, shared if they are a chunk.
+    pub fn run(&self, len: usize, columns: &mut Vec<Arc<Vec<f64>>>) {
+        let from = (self.series.start(self.chunk) + self.at) as i128;
+        let width = self.series.names.len();
+        columns.extend((0..width).map(|c| self.series.window(c, from, len)));
+    }
+
     /// Whether the next points are at `times`, without others between.
-    fn starts_with(&self, mut times: &[i64]) -> bool {
+    pub fn starts_with(&self, mut times: &[i64]) -> bool {
         let mut at = self.at;
         for chunk in &self.series.chunks[self.chunk..] {
             let len = times.len().min(chunk.len() - at);

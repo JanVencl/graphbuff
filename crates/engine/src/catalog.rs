@@ -149,6 +149,7 @@ pub(crate) const FUNCTIONS: &[Entry] = &[
     ("point.withinBBox", "Spatial", "point.withinBBox(point :: POINT, lowerLeft :: POINT, upperRight :: POINT) :: BOOLEAN", "Whether a point lies within a box."),
     // ---- time series ----
     ("ts.abs", "Time series", "ts.abs(series :: SERIES) :: SERIES", "The absolute value of each value of a time series."),
+    ("ts.asof", "Time series", "ts.asof(series :: SERIES, other :: SERIES, options = null :: MAP) :: SERIES", "A time series with the columns of another beside its own, from the last point at or before each time, or by the options the first one after it or the nearest."),
     ("ts.at", "Time series", "ts.at(series :: SERIES, time :: ZONED DATETIME | LOCAL DATETIME | DATE | INTEGER, mode = previous :: [exact, previous, next, nearest, linear], options = null :: MAP) :: MAP", "The point of a time series at a time, or by the mode the one before or after it, the nearest, or one on the line between the two."),
     ("ts.bucket", "Time series", "ts.bucket(time :: ZONED DATETIME | LOCAL DATETIME | DATE | INTEGER, period :: STRING | DURATION, options = null :: MAP) :: ZONED DATETIME", "The start of the period that a time is in, such as its hour or month, to group rows by."),
     ("ts.clip", "Time series", "ts.clip(series :: SERIES, lower :: INTEGER | FLOAT, upper = null :: INTEGER | FLOAT) :: SERIES", "A time series with values below `lower` raised to it, and those above `upper` lowered to it. Null leaves a side open."),
