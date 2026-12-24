@@ -305,9 +305,9 @@ fn storing_a_long_series_stops_at_the_limit() {
 }
 
 /// Windows take memory for the result, for their starts if they are of time, and for what they
-/// hold, also when they are longer than the series.
+/// hold, also when they are longer than the series. Matches and new points take some too.
 #[test]
-fn rolling_windows_stop_at_the_limit() {
+fn long_results_stop_at_the_limit() {
     let db = Database::open(StorageMode::InMemory).unwrap();
     let mut b = graphbuff::SeriesBuilder::new(["v"]).unwrap();
     for i in 0..500_000 {
@@ -324,6 +324,8 @@ fn rolling_windows_stop_at_the_limit() {
         "ts.rolling($s, '1mo', 'sum')",
         "ts.expanding($s, 'min')",
         "ts.expanding($s, 'median')",
+        "ts.asof($s, ts.shift($s, duration('PT0.5S')), {prefixes: ['', 'b_']})",
+        "ts.asFreq(ts.slice($s, 0, 2, {unit: 's'}), '1s', {to: 500000, unit: 's'})",
     ] {
         let run = |mib: u64| {
             let options = QueryOptions::default().with_max_memory(mib * MIB);

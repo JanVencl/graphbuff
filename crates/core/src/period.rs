@@ -16,6 +16,7 @@
 //! * When they go forward over the start of a bucket, it starts there; one skipped as a whole
 //!   does not exist.
 
+use std::fmt;
 use std::ops::Range;
 
 use crate::temporal::{
@@ -136,6 +137,26 @@ impl Period {
     }
 }
 
+impl fmt::Display for Period {
+    /// As [`Period::parse`] reads it, in the largest unit that fits.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let units = UNITS.iter().rev().filter_map(|&(name, unit)| {
+            let (count, one) = match (self, unit) {
+                (&Period::Clock(n), Unit::Nanos(one)) => (n, one),
+                (&Period::Days(n), Unit::Days(one)) => (n, one),
+                (&Period::Months(n), Unit::Months(one)) => (n, one),
+                _ => return None,
+            };
+            (count % one == 0).then_some((count / one, name))
+        });
+        let (count, name) = units
+            .into_iter()
+            .next()
+            .expect("each kind has a unit of one");
+        write!(f, "{count}{name}")
+    }
+}
+
 /// How far the starts of buckets are moved from where they would be, on the clock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Offset {
@@ -216,6 +237,50 @@ impl Buckets {
             nanos,
         };
         Ok(self)
+    }
+
+    /// The buckets of `period` as [`Self::new`] makes them, and then those with an offset that
+    /// may start at `time`: as far after the start of its bucket, and for months also as far
+    /// before the next month, so that ends of months stay such.
+    pub fn starting_at(period: Period, zone: Zone, time: i64) -> impl Iterator<Item = Buckets> {
+        let plain = Buckets::new(period, zone);
+        let time = i128::from(time);
+        let clock = time + plain.ahead(&plain.clone().stretch(time));
+        let (day, nanos) = (clock.div_euclid(DAY) as i64, clock.rem_euclid(DAY));
+        let offsets = match period {
+            Period::Clock(n) => [Some((0, 0, nanos % i128::from(n))), None],
+            Period::Days(n) => [Some((0, (day - FIRST_MONDAY).rem_euclid(n), nanos)), None],
+            Period::Months(n) => {
+                let (year, month, _) = civil_from_days(day);
+                let month = (year - 1970) * 12 + i64::from(month) - 1;
+                let first = |month: i64| {
+                    days_from_civil(
+                        1970 + month.div_euclid(12),
+                        month.rem_euclid(12) as u32 + 1,
+                        1,
+                    )
+                };
+                [month, month + 1].map(|m| Some((m.rem_euclid(n), day - first(m), nanos)))
+            }
+        };
+        let moved = offsets
+            .into_iter()
+            .flatten()
+            .filter_map(move |(months, days, nanos)| {
+                let offset = Duration::from_nanos(months, days, nanos).ok()?;
+                Buckets::new(period, zone).offset(&offset).ok()
+            });
+        std::iter::once(plain).chain(moved)
+    }
+
+    /// The least number of nanoseconds in most buckets. Only when clocks change, or where
+    /// counting starts again at midnight, there are shorter ones.
+    pub fn length(&self) -> i128 {
+        match self.period {
+            Period::Clock(nanos) => nanos.into(),
+            Period::Days(days) => i128::from(days) * DAY,
+            Period::Months(months) => i128::from(months) * 28 * DAY,
+        }
     }
 
     /// The bucket that the instant `time` is in: its start, and the start of the next one.

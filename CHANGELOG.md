@@ -24,6 +24,8 @@ the same notes.
     `ts.cumMax`, `ts.cumMin`.
   - **Periods** such as `'5m'`, `'1d'` and `'1mo'`, which follow the calendar of a time zone:
     `ts.resample` makes one point of each, `ts.ohlc` bars of prices, and `ts.bucket` groups rows by them.
+  - **Regular steps:** `ts.asFreq` adds the points that are missing in every hour, day or month, with gaps or
+    filled, and `ts.inferPeriod` finds the period of a series.
   - **Windows:** `ts.rolling` gives moving averages and other aggregates over the last points or time, and
     `ts.expanding` over all so far. The time per point does not grow with the window, except a little
     for the median.
@@ -31,6 +33,8 @@ the same notes.
     `s.prices * 1.1` or `a - b`, and `ts.abs`, `ts.log`, `ts.round` and `ts.clip`.
   - **Several series:** `ts.merge` puts their points into one, and `ts.join` puts their columns side by
     side.
+  - **Nearest points:** `ts.asof` puts beside each point the last one of another series before it, such as the
+    quote before a trade, or the next or nearest one, with a limit on how old it may be.
   - **The series of many rows:** the aggregates `ts.sumAll`, `ts.avgAll` and `ts.mergeAll` make one series of
     each group, such as the value of a portfolio day by day, without holding all of them. Where a series has
     no value, a total is a gap unless the option `missing` says otherwise.

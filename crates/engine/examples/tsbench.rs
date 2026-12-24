@@ -26,7 +26,8 @@
 //! `GraphStore`, without Cypher.
 //!
 //! A third table computes with whole series: one times a number, one plus another, and the sum of
-//! those of [`ROWS`] nodes, with `ts.sumAll` and by way of rows.
+//! those of [`ROWS`] nodes, with `ts.sumAll` and by way of rows. `ts.asof` puts ten times as many
+//! quotes beside trades, and `ts.asFreq` adds missing minutes.
 //!
 //! Each time is the median, from the data in the program to the commit, or from the query to
 //! the answer in the program. There is no network: a server also has to send the texts and
@@ -664,9 +665,11 @@ fn measure_api(store: &str, sync: SyncPolicy, n: usize, reps: usize) -> Column {
     [&times[..], &[log_one, log_batch, pages_one, pages_batch]].concat()
 }
 
-const COMPUTE_STEPS: [&str; 4] = [
+const COMPUTE_STEPS: [&str; 6] = [
     "series * number, ms",
     "series + series, ms",
+    "ts.asof, 10 times the quotes, ms",
+    "ts.asFreq, 1 of 10 missing, ms",
     "ts.sumAll of 100 series, ms",
     "the same by way of rows, ms",
 ];
@@ -707,6 +710,8 @@ fn measure_compute(store: &str, sync: SyncPolicy, n: usize, reps: usize) -> Colu
         &format!("MATCH (p:P), (q:Q) WITH ts.select(p.s, 'c') + q.s AS x {result}"),
         2.0 * last + 1.0,
     );
+    let asof = nearest(&kit, n, reps);
+    let freq = regular(&kit, n, reps);
     let (mut sum, mut rows) = (None, None);
     let total = ROWS as f64 * last + (ROWS * (ROWS + 1) / 2) as f64;
     if n * ROWS <= MAX_POINTS {
@@ -722,7 +727,50 @@ fn measure_compute(store: &str, sync: SyncPolicy, n: usize, reps: usize) -> Colu
         );
         rows = Some(run(&query, total));
     }
-    vec![Some(number), Some(plus), sum, rows]
+    vec![Some(number), Some(plus), Some(asof), Some(freq), sum, rows]
+}
+
+/// The time that `query` takes, which gives the number of points `size`, with the series `given`
+/// as parameters.
+fn sized(
+    kit: &Kit,
+    query: &str,
+    given: [(&str, SeriesBuilder); 2],
+    size: usize,
+    reps: usize,
+) -> f64 {
+    let given = given.map(|(name, s)| (name.to_string(), Value::from(s.finish().unwrap())));
+    let given = BTreeMap::from(given);
+    median(reps, |_| {
+        let row = kit.run(query, &given).remove(0);
+        assert_eq!(row[0].as_int(), Some(size as i64), "{query}");
+    })
+}
+
+/// The time for `ts.asof` of `n` trades and ten times as many quotes, all at times of their own.
+fn nearest(kit: &Kit, n: usize, reps: usize) -> f64 {
+    let mut trades = SeriesBuilder::new(["price"]).unwrap();
+    let mut quotes = SeriesBuilder::new(["bid", "ask"]).unwrap();
+    for i in 0..10 * n {
+        let time = i as i64 * 1_000_000 + (i * 7919 % 900_000) as i64;
+        quotes.push(time, &[i as f64, i as f64 + 1.0]).unwrap();
+        if i % 10 == i / 10 % 10 {
+            trades.push(time + 50_000, &[i as f64]).unwrap();
+        }
+    }
+    let query = "RETURN size(ts.asof($a, $b))";
+    sized(kit, query, [("a", trades), ("b", quotes)], n, reps)
+}
+
+/// The time for `ts.asFreq` that makes `n` minutes of a series without every tenth.
+fn regular(kit: &Kit, n: usize, reps: usize) -> f64 {
+    let mut s = SeriesBuilder::new(["close"]).unwrap();
+    for i in (0..n).filter(|i| i % 10 != 5) {
+        s.push(i as i64 * 60_000_000_000, &[i as f64]).unwrap();
+    }
+    let none = SeriesBuilder::new(["none"]).unwrap();
+    let query = "RETURN size(ts.asFreq($a, '1m', {fill: 'previous'}))";
+    sized(kit, query, [("a", s), ("b", none)], n, reps)
 }
 
 /// `v` with three digits that count, and commas between thousands.

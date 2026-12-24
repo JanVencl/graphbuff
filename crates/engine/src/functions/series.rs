@@ -4,10 +4,12 @@
 //! * [`edit`]: the procedures `ts.append` and `ts.deleteRange`, which change stored series.
 //! * [`collect`]: the aggregate `ts.collect`.
 //! * [`arithmetic`]: operators such as `+`, and functions of single values such as `ts.abs`.
+//! * [`asof`]: `ts.asof`, which puts the nearest points of another series beside one.
 //! * [`changes`]: changes between points and totals so far, such as `ts.diff`.
 //! * [`combine`]: the functions that make one series of several, `ts.merge` and `ts.join`.
 //! * [`gaps`]: the functions about gaps, such as `ts.fill`.
 //! * [`gather`]: the aggregates that make one series of many, such as `ts.sumAll`.
+//! * [`grid`]: `ts.asFreq` and `ts.inferPeriod`, for series with a point at every step of a period.
 //! * [`period`]: periods such as `'5m'`, and `ts.bucket`.
 //! * [`json`]: `ts.fromJson` and `ts.toJson`.
 //! * [`read`]: the functions that read a series, such as `ts.toRows` and `ts.at`.
@@ -26,12 +28,14 @@ use super::options::Options;
 use reader::Reader;
 
 mod arithmetic;
+mod asof;
 mod changes;
 mod collect;
 mod combine;
 mod edit;
 mod gaps;
 mod gather;
+mod grid;
 mod json;
 mod period;
 mod range;
@@ -91,11 +95,14 @@ pub(super) fn series_function(
         "ts.gaps" => gaps::gaps(args, interrupt).map(Some),
         "ts.bucket" => period::bucket(args).map(Some),
         "ts.resample" => resample::resample(args, interrupt).map(Some),
+        "ts.asfreq" => grid::as_freq(args, interrupt).map(Some),
+        "ts.inferperiod" => grid::infer_period(args, interrupt).map(Some),
         "ts.ohlc" => resample::ohlc(args, interrupt).map(Some),
         "ts.rolling" => rolling::rolling(args, interrupt).map(Some),
         "ts.expanding" => rolling::expanding(args, interrupt).map(Some),
         "ts.merge" => combine::merge(args, interrupt).map(Some),
         "ts.join" => combine::join(args, interrupt).map(Some),
+        "ts.asof" => asof::asof(args, interrupt).map(Some),
         "ts.abs" => arithmetic::abs(args, interrupt).map(Some),
         "ts.log" => arithmetic::log(args, interrupt).map(Some),
         "ts.round" => arithmetic::round(args, interrupt).map(Some),

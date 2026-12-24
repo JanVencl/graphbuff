@@ -41,6 +41,20 @@ pub(super) fn period_arg(function: &str, arg: &Value) -> Result<Option<Period>> 
     period.map_err(|e| named(function, e))
 }
 
+/// Option `key`, a step.
+pub(super) fn step_option(
+    function: &str,
+    options: &Options<'_>,
+    key: &str,
+) -> Result<Option<Duration>> {
+    let step = options.converted(key, EXPECTED, |v| match v {
+        Value::String(text) => Some(parse_step(text)),
+        Value::Temporal(Temporal::Duration(d)) => Some(Ok(*d)),
+        _ => None,
+    })?;
+    step.transpose().map_err(|e| named(function, e))
+}
+
 /// The buckets of `period` in `zone`, moved by the option `offset`.
 pub(super) fn buckets(
     function: &str,
@@ -49,16 +63,9 @@ pub(super) fn buckets(
     zone: Zone,
 ) -> Result<Buckets> {
     let buckets = Buckets::new(period, zone);
-    let offset = options.converted("offset", EXPECTED, |v| match v {
-        Value::String(text) => Some(parse_step(text)),
-        Value::Temporal(Temporal::Duration(d)) => Some(Ok(*d)),
-        _ => None,
-    })?;
-    match offset {
+    match step_option(function, options, "offset")? {
         None => Ok(buckets),
-        Some(d) => d
-            .and_then(|d| buckets.offset(&d))
-            .map_err(|e| named(function, e)),
+        Some(d) => buckets.offset(&d).map_err(|e| named(function, e)),
     }
 }
 

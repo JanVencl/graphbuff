@@ -768,7 +768,8 @@ RETURN {
 | `prefixes` | none | a list with a string for each series, which is put before its column names. It may be empty |
 | `timezone` | that of the series | the time zone of the new series |
 
-* **Equal times** are needed for a match: a second apart is not one. `fill` helps there
+* **Equal times** are needed for a match: a second apart is not one. `fill` helps there, and so does
+  [`ts.asof`](#matching-the-nearest-points)
 * **`fill`** looks at the series' own points before and after the time, as `ts.at` does, also at those
   whose times are not in the result. Gaps that were in a series stay, and a gap in the point it takes
   the value from gives a gap. To fill those too, use `ts.fill` first
@@ -785,6 +786,55 @@ For both functions:
 * **Empty series** add their columns, but no points. An `'inner'` join with one is empty
 * **Memory:** `ts.merge` shares long stretches without points of other series, so putting months
   together is cheap. `ts.join` shares times and values where series have the same times
+
+### Matching the nearest points
+
+`ts.asof(a, b, options)` is for series whose times differ, such as trades and quotes. It gives the points of
+`a`, and beside its columns those of `b` from the last point at or before each time:
+
+```cypher
+WITH ts.create([10, 20, 30], {price: [100, 101, 99]}, {unit: 's'}) AS trades,
+     ts.create([8, 19, 20, 24], {bid: [99, 100, 102, 98]}, {unit: 's'}) AS quotes
+RETURN {
+  before: ts.toRows(ts.asof(trades, quotes, {age: 'seconds'})),
+  strict: ts.values(ts.asof(trades, quotes, {exact: false}), 'bid'),
+  recent: ts.values(ts.asof(trades, quotes, {tolerance: '5s'}), 'bid'),
+  nearest: ts.values(ts.asof(trades, quotes, {direction: 'nearest'}), 'bid')
+}
+```
+```json
+{"before":[{"bid":99.0,"price":100.0,"seconds":2.0,"time":"1970-01-01T00:00:10Z"},
+           {"bid":102.0,"price":101.0,"seconds":0.0,"time":"1970-01-01T00:00:20Z"},
+           {"bid":98.0,"price":99.0,"seconds":6.0,"time":"1970-01-01T00:00:30Z"}],
+ "nearest":[99.0,102.0,98.0],
+ "recent":[99.0,102.0,null],
+ "strict":[99.0,100.0,98.0]}
+```
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `direction` | `'backward'` | the point of `b` that matches a time: the last one at or before it (`'backward'`), the first one at or after it (`'forward'`), or the closer of the two (`'nearest'`) |
+| `tolerance` | none | the longest time between the two, a duration or a [period](#periods) such as `'5s'`. A match further away gives gaps |
+| `exact` | `true` | `false` leaves out points of `b` at the very time, as a quote with the time of a trade may in truth have come after it |
+| `age` | none | the name of a further column, with the seconds from the matched point to the time |
+| `prefixes` | none | two strings to put before the column names of `a` and of `b`, as in `ts.join` |
+| `timezone` | that of the series | the time zone of the new series |
+
+* **Nothing from later** is used unless `direction` says so: with `'backward'`, the result at a time stays the
+  same whatever comes after it in `b`
+* **`'nearest'`** takes the earlier point if both are as close, as `ts.at` does
+* **`tolerance`** is counted back from the later of the two points, and a point exactly that far away
+  matches. Months and days follow the calendar of the new series' zone, or UTC: with `'1mo'`, 29 February
+  matches 31 March, and 28 February does not
+* **A gap** in the matched point stays a gap, as in `ts.at` and `ts.join`. To get the last value before it
+  instead, use `ts.dropGaps(b)`, or `ts.fill(b, 'previous')` if `b` has several columns
+* **`ts.join`** with `{how: 'left', fill: 'previous'}` gives the same as `ts.asof` without options. The other
+  options are only here
+* **`age`** is 0 for equal times, and negative for a point after the time. It is a gap without a match. As a
+  float it is exact to the microsecond for ages up to 200 years, and to the nanosecond up to 50 days
+* **Names** that both series have, or that `age` repeats, are an error unless `prefixes` makes them differ
+* **Time zones**, null and empty series are as in `ts.join`: with an empty `b`, its columns are gaps
+* **Memory:** the times and columns of `a` are shared, not copied
 
 ### Combining the time series of many rows
 
@@ -1053,6 +1103,75 @@ RETURN ts.toRows(ts.ohlc(trades, '1h'))
   and the option must name one
 * **Other options** are those of `ts.resample`, except `agg`, and so are the periods. A period with
   points but no price has gaps for the prices, and still its volume
+
+### Regular steps
+
+`ts.asFreq(s, period, options)` gives a series a point at every step of a [period](#periods), from the first
+point to the last. The new points are gaps, or what `fill` makes of them:
+
+```cypher
+WITH ts.create([date('2024-01-03'), date('2024-01-04'), date('2024-01-05'), date('2024-01-08')], {close: [104, 103, 105, 110]}) AS s
+RETURN {
+  days: ts.toRows(ts.tail(ts.asFreq(s, '1d'), 4)),
+  carried: ts.values(ts.asFreq(s, '1d', {fill: 'previous', limit: 1})),
+  week: ts.values(ts.asFreq(s, '1d', {from: date('2024-01-02'), to: date('2024-01-10')})),
+  period: ts.inferPeriod(s)
+}
+```
+```json
+{"carried":[104.0,103.0,105.0,105.0,null,110.0],
+ "days":[{"close":105.0,"time":"2024-01-05T00:00Z"},
+         {"close":null,"time":"2024-01-06T00:00Z"},
+         {"close":null,"time":"2024-01-07T00:00Z"},
+         {"close":110.0,"time":"2024-01-08T00:00Z"}],
+ "period":"1d",
+ "week":[null,104.0,103.0,105.0,null,null,110.0,null]}
+```
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `fill` | gaps | what new points get: `'previous'`, `'next'`, `'linear'` or a number, as in `ts.fill` |
+| `limit` | none | the most new points in a row to fill, as in `ts.fill` |
+| `from` | the first point | adds the steps from this time on |
+| `to` | the last point | adds the steps before this time |
+| `timezone` | that of the series | the time zone for the periods, and of the new series |
+| `offset` | see below | moves the start of every period, as in `ts.bucket` |
+| `unit` | none | the unit of `from` and `to` if they are integers: `'s'`, `'ms'`, `'us'` or `'ns'` |
+
+* **Steps** are where `ts.resample` has the starts of its periods, with the same time zone and offset. So
+  they follow the calendar over changes of the clocks, ends of months and leap years
+* **Other starts:** if the points are not there, but all at the same place in their period, that is where the
+  steps are: daily points at 16:00 get steps at 16:00, and months counted from their last day get steps on
+  last days. `ts.resample` needs the option `offset` for the same periods. With `offset` here too, only
+  that one is tried
+* **A point between the steps** is an error, so that none is lost. `ts.resample` with the same period makes
+  one point of each period first, and tells how
+* **`fill`** is for new points only, as in `ts.join`: gaps that points of the series have stay, and one next
+  to new points counts as the value there. `ts.fill(ts.asFreq(s, '1d'), 'previous')` fills both
+* **`from` and `to`** only add steps. They never remove points, which `ts.slice` does. New points before the
+  first one have no value before them, so only `'next'` or a number fills them. An empty series with
+  both gets all steps between, and stays empty otherwise
+* **Back again:** `ts.resample` to the longer period gives back the values of a series after `ts.asFreq` to a
+  shorter one that fits into it, such as `'1h'` into `'1d'`, if the points are at the usual starts of the
+  longer one. This is so with the aggregates
+  `'first'`, `'last'`, `'min'`, `'max'`, `'sum'`, `'avg'` and `'median'` without `fill`; `'first'`, `'last'`,
+  `'min'`, `'max'` and `'median'` with `'previous'` (`'avg'` up to the last digit); `'first'` with
+  `'linear'`, and with `'next'` or a number if the series has no gaps. Longer periods that the series did
+  not have are then points too, as in `ts.asFreq` with the longer period
+* **Size:** more than 100 million steps are an error, before any is made
+* **Null** as the series or the period gives null
+
+`ts.inferPeriod(s)` gives the period of a series as a string, such as `'5m'`, `'1d'` or `'1mo'`, which these
+functions take, or null if there is none:
+
+* **The period** is one at whose steps all points are, as `ts.asFreq` finds them, and more than half of the
+  points must be one step after the one before. The longest unit comes first: `'1mo'`, not `'31d'`
+* **Missing points** do not matter as long as they are fewer than that. So prices on working days have the
+  period `'1d'`, and `ts.asFreq(s, ts.inferPeriod(s))` adds the weekends
+* **Without missing points,** that changes nothing
+* **No period:** fewer than three points, or times without a pattern. Also steps that the calendar does not
+  have: the 30th of each month, as February has none, and `'7h'` going on over midnight, where
+  [periods](#periods) start again
 
 ### Rolling windows
 
