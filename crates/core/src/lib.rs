@@ -72,8 +72,8 @@ pub use storage::{StorageMode, open_store};
 pub use store::{
     Adjacency, Analyzer, Appended, BoxedStore, Changes, CompressionConfig, ConstraintDef,
     ConstraintKind, Direction, Entity, Expansion, GraphStore, HnswConfig, IndexDef, IndexEntity,
-    IndexKind, IndexOrder, IndexStats, MAX_INDEX_PROPERTIES, MAX_VECTOR_DIMENSIONS, PropertyType,
-    RelRecord, Scan, Snapshot, ValueRange, VectorSimilarity,
+    IndexKind, IndexOrder, IndexStats, MAX_INDEX_PROPERTIES, MAX_VECTOR_DIMENSIONS, Outline,
+    PropertyType, RelRecord, Scan, SeriesOutline, Snapshot, ValueRange, VectorSimilarity,
 };
 pub use temporal::{Duration, Temporal, TemporalKind};
 pub use tz::Tz;

@@ -3,7 +3,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use crate::series::append::{appended, cut, part};
-use crate::{Error, NodeId, RelId, Result, Series, Value};
+use crate::{Error, NodeId, RelId, Result, Series, Tz, Value};
 
 mod changes;
 mod constraint;
@@ -62,6 +62,39 @@ impl Entity {
     }
 }
 
+/// A property as [`GraphStore::outlines`] gives it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outline {
+    /// Any value but a series.
+    Value(Value),
+    Series(SeriesOutline),
+}
+
+/// What a series is, without its points.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeriesOutline {
+    /// The names of its columns, in order.
+    pub names: Arc<[Arc<str>]>,
+    pub zone: Option<Tz>,
+    pub points: usize,
+    /// The times of the first and last point, in nanoseconds since 1970 in UTC.
+    pub ends: Option<(i64, i64)>,
+}
+
+impl From<Value> for Outline {
+    fn from(value: Value) -> Outline {
+        match value {
+            Value::Series(s) => Outline::Series(SeriesOutline {
+                names: s.names().into(),
+                zone: s.zone(),
+                points: s.len(),
+                ends: s.first_time().zip(s.last_time()),
+            }),
+            value => Outline::Value(value),
+        }
+    }
+}
+
 /// What [`GraphStore::append_series`] did, in points.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Appended {
@@ -97,6 +130,16 @@ pub struct RelRecord {
     pub start: NodeId,
     pub end: NodeId,
     pub rel_type: u32,
+}
+
+/// The last points of a series, as [`GraphStore::series_excerpt`] gives them.
+pub(crate) fn excerpt(value: Value) -> Option<Arc<Series>> {
+    const POINTS: usize = 1000;
+    let Value::Series(s) = value else { return None };
+    match s.len() {
+        ..=POINTS => Some(s),
+        len => Some(Arc::new(s.slice(len - POINTS..len))),
+    }
 }
 
 /// The storage abstraction the query engine executes against.
@@ -154,6 +197,29 @@ pub trait GraphStore {
 
     /// Sets a property; setting `Value::Null` removes it.
     fn set_relationship_property(&mut self, id: RelId, key: &str, value: Value) -> Result<()>;
+
+    /// The properties of an entity, series without their points. Empty if it does not exist.
+    ///
+    /// Persistent storage does not read the pages of long series.
+    fn outlines(&self, entity: Entity) -> Result<BTreeMap<String, Outline>> {
+        let properties = match entity {
+            Entity::Node(id) => self.node_properties(id)?,
+            Entity::Relationship(id) => self.relationship_properties(id)?,
+        };
+        Ok(properties.into_iter().map(|(k, v)| (k, v.into())).collect())
+    }
+
+    /// Some points of the series in property `key` with none left out between them, or all if
+    /// it is short. Which ones is up to the store. `None` if the property is not a series.
+    ///
+    /// Persistent storage reads at most two pages of a long series.
+    fn series_excerpt(&self, entity: Entity, key: &str) -> Result<Option<Arc<Series>>> {
+        let value = match entity {
+            Entity::Node(id) => self.node_property(id, key)?,
+            Entity::Relationship(id) => self.relationship_property(id, key)?,
+        };
+        Ok(value.and_then(excerpt))
+    }
 
     /// The points of the series in property `key` from `from` (inclusive) up to `to` (exclusive);
     /// `None` leaves that side open. `None` if the entity does not have the property. Fails if
@@ -586,6 +652,12 @@ impl<T: GraphStore + ?Sized> GraphStore for Box<T> {
     }
     fn set_relationship_property(&mut self, id: RelId, key: &str, value: Value) -> Result<()> {
         (**self).set_relationship_property(id, key, value)
+    }
+    fn outlines(&self, entity: Entity) -> Result<BTreeMap<String, Outline>> {
+        (**self).outlines(entity)
+    }
+    fn series_excerpt(&self, entity: Entity, key: &str) -> Result<Option<Arc<Series>>> {
+        (**self).series_excerpt(entity, key)
     }
     fn series_range(
         &self,

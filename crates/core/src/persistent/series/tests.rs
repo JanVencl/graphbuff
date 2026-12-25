@@ -788,6 +788,61 @@ fn other_formats_are_refused() {
     dir.open();
 }
 
+/// An outline reads no page of a long series, and an excerpt its first page and the last.
+#[test]
+fn outlines_and_excerpts_read_few_pages() {
+    let dir = Dir::new("outlines");
+    let mut g = dir.open();
+    let n = node(&mut g);
+    let entity = Entity::Node(n);
+    let same_as_loaded = |g: &PersistentGraph, all: &Series| {
+        let outlines = g.outlines(entity).unwrap();
+        let loaded = g.node_properties(n).unwrap().into_iter();
+        let loaded: BTreeMap<_, Outline> = loaded.map(|(k, v)| (k, v.into())).collect();
+        assert_eq!(outlines, loaded);
+        let part = g.series_excerpt(entity, "s").unwrap().unwrap();
+        let start = part.first_time().map(|t| all.position(t).unwrap());
+        let start = start.unwrap_or(0);
+        assert_eq!(*part, all.slice(start..start + part.len()));
+        part.len()
+    };
+    for len in [0, 1, 100, 1_000, 60_000] {
+        let all = series(0..len, noise);
+        g.set_node_property(n, "s", all.clone().into()).unwrap();
+        let points = same_as_loaded(&g, &all);
+        assert!(points as i64 >= len.min(500), "{points} of {len}");
+    }
+    // With a tail of few points, they are those of the first page.
+    let ends = pages(&g, &long(&g, n));
+    let [.., before, _] = ends[..] else { panic!() };
+    cut(&mut g, n, Some(before.last + 2), None);
+    assert_eq!(long(&g, n).tail.first, long(&g, n).tail.last);
+    let all = whole(&g, n);
+    assert!(same_as_loaded(&g, &all) > 500);
+    assert!(g.series_excerpt(entity, "name").unwrap().is_none());
+    assert!(g.series_excerpt(entity, "none").unwrap().is_none());
+    assert!(g.outlines(Entity::Node(NodeId(99))).unwrap().is_empty());
+
+    let (outlines, pages) = (g.outlines(entity).unwrap(), pages(&g, &long(&g, n)));
+    drop(g);
+    let damage = |pages: &[PageRef]| {
+        let mut bytes = dir.read("series.db");
+        for p in pages {
+            bytes[p.page as usize * PAGE_SIZE + 5] ^= 1;
+        }
+        dir.write("series.db", &bytes);
+    };
+    damage(&pages[1..pages.len() - 1]);
+    let g = dir.open();
+    assert!(g.node_property(n, "s").is_err());
+    assert!(g.series_excerpt(entity, "s").unwrap().unwrap().len() > 500);
+    drop(g);
+    damage(&[pages[0], pages[pages.len() - 1]]);
+    let g = dir.open();
+    assert!(g.series_excerpt(entity, "s").is_err());
+    assert_eq!(g.outlines(entity).unwrap(), outlines);
+}
+
 #[test]
 fn damaged_descriptors_are_errors() {
     let dir = Dir::new("descriptor");
