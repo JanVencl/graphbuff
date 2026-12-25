@@ -530,6 +530,23 @@ RETURN sector.name, [x IN ts.values(moves) | round(x * 100, 2)] AS percent ORDER
 
 The last value of Technology is that of ACME alone, as INIT has no price on 9 January.
 
+`algo.correlate` compares the changes of every pair of series. Its `.write` form makes the pairs relationships,
+which graph algorithms such as `algo.louvain` can use:
+
+```cypher
+CALL algo.correlate.write('Stock', 'prices', {minPoints: 3, minCorrelation: 0.5,
+  writeRelationshipType: 'MOVES_WITH', writeProperty: 'correlation'})
+YIELD nodesCompared, relationshipsWritten
+MATCH (a:Stock)-[r:MOVES_WITH]->(b:Stock)
+RETURN nodesCompared, a.symbol, b.symbol, round(r.correlation, 2) AS correlation
+```
+```json
+[3, "ACME", "NOVA", 0.92]
+```
+
+Real data has more days, and should not need `minPoints`. With `period: '1d'`, series are compared by the day even
+if their points are at different times. More under [Kernels](Kernels.md#graph-algorithms).
+
 ## Moving from JSON strings
 
 Many graphs keep prices as JSON text in a property. Four steps make series of them, and the text stays

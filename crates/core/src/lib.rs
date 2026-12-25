@@ -22,6 +22,7 @@ pub mod accounting;
 pub mod fuzzing;
 pub mod clock;
 mod codec;
+pub mod correlation;
 pub mod csr;
 mod error;
 pub mod kernels;

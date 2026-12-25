@@ -31,6 +31,9 @@ the same notes.
     for the median.
   - **Comparing periods:** `ts.periodToDate` gives the highest price since the start of the year, and other
     aggregates over each period so far. `ts.samePeriod` gives the values at the same time a period before.
+  - **Correlation:** `algo.correlate` finds the pairs of nodes whose series move together, by their changes
+    rather than their values, over a window and by the day or another period. `algo.correlate.write` keeps one
+    relationship per pair up to date, for `algo.louvain` and others.
   - **Arithmetic:** `+`, `-`, `*`, `/`, `%` and `^` between a series and a number or another series, as in
     `s.prices * 1.1` or `a - b`, and `ts.abs`, `ts.log`, `ts.round` and `ts.clip`.
   - **Several series:** `ts.merge` puts their points into one, and `ts.join` puts their columns side by

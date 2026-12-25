@@ -348,6 +348,7 @@ impl Executor<'_> {
             for w in writes {
                 match w {
                     W::Property { target, key, value } => self.set_property(&target, &key, value)?,
+                    W::DeleteRelationship(id) => self.delete_relationship(id)?,
                     W::Series { entity, key, change } => out.push(self.change_series(entity, &key, change)?),
                     W::Label { node, label, add: true } => {
                         if self.store_mut()?.add_label(node, &label)? {
@@ -1128,6 +1129,17 @@ impl Executor<'_> {
         Ok(())
     }
 
+    fn delete_relationship(&mut self, r: RelId) -> Result<()> {
+        let ty = self.store().relationship_type(r)?;
+        if self.store_mut()?.delete_relationship(r)? {
+            self.stats.relationships_deleted += 1;
+            if let Some(ty) = ty {
+                self.deleted_rels.insert(r, ty);
+            }
+        }
+        Ok(())
+    }
+
     /// Changes the series in a property and gives the row that says what changed. Counts as a
     /// property set, but for a removal of no points.
     fn change_series(
@@ -1273,13 +1285,7 @@ impl Executor<'_> {
             }
         }
         for r in rels {
-            let ty = self.store().relationship_type(r)?;
-            if self.store_mut()?.delete_relationship(r)? {
-                self.stats.relationships_deleted += 1;
-                if let Some(ty) = ty {
-                    self.deleted_rels.insert(r, ty);
-                }
-            }
+            self.delete_relationship(r)?;
         }
         for n in nodes {
             let degree = if detach {
