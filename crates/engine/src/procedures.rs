@@ -24,7 +24,9 @@
 //!   procedures, `db.indexes()`, `db.constraints()`, `db.awaitIndexes()`;
 //! * `dbms.procedures()`, `dbms.components()`;
 //! * writing: `db.create.setNodeVectorProperty()`,
-//!   `db.create.setRelationshipVectorProperty()`, `ts.append()`, `ts.deleteRange()`;
+//!   `db.create.setRelationshipVectorProperty()`, `ts.append()`, `ts.deleteRange()`,
+//!   `ts.createRollup()`, `ts.dropRollup()`;
+//! * `ts.rollups()`;
 //! * graph algorithms: `algo.pageRank`, `algo.wcc`, `algo.scc`, `algo.triangleCount`,
 //!   `algo.localClusteringCoefficient`, `algo.k1coloring`, `algo.kcore`, `algo.bfs`;
 //! * community detection: `algo.labelPropagation`, `algo.louvain`, `algo.leiden`;
@@ -361,6 +363,13 @@ pub(crate) enum ProcedureWrite {
         props: BTreeMap<String, Value>,
     },
     DeleteRelationship(RelId),
+    /// Creates a node.
+    Node {
+        label: String,
+        props: BTreeMap<String, Value>,
+    },
+    /// Deletes a node and its relationships.
+    DeleteNode(NodeId),
     /// Changes the series in a property. What the store says of it is a row of the call, which
     /// follows those that the procedure returns.
     Series {
@@ -416,6 +425,17 @@ impl<'a> ProcedureContext<'a> {
             return Err(Error::Semantic("a relationship type must not be empty".into()));
         }
         self.write(ProcedureWrite::Relationship { start, end, rel_type: rel_type.to_string(), props })
+    }
+
+    /// Creates a node. Only for [`ProcedureMode::Write`] procedures; done when the call returns.
+    pub(crate) fn create_node(&self, label: &str, props: BTreeMap<String, Value>) -> Result<()> {
+        self.write(ProcedureWrite::Node { label: label.to_string(), props })
+    }
+
+    /// Deletes a node and its relationships. Only for [`ProcedureMode::Write`] procedures; done
+    /// when the call returns.
+    pub(crate) fn delete_node(&self, id: NodeId) -> Result<()> {
+        self.write(ProcedureWrite::DeleteNode(id))
     }
 
     /// Deletes a relationship. Only for [`ProcedureMode::Write`] procedures; done when the call
@@ -1587,6 +1607,40 @@ fn register_builtins(p: &mut Procedures) {
                  or lists by column. Counts the points at new times and at times that it had.",
             ),
         crate::functions::append,
+    );
+    add(
+        ProcedureSignature::new("ts.createRollup", ["label", "key", "target", "period"], ["created"])
+            .optional("options", Value::Null)
+            .input_types([
+                ProcedureType::String,
+                ProcedureType::String,
+                ProcedureType::String,
+                ProcedureType::Any,
+                ProcedureType::Map,
+            ])
+            .writes()
+            .description(
+                "Keeps in property target of all nodes with a label what ts.resample makes of the time series in \
+                 property key, whenever that changes. The options agg, timezone, offset, label and closed are those of \
+                 ts.resample. Yields false if there is the same rollup already.",
+            ),
+        crate::functions::create_rollup,
+    );
+    add(
+        ProcedureSignature::new("ts.dropRollup", ["label", "target"], ["dropped"])
+            .optional("options", Value::Null)
+            .input_types([ProcedureType::String, ProcedureType::String, ProcedureType::Map])
+            .writes()
+            .description(
+                "Drops a rollup and the series that it keeps, or with the option keep: true leaves them as they are. \
+                 Yields false if there is none.",
+            ),
+        crate::functions::drop_rollup,
+    );
+    add(
+        ProcedureSignature::new("ts.rollups", NONE, ["label", "key", "target", "period", "options"])
+            .description("The rollups that ts.createRollup made."),
+        crate::functions::list_rollups,
     );
     add(
         ProcedureSignature::new("ts.deleteRange", ["entity", "key", "from", "to"], ["removed"])

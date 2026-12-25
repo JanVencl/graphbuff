@@ -348,16 +348,27 @@ impl Executor<'_> {
             for w in writes {
                 match w {
                     W::Property { target, key, value } => self.set_property(&target, &key, value)?,
+                    W::Node { label, props } => {
+                        let set = props.len();
+                        let id = self.store_mut()?.create_node(&[label], props)?;
+                        self.touch(id);
+                        self.stats.nodes_created += 1;
+                        self.stats.properties_set += set;
+                        self.stats.labels_added += 1;
+                    }
+                    W::DeleteNode(id) => self.delete_node(id, true)?,
                     W::DeleteRelationship(id) => self.delete_relationship(id)?,
                     W::Series { entity, key, change } => out.push(self.change_series(entity, &key, change)?),
                     W::Label { node, label, add: true } => {
                         if self.store_mut()?.add_label(node, &label)? {
+                            self.rollups.labelled(node, &label);
                             self.stats.labels_added += 1;
                             self.touch(node);
                         }
                     }
                     W::Label { node, label, add: false } => {
                         if self.store_mut()?.remove_label(node, &label)? {
+                            self.rollups.unlabelled(node, &label);
                             self.stats.labels_removed += 1;
                             self.touch(node);
                         }
@@ -789,6 +800,7 @@ impl Executor<'_> {
     /// commit, so a query may pass through violating states (swap two unique values,
     /// create a node and then set its key) as long as it ends in a valid one.
     pub(crate) fn check_constraints(&mut self) -> Result<()> {
+        self.update_rollups()?;
         let nodes = self.touched.take().unwrap_or_default();
         let rels = self.touched_rels.take().unwrap_or_default();
         if nodes.is_empty() && rels.is_empty() {
@@ -1087,6 +1099,7 @@ impl Executor<'_> {
         let n_props = props.values().filter(|v| !v.is_null()).count();
         let n_labels = np.labels.iter().collect::<HashSet<_>>().len();
         let id = self.store_mut()?.create_node(&np.labels, props)?;
+        self.rollups.created(id, &np.labels);
         self.touch(id);
         self.stats.nodes_created += 1;
         self.stats.properties_set += n_props;
@@ -1112,6 +1125,7 @@ impl Executor<'_> {
             Value::Null => return Ok(()),
             Value::Node(id) => {
                 self.store_mut()?.set_node_property(*id, key, value)?;
+                self.rollups.set(*id, key);
                 self.touch(*id);
             }
             Value::Rel(id) => {
@@ -1126,6 +1140,19 @@ impl Executor<'_> {
             }
         }
         self.stats.properties_set += 1;
+        Ok(())
+    }
+
+    fn delete_node(&mut self, n: NodeId, detach: bool) -> Result<()> {
+        let degree = match detach {
+            true => self.store().degree(n, Direction::Both, &[])?,
+            false => 0,
+        };
+        if self.store_mut()?.delete_node(n, detach)? {
+            self.deleted_nodes.insert(n);
+            self.stats.nodes_deleted += 1;
+            self.stats.relationships_deleted += degree;
+        }
         Ok(())
     }
 
@@ -1153,17 +1180,20 @@ impl Executor<'_> {
             Entity::Relationship(id) => Value::Rel(id),
         })?;
         let store = self.store_mut()?;
-        let (row, changed) = match change {
+        let (row, changed) = match &change {
             SeriesChange::Append(points) => {
-                let done = store.append_series(entity, key, &points)?;
+                let done = store.append_series(entity, key, points)?;
                 (vec![done.added, done.replaced], true)
             }
             SeriesChange::DeleteRange(from, to) => {
-                let removed = store.delete_series_range(entity, key, from, to)?;
+                let removed = store.delete_series_range(entity, key, *from, *to)?;
                 (vec![removed], removed > 0)
             }
         };
         if changed {
+            if let Entity::Node(id) = entity {
+                self.note_series_change(id, key, &change)?;
+            }
             match entity {
                 Entity::Node(id) => self.touch(id),
                 Entity::Relationship(id) => self.touch_rel(id),
@@ -1216,6 +1246,7 @@ impl Executor<'_> {
                 Value::Node(id) => {
                     for l in labels {
                         if self.store_mut()?.add_label(id, l)? {
+                            self.rollups.labelled(id, l);
                             self.stats.labels_added += 1;
                             self.touch(id);
                         }
@@ -1245,6 +1276,7 @@ impl Executor<'_> {
                 Value::Node(id) => {
                     for l in labels {
                         if self.store_mut()?.remove_label(id, l)? {
+                            self.rollups.unlabelled(id, l);
                             self.stats.labels_removed += 1;
                         }
                     }
@@ -1288,16 +1320,7 @@ impl Executor<'_> {
             self.delete_relationship(r)?;
         }
         for n in nodes {
-            let degree = if detach {
-                self.store().degree(n, Direction::Both, &[])?
-            } else {
-                0
-            };
-            if self.store_mut()?.delete_node(n, detach)? {
-                self.deleted_nodes.insert(n);
-                self.stats.nodes_deleted += 1;
-                self.stats.relationships_deleted += degree;
-            }
+            self.delete_node(n, detach)?;
         }
         Ok(())
     }

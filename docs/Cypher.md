@@ -55,7 +55,8 @@ feature are in [`integration-tests/tck`](../integration-tests/tck/README.md).
   `db.create.setRelationshipVectorProperty(relationship, key, vector)` (the vector checked:
   1 to 4096 finite numbers, stored as floats), and `ts.append(entity, key, points, options?)` and
   `ts.deleteRange(entity, key, from, to, options?)`
-  ([Changing stored time series](#changing-stored-time-series)); `SHOW PROCEDURES` lists them, with their
+  ([Changing stored time series](#changing-stored-time-series)), and `ts.createRollup`, `ts.dropRollup`
+  and the reading `ts.rollups` ([Rollups](#rollups)); `SHOW PROCEDURES` lists them, with their
   `mode` (`READ` or `WRITE`). A query that calls a write procedure is a writing query (it
   needs the editor role), and may end with a call to a `VOID` procedure. `OPTIONAL CALL proc(…) YIELD …` and `OPTIONAL CALL { … }` keep
   an input row the call returns nothing for, with the new variables null (no `YIELD … WHERE`
@@ -983,6 +984,40 @@ For both procedures:
 * **Each row** of the query makes a call, which sees what the calls before it did
 * **They write** like `SET`: with its rights, constraints and rollback. In the query's statistics, a call that
   changes a series counts as one property set
+
+### Rollups
+
+A rollup is a resampled series that is stored and follows every change of the series that it is made from:
+
+```cypher
+CALL ts.createRollup('Stock', 'prices', 'daily', '1d', {timezone: 'Europe/Prague'})
+```
+
+| Procedure | |
+|-----------|---|
+| `ts.createRollup(label, key, target, period, options?)` | keeps `ts.resample(n[key], period, options)` in property `target` of every node with the label. Yields `created`: false if the same rollup is there already |
+| `ts.dropRollup(label, target, options?)` | removes the rollup and the series that it keeps, or with `{keep: true}` leaves them, as properties like any other. Yields `dropped`: false if there is none |
+| `ts.rollups()` | lists them: `label`, `key`, `target`, `period`, `options` |
+
+* **Options** are those of [`ts.resample`](#resampling-time-series), but for `partial`: `agg`, `timezone`, `offset`,
+  `label` and `closed`. The last period is in the rollup from its first point on
+* **When:** at the end of each statement, in its transaction. The next statement sees the new values, and a
+  rollback takes them back. Within a statement, `target` still has the old ones
+* **What it follows:** all that changes a series, a label or a node: `ts.append` and `ts.deleteRange` (also
+  late and corrected points), `SET`, `REMOVE`, `CREATE`, `MERGE` and `DELETE`
+* **Cost:** `ts.append` and `ts.deleteRange` compute only the periods with points that changed, unless there
+  is a new column. `SET` of the series, a new label and a new rollup compute all
+* **`target`** belongs to the rollup. What a query writes there is replaced at the end of the statement.
+  A node without a series in `key` has no `target`. `ts.createRollup` fails if a node with the label has the
+  property already
+* **Several rollups** of one series are fine. Not allowed are two in the same `target`, even for different
+  labels, and one made from another
+* **Errors:** when a series does not fit, as without a column that `agg` names, the statement that
+  writes it fails
+* **Relationships** have no rollups
+* **Stored as nodes:** each rollup is a node with the label `TsRollup`, so backups and copies have it.
+  `MATCH (n)` and counts of all nodes include it, and deleting all nodes deletes the rollups as well. To change
+  one, drop it and create it again
 
 ### Periods
 

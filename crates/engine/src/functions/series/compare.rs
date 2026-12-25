@@ -27,7 +27,7 @@ pub(super) fn period_to_date(args: &[Value], interrupt: Check<'_>) -> Result<Val
     let Some(s) = series else {
         return Ok(Value::Null);
     };
-    let columns = agg_option(NAME, s, &options)?;
+    let columns = agg_option(NAME, s, options.get("agg"))?;
     s.period_to_date(buckets, columns, closed_end, zone, interrupt)
         .map(made)
         .map_err(|e| named(NAME, e))

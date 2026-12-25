@@ -17,6 +17,7 @@
 //! * [`resample`]: `ts.resample` and `ts.ohlc`, which give one point per period.
 //! * [`reshape`]: the functions that make a series of another, such as `ts.slice`.
 //! * [`rolling`]: `ts.rolling` and `ts.expanding`, over the points up to each one.
+//! * [`rollup`]: resampled series that are kept up to date.
 //! * [`reader`]: the options, times and values that all functions making a series read alike.
 
 use std::collections::BTreeSet;
@@ -46,11 +47,13 @@ mod reader;
 mod resample;
 mod reshape;
 mod rolling;
+mod rollup;
 
 pub(crate) use arithmetic::{arithmetic, negated};
 pub(crate) use collect::Collector;
 pub(crate) use edit::{append, delete_range};
 pub(crate) use gather::{GatherKind, Gatherer};
+pub(crate) use rollup::{Rollups, create as create_rollup, drop as drop_rollup, list as list_rollups};
 #[cfg(feature = "fuzzing")]
 pub(crate) use json::fuzz as fuzz_json;
 
