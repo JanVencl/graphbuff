@@ -402,12 +402,17 @@ impl Buckets {
     }
 }
 
-/// Finds the times that are a step earlier than others, as [`Temporal::plus`] does. Fast when
-/// the times are close to each other.
+/// Finds the times that are a step earlier than others. Fast when the times are close to each
+/// other.
+///
+/// * [`Before::new`] does as [`Temporal::plus`]: a month before 30 April is 30 March.
+/// * [`Before::window`] keeps last days of months: a month before 30 April is 31 March.
 #[derive(Clone, Debug)]
 pub struct Before {
     /// The step back.
     back: Duration,
+    /// Whether it goes from the last day of a month to a last day.
+    last_days: bool,
     zone: Zone,
     /// The stretches of the zone that were used last, for times and for those earlier ones.
     here: Stretch,
@@ -426,10 +431,21 @@ impl Before {
                 months: i64::MIN,
                 ..step
             }),
+            last_days: false,
             zone: zone.into(),
             here: NOWHERE,
             there: NOWHERE,
             day: None,
+        }
+    }
+
+    /// As [`Self::new`], for the start of a window that ends at a time. If `step` has only
+    /// months, it goes from the last day of a month to a last day, so that a window of a month
+    /// has one end of a month, and at the end of a month all of its days.
+    pub fn window(step: Duration, zone: Option<Tz>) -> Before {
+        Before {
+            last_days: step.months > 0 && step.days == 0 && clock_nanos(&step) == 0,
+            ..Before::new(step, zone)
         }
     }
 
@@ -448,6 +464,10 @@ impl Before {
         let day = clock.div_euclid(DAY) as i64;
         let earlier = match self.day {
             Some((of, earlier)) if of == day => earlier,
+            // The next day is the first of a month: a day before that many months before it.
+            _ if self.last_days && civil_from_days(day + 1).2 == 1 => {
+                add_months(day + 1, self.back.months)? - 1
+            }
             _ => add_months(day, self.back.months)?.saturating_add(self.back.days),
         };
         self.day = Some((day, earlier));
@@ -461,7 +481,12 @@ impl Before {
             Zone::Named(zone) => Temporal::at_instant_in(time, zone)?,
             Zone::Fixed(_) => Temporal::from_epoch_nanos(time)?,
         };
-        match time.plus(&self.back)?.canonical() {
+        let back = Duration {
+            months: 0,
+            days: earlier.saturating_sub(day),
+            ..self.back
+        };
+        match time.plus(&back)?.canonical() {
             Temporal::DateTime { days, nanos, .. } => {
                 Ok(i128::from(days) * DAY + i128::from(nanos))
             }
@@ -985,5 +1010,57 @@ mod tests {
             None,
         );
         assert!(never.of(0) < i128::from(i64::MIN));
+    }
+
+    /// Starts of windows are those of the calendar, except on last days of months.
+    #[test]
+    fn windows_keep_last_days() {
+        let start = |step: &str, time: &str| {
+            let start = Before::window(duration(step), None).of(instant(time) as i64);
+            Temporal::from_epoch_nanos(start).unwrap().to_string()
+        };
+        for (step, time, want) in [
+            ("P1M", "2024-04-30T16:00Z", "2024-03-31T16:00Z"),
+            ("P1M", "2024-04-29T16:00Z", "2024-03-29T16:00Z"),
+            ("P1M", "2023-02-28T00:00Z", "2023-01-31T00:00Z"),
+            ("P1M", "2024-02-28T00:00Z", "2024-01-28T00:00Z"),
+            ("P1M", "2024-03-30T00:00Z", "2024-02-29T00:00Z"),
+            ("P3M", "2024-06-30T00:00Z", "2024-03-31T00:00Z"),
+            ("P1Y", "2025-02-28T00:00Z", "2024-02-29T00:00Z"),
+            ("P1M1D", "2024-04-30T00:00Z", "2024-03-29T00:00Z"),
+            ("P1MT1H", "2024-04-30T00:00Z", "2024-03-29T23:00Z"),
+            ("P30D", "2024-04-30T00:00Z", "2024-03-31T00:00Z"),
+        ] {
+            assert_eq!(start(step, time), want, "{step} before {time}");
+        }
+    }
+
+    /// Over five years, windows of months go back in time no further than the calendar does,
+    /// where days that a month does not have become its last, or an hour with changed clocks.
+    #[test]
+    fn windows_go_back_no_further_than_the_calendar() {
+        let first = instant("2019-12-01T00:00Z");
+        let zones = ["Europe/Prague", "Australia/Lord_Howe"].map(Tz::find);
+        for zone in [None].into_iter().chain(zones) {
+            for step in ["P1M", "P3M", "P1Y", "P13M"] {
+                let mut window = Before::window(duration(step), zone);
+                let mut calendar = Before::new(duration(step), zone);
+                let (mut last, mut calendar_last) = (0, 0);
+                let clocks = if zone.is_some() { 60 * MINUTE } else { 0 };
+                for half in 0..5 * 366 * 48 {
+                    // Every half an hour, and the last nanosecond before it.
+                    let time = first + half * 30 * MINUTE;
+                    for time in [time - 1, time] {
+                        let start = window.of(time as i64);
+                        let plain = calendar.of(time as i64);
+                        assert!(start >= plain, "{step} in {zone:?} at {time}");
+                        let back = clocks.max(calendar_last - plain);
+                        assert!(start >= last - back, "{step} in {zone:?} at {time}");
+                        last = last.max(start);
+                        calendar_last = calendar_last.max(plain);
+                    }
+                }
+            }
+        }
     }
 }

@@ -107,6 +107,14 @@ fn asof_tolerance_follows_the_calendar() {
         "UTC",
         "[null]",
     );
+    // Not to the last day of March, as windows go.
+    day(
+        "2024-04-30T00:00",
+        "2024-03-30T00:00",
+        "'1mo'",
+        "UTC",
+        "[1.0]",
+    );
     // A day of 25 hours.
     day(
         "2024-10-27T12:00",

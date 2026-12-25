@@ -25,7 +25,8 @@ pub enum Window {
     /// This many, at least 1.
     Points(usize),
     /// Those later than the time so long before, by the calendar of the series' zone. The
-    /// duration is longer than zero.
+    /// duration is longer than zero. One of only months goes from the last day of a month to a
+    /// last day.
     Time(Duration),
     /// All before too.
     All,
@@ -109,7 +110,7 @@ impl Series {
     fn starts(&self, step: Duration, check: Check<'_>) -> Result<Vec<usize>> {
         room::<usize>(self.len(), check)?;
         let mut starts = Vec::with_capacity(self.len());
-        let mut before = Before::new(step, self.zone);
+        let mut before = Before::window(step, self.zone);
         let mut times = self.times().zip(0..).peekable();
         for chunk in &self.chunks {
             check()?;
@@ -599,15 +600,19 @@ mod tests {
     fn windows_of_time() {
         let state = &mut 4;
         let (spring, autumn, january) = (1_711_756_800, 1_729_900_800, 1_706_486_400);
-        for (step, first) in [
-            ("PT1H", spring),
-            ("PT90M", autumn),
-            ("P1D", spring),
-            ("P1D", autumn),
-            ("P1M", january),
-            ("P1M2DT3H", autumn),
-            ("P20D", spring),
-            ("P9000Y", spring),
+        for (step, first, apart) in [
+            ("PT1H", spring, HOUR / 12),
+            ("PT90M", autumn, HOUR / 12),
+            ("P1D", spring, HOUR / 12),
+            ("P1D", autumn, HOUR / 12),
+            ("P1M", january, HOUR / 12),
+            ("P1M", january, 5 * HOUR),
+            ("P3M", january, 5 * HOUR),
+            ("P1Y", january, 9 * HOUR),
+            ("P1M2DT3H", autumn, HOUR / 12),
+            ("P1M2DT3H", autumn, 5 * HOUR),
+            ("P20D", spring, HOUR / 12),
+            ("P9000Y", spring, HOUR / 12),
         ] {
             let step = Duration::parse(step).unwrap();
             for name in ["Europe/Prague", "America/Havana", "Australia/Lord_Howe"] {
@@ -615,7 +620,7 @@ mod tests {
                     let mut time = first * 1_000_000_000;
                     let times: Vec<i64> = (0..800)
                         .map(|_| {
-                            time += (1 + random(state, 9) as i64) * HOUR / 12;
+                            time += (1 + random(state, 9) as i64) * apart;
                             time
                         })
                         .collect();
@@ -632,7 +637,17 @@ mod tests {
                             Some(zone) => Temporal::at_instant_in(t.into(), zone),
                             None => Temporal::from_epoch_nanos(t.into()),
                         };
-                        let from = t.unwrap().plus(&back).unwrap();
+                        let t = t.unwrap();
+                        // From the last day of a month, months go to a day before the first of one.
+                        let day = |days| Duration::from_nanos(0, days, 0).unwrap();
+                        let next = t.plus(&day(1)).unwrap();
+                        let only_months = step.days == 0 && step.seconds == 0 && step.months > 0;
+                        let from = match next.field("day") {
+                            Some(crate::Value::Int(1)) if only_months => {
+                                next.plus(&back).unwrap().plus(&day(-1)).unwrap()
+                            }
+                            _ => t.plus(&back).unwrap(),
+                        };
                         let last = starts.last().copied().unwrap_or(0);
                         let earlier = |&&t: &&i64| {
                             let t = Temporal::from_epoch_nanos(t.into()).unwrap();
@@ -641,7 +656,9 @@ mod tests {
                         let more = times[last..i].iter().take_while(earlier).count();
                         starts.push(last + more);
                     }
-                    agrees(&s, Window::Time(step), 1, 1e-13, |i| starts[i]);
+                    for min in [1, 4] {
+                        agrees(&s, Window::Time(step), min, 1e-13, |i| starts[i]);
+                    }
                 }
             }
         }
