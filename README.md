@@ -46,7 +46,7 @@ Cursor and other JSON-configured clients, Claude Desktop and the agent tools: [M
 
 ## Status
 
-GraphBuff is pre-1.0 (v0.7.1) and built by one person. Each release lists its changes,
+GraphBuff is pre-1.0 (v0.8.0) and built by one person. Each release lists its changes,
 breaking ones included, in [CHANGELOG.md](CHANGELOG.md). GPU kernels need a release built with
 the GPU: macOS, Windows or a Linux `-gpu` archive ([Install](./docs/Install.md)); the Docker
 image runs on the CPU.

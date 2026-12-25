@@ -3,7 +3,7 @@
 Notable changes per release. Releases are also tagged (`vX.Y.Z`); the tag messages carry
 the same notes.
 
-## Unreleased
+## 0.8.0 — 2026-12-25
 
 ### Added
 
@@ -64,7 +64,7 @@ the same notes.
     find the same in `PropertySchema::series`. Neither this nor `db.schema.nodeTypeProperties()` reads the
     points of long series in persistent storage, except for a few pages.
   - They are stored compressed: one-minute prices with two decimals (open, high, low, close, volume)
-    take about 9 bytes per point instead of 48. Series stored uncompressed by earlier development builds are still read. See
+    take about 9 bytes per point instead of 48. See
     [Storage modes](docs/Storage.md#time-series).
   - A query's timeout, cancelling and memory limit hold during every long step on them, from sorting
     and compressing to writing results.
@@ -85,10 +85,6 @@ the same notes.
     pages that have some of them.
   - `GraphStore::outlines` gives the properties of a node or relationship, series without their points, and
     `GraphStore::series_excerpt` some points of a series. Persistent storage reads at most two pages of it.
-- **Upgrading hybrid and persistent databases:** both have a new format, 10 and 13. Databases of version
-  0.7.1 (formats 9 and 12) are converted when they are opened, safely against a crash. There is no
-  way back: older versions refuse the converted files (their message
-  says that an *older* version wrote them). Make a backup first if you may want to return.
 - Persistent storage writes only the changed parts of a long property to the log, such as the end of a
   text that got longer.
 - `tsbench` (example) compares prices kept as a series, as lists and as JSON text: time to write,
@@ -260,6 +256,9 @@ the same notes.
     centroids (Euclidean) or 48 (cosine) (`KMEANS_MIN_CENTROIDS`), where the CPU is
     faster.
 
+  The moves of `algo.louvain` and `algo.leiden` run there too, one colour at a time, also with the CPU's
+  results exactly.
+
   `gpubench` has rows for the four kernels. `UndirectedGraph` has an `id` (the GPU backend
   keeps the last two views on the device) and `offsets`, `targets` and `all_weights`. See
   [GPU kernels](docs/Kernels.md#gpu-kernels).
@@ -317,22 +316,9 @@ the same notes.
   thousands of nodes. The same result on any number of threads, and on the GPU backend,
   where only the k-NN scores run on the GPU. In Rust: `graphbuff_ann::hdbscan::clusters`;
   `gpubench` has a row for it. See [Graph algorithms](docs/Kernels.md#graph-algorithms).
-- In Rust: `Series`, a time series of points in time order with named float columns, built
-  with `SeriesBuilder` (points in any order; `Duplicates` settles those at the same time).
-  Clones and slices share its chunks of up to 1,024 points.
 
 ### Changed
 
-- `algo.hdbscan` and `algo.knn` are several times faster on the CPU for vectors of many
-  dimensions, with the same results bit for bit. HDBSCAN of 384-dimensional vectors on 4
-  cores: 10,000 in 3.8 s instead of 15.2 s, 20,000 in 16 s instead of 67 s. The k-NN
-  scores every pair in 32-bit floats first (`Kernels::vector_scores_of_rows` on the CPU,
-  blocks of vectors over tiles of rows) and scores exactly only those that could be among
-  a vector's neighbours, with the error bound now applied to the scores rather than to the
-  similarities, which for Euclidean vectors far apart let every row through (on the GPU
-  too). The spanning tree computes a distance exactly only where a lower bound from 8-bit
-  copies of the vectors could improve an edge. With the GPU backend, inputs too small for
-  the GPU score their pairs on the CPU this way.
 - The export the graph algorithms and GPU kernels run on (`Csr::build`) reads an on-disk
   store's relationship records in one pass, in id order, instead of walking every node's
   relationship lists once per type: 100,000 nodes and 1.3 million relationships in 0.23 s
@@ -346,30 +332,22 @@ the same notes.
   deleting a node or relationship, or changing a label, still replaces it. `Changes` (from
   `GraphStore::take_changes`) has a new field, `structure`, set by such writes; stores that
   cannot tell report `unknown`, which implies it.
-- `algo.louvain` and `algo.leiden` move nodes by colour class (above) instead of one at a
-  time in node-id order, so the picks of a colour run in parallel: on the kernel threads,
-  and with the GPU backend on the GPU. Communities differ from earlier builds on most
-  graphs. On LFR graphs (`communitybench`, 1,000 to 100,000 nodes, `mu` 0.1 to 0.8) the
-  mean modularity and NMI are about the same (Louvain modularity 0.4851 before, 0.4852
-  after; NMI 0.8134, 0.8142); the standard setting's rows change from `mu` 0.5 (see
-  [Community detection quality](docs/Kernels.md#community-detection-quality)). On the
-  `gpubench` graph the modularity is 0.1264 against 0.1289. The multi-level example of
-  GDS's documentation now gives two Louvain communities (modularity 0.3768) instead of
-  GDS's three (0.3816), and a seeded start that puts two triangles and their neighbours
-  in one community no longer splits. On the CPU, `gpubench`'s `algo.louvain` takes
-  about 70% of the time it did (four threads).
-- Louvain's local moving on the GPU backend: each colour's picks are made on the GPU when
-  the weights give exact sums (as for label propagation) and twice the total weight is
-  below 2^32 units. Gains are compared in `f32` within a bound that covers the CPU's
-  `f64` rounding; close ones, and rows of more than 1,024 entries, are decided on the CPU,
-  which applies every move, so results are the CPU's exactly. `Kernels::louvain_local_moving`
-  takes the colour classes, and `louvain::local_moving_with` lets a backend make a
-  colour's picks (`louvain::Proposal`, `louvain::propose`). See
-  [GPU kernels](docs/Kernels.md#gpu-kernels).
 - Graph algorithm settings are checked by type, and a value of the wrong type names the
   type the setting takes (`` `maxIterations` must be an integer, not FLOAT ``). A
   `relationshipTypes` or `orientation` of the wrong type was reported as an unknown
   setting.
+- Filters, projections and `ORDER BY` find their variables once per query instead of for every row,
+  `ORDER BY` with `LIMIT` drops a row at once when it sorts after the last one kept, and list
+  comprehensions, quantifiers and `reduce()` reuse their variables from item to item.
+
+### Breaking
+
+- **Make a backup before you upgrade.** Hybrid and persistent databases get a new format, 10 and 13. Those
+  of version 0.7.1 (formats 9 and 12), the system database too, are converted when 0.8.0 opens them, safely
+  against a crash. There is no way back: older versions refuse the converted files (their message says that
+  an *older* version wrote them). See [Storage modes](docs/Storage.md) and [Backup](docs/Backup.md).
+- In Rust: `Value` and `ResultValue` have a new variant `Series`, `Changes` a new field `structure`, and
+  `Kernels::page_rank` also returns whether it converged.
 
 ## 0.7.1 — 2026-12-09
 
