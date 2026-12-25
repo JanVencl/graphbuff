@@ -29,9 +29,9 @@ mod gather;
 mod grid;
 mod join;
 pub(crate) mod merge;
+mod periods;
 mod resample;
 mod reshape;
-mod periods;
 mod rolling;
 
 pub use aggregate::{Aggregate, percentile_cont, stdev};

@@ -145,7 +145,7 @@ impl Tracks {
                 correlation: c.0.correlation,
                 points: c.0.points,
             }));
-            if track % 1024 == 0 {
+            if track.is_multiple_of(1024) {
                 check()?;
             }
         }
@@ -213,14 +213,9 @@ fn center(values: &mut [f64], noise: f64) -> Option<f64> {
 /// The sum of the products, in eight sums side by side.
 fn product(a: &[f64], b: &[f64]) -> f64 {
     let mut sums = [0.0; 8];
-    let (a, b) = (a.chunks_exact(8), b.chunks_exact(8));
-    let rest: f64 = a
-        .remainder()
-        .iter()
-        .zip(b.remainder())
-        .map(|(a, b)| a * b)
-        .sum();
-    for (a, b) in a.zip(b) {
+    let ((a, rest_a), (b, rest_b)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    let rest: f64 = rest_a.iter().zip(rest_b).map(|(a, b)| a * b).sum();
+    for (a, b) in a.iter().zip(b) {
         for i in 0..8 {
             sums[i] += a[i] * b[i];
         }

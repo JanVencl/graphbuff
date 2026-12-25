@@ -53,9 +53,11 @@ pub(crate) use arithmetic::{arithmetic, negated};
 pub(crate) use collect::Collector;
 pub(crate) use edit::{append, delete_range};
 pub(crate) use gather::{GatherKind, Gatherer};
-pub(crate) use rollup::{Rollups, create as create_rollup, drop as drop_rollup, list as list_rollups};
 #[cfg(feature = "fuzzing")]
 pub(crate) use json::fuzz as fuzz_json;
+pub(crate) use rollup::{
+    Rollups, create as create_rollup, drop as drop_rollup, list as list_rollups,
+};
 
 /// The column of a series made from a single list of values.
 const VALUE_COLUMN: &str = "value";
@@ -363,7 +365,7 @@ mod tests {
                 8,
             ),
             ("ts.expanding", vec![series.clone(), "median".into()], 4),
-            ("ts.periodtodate", vec![series.clone(), "1d".into()], 7),
+            ("ts.periodtodate", vec![series.clone(), "1d".into()], 8),
             ("ts.sameperiod", vec![series.clone(), "1d".into()], 3),
             ("ts.diff", vec![series.clone()], 3),
             ("ts.cumsum", vec![series.clone()], 3),

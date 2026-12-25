@@ -161,8 +161,10 @@ fn check_agg(agg: &Value) -> Result<()> {
     agg_columns(NAME, &any, agg).map(|_| ())
 }
 
+type ByNode<T> = Vec<(NodeId, T)>;
+
 /// The rollups that `store` has by the nodes that define them, and the nodes with an error.
-fn read_all(store: &dyn GraphStore) -> Result<(Vec<(NodeId, Rollup)>, Vec<(NodeId, Error)>)> {
+fn read_all(store: &dyn GraphStore) -> Result<(ByNode<Rollup>, ByNode<Error>)> {
     let (mut rollups, mut wrong) = (Vec::new(), Vec::new());
     if store.label_count(LABEL) == 0 {
         return Ok((rollups, wrong));
@@ -207,7 +209,7 @@ enum Change {
 /// The rollups when a statement started, and what it changed since that they must follow.
 #[derive(Default)]
 pub(crate) struct Rollups {
-    all: Vec<(NodeId, Rollup)>,
+    all: ByNode<Rollup>,
     /// Nodes that define nothing, but did not before the statement either.
     wrong: Vec<NodeId>,
     /// By the node, and the place in `all`.

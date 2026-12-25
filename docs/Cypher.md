@@ -990,7 +990,11 @@ For both procedures:
 A rollup is a resampled series that is stored and follows every change of the series that it is made from:
 
 ```cypher
-CALL ts.createRollup('Stock', 'prices', 'daily', '1d', {timezone: 'Europe/Prague'})
+CALL ts.createRollup('Stock', 'prices', 'daily', '1d', {timezone: 'Europe/Prague'}) YIELD created
+RETURN created
+```
+```json
+true
 ```
 
 | Procedure | |
