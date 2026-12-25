@@ -88,7 +88,7 @@ do on every database; prefer an API token.
 | Tool | What |
 |------|------|
 | `list_databases` | The databases the token may use: name, whether it is the default one, the access (`read` or `write`), and the numbers of nodes and relationships |
-| `get_schema` | The labels and relationship types with their counts and properties (with types), the patterns `(:A)-[:TYPE]->(:B)` that occur, and the indexes and constraints; `labels` limits it to some labels |
+| `get_schema` | The labels and relationship types with their counts and properties (with types), what is in their time series, the patterns `(:A)-[:TYPE]->(:B)` that occur, and the indexes and constraints; `labels` limits it to some labels |
 | `search` | The nodes that best match a `text`: by meaning (a vector index; the text is embedded with the index's `vector.embedding_model`, or `model`, or the default model), by words (a full-text index), or both (`hybrid`). Optional: `index`, `mode` (`auto`, `vector`, `fulltext`, `hybrid`), `k` (10), `filters`, `model` |
 | `get_node` | A node by `id`, with its numbers of relationships per type and direction; or the nodes with a `label` whose `property` has a `value` (up to 10) |
 | `neighbors` | A node's relationships per type and direction, then up to `limit` (25) neighbours spread over the types; with `depth` 2 or 3, the nodes that many hops away and their distance. `types` and `direction` (`out`, `in`, `both`) filter |
@@ -101,6 +101,27 @@ relationships per type (counts are exact), and keeps the answer for a minute, or
 numbers of nodes or relationships change. A property type ending in `?` is one that not
 every node or relationship has. A schema too big for `max_result_kb` is shown without
 properties; `labels` then shows those of some labels.
+
+For [time series](TimeSeries.md), `get_schema` also tells what they hold, beside the
+properties:
+
+```json
+{"label":"Stock","count":500,"properties":{"prices":"Series","ticker":"String"},
+ "series":{"prices":{"columns":["open","high","low","close","volume"],"every":"1m",
+   "first":"2023-01-03T14:30Z","last":"2024-12-31T20:59Z","otherColumns":["vwap"],
+   "points":195000,"zone":"America/New_York"}}}
+```
+
+- `columns` are in every one of the series, and `otherColumns` only in some. At most 30
+  are named; `columnsLeftOut` counts the others.
+- `first` and `last` are the ends over all sampled nodes, and `points` is the middle one of
+  their numbers of points.
+- `every` is how far apart points are, looked at in a part of up to three series: a period
+  such as `1m`, or `~3s` if they are not regular. Different ones are joined by `|`, and so
+  are zones.
+- Points added since are not a change of the numbers of nodes, so `last` and `points` may be
+  a minute old.
+- Long series are not read for this, except for a few pages in persistent storage.
 
 `search` without `index` uses the only node index that fits; with `mode: auto` (the
 default), a label with both a vector and a full-text index is searched both ways, and the two
@@ -138,7 +159,9 @@ that changed something; a cut write also gives `rowCount`. Lists of more than 16
 
 A time series of more than 16 values (points times columns) is shown as a summary, wherever
 it is: in a list or map, or as a property of a node or relationship. `zone` is there if the
-series has one. A shorter series is shown whole, with its `times` and the values of each
+series has one. The result of a query with such summaries has a `seriesHint`, which says how
+to get points: an agent asks for `ts.toRows` of a part or of fewer points, as in
+[Time series](TimeSeries.md#for-ai-agents). A shorter series is shown whole, with its `times` and the values of each
 column (`null` for a gap):
 
 ```json

@@ -949,3 +949,221 @@ fn series_are_summaries() {
     let text = ok("get_schema", "{}");
     assert!(text.contains("Series") && text.len() < 3000, "{text}");
 }
+
+/// A manager with data in memory, and one whose databases are in persistent storage in `dir`.
+fn managers(dir: &std::path::Path) -> [Arc<DatabaseManager>; 2] {
+    let _ = std::fs::remove_dir_all(dir);
+    let mgr = DatabaseManager::open_with(dir, graphbuff::StorageKind::persistent()).unwrap();
+    [Arc::new(DatabaseManager::in_memory()), Arc::new(mgr)]
+}
+
+#[test]
+fn schema_of_series() {
+    let users = users();
+    let (rita, _) = users
+        .create_token("rita", "t", TokenAccess::Read, &[], None)
+        .unwrap();
+    let (scoped, _) = users
+        .create_token("rita", "s", TokenAccess::Read, &["graphbuff".into()], None)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("graphbuff-mcp-series-{}", std::process::id()));
+    for mgr in managers(&dir) {
+        mgr.create_database("other", None, ExistingDatabase::Fail)
+            .unwrap();
+        let run = |db: &str, query: &str, s: Option<graphbuff::Series>| {
+            let params = BTreeMap::from([(
+                "s".to_string(),
+                s.map_or(graphbuff::Value::Null, Into::into),
+            )]);
+            mgr.database(db)
+                .unwrap()
+                .execute_with_params(query, &params)
+                .unwrap();
+        };
+        run("other", "CREATE (:Secret {p: $s})", Some(series(5, None)));
+        run(
+            "graphbuff",
+            "CREATE (:Stock {ticker: 'A', prices: $s})-[:PAIR {spread: $s}]->(:Stock {ticker: 'B'})",
+            Some(series(20_000, Some("Europe/Prague"))),
+        );
+        run(
+            "graphbuff",
+            "CREATE (:Stock {ticker: 'C', prices: ts.rename($s, {open: 'mid'})}), (:Empty {p: ts.slice($s, null, date('1960-01-01'))})",
+            Some(series(3, Some("Europe/Prague"))),
+        );
+        run(
+            "graphbuff",
+            "CREATE (:Mixed {v: $s}), (:Mixed {v: 'none'}), (:Plain {v: 1})",
+            Some(series(2, None)),
+        );
+        let server = start_on(Arc::clone(&mgr), Arc::clone(&users), McpConfig::default());
+        let addr = server.mcp_addr().unwrap();
+        let ok = |token: &str, args: &str| {
+            let (text, err) = call(addr, token, "get_schema", args);
+            assert!(!err, "{text}");
+            text
+        };
+        let text = ok(&rita, "{}");
+        for part in [
+            r#"{"count":3,"label":"Stock","properties":{"prices":"Series?","ticker":"String"},"series":{"prices":{"columns":["close"],"every":"1m","first":"1970-01-01T00:00Z","last":"1970-01-14T21:19Z","otherColumns":["open","mid"],"points":3,"zone":"Europe/Prague"}}}"#,
+            r#"{"count":1,"properties":{"spread":"Series"},"series":{"spread":{"columns":["open","close"],"every":"1m","first":"1970-01-01T00:00Z","last":"1970-01-14T21:19Z","points":20000,"zone":"Europe/Prague"}},"type":"PAIR"}"#,
+            r#"{"count":1,"label":"Empty","properties":{"p":"Series"},"series":{"p":{"columns":["open","close"],"points":0,"zone":"Europe/Prague"}}}"#,
+            r#"{"count":2,"label":"Mixed","properties":{"v":"Series|String"},"series":{"v":{"columns":["open","close"],"every":"~1m","first":"1970-01-01T00:00Z","last":"1970-01-01T00:01Z","points":2}}}"#,
+            r#"{"count":1,"label":"Plain","properties":{"v":"Long"}}"#,
+        ] {
+            assert!(text.contains(part), "{part} is not in {text}");
+        }
+        assert!(
+            text.contains("up to a minute old") && !text.contains("looked at"),
+            "{text}"
+        );
+        assert!(!text.contains("Secret"), "{text}");
+        assert!(call(addr, &scoped, "get_schema", r#"{"database":"other"}"#).1);
+
+        // Of some labels; without series, there is no word about them.
+        let text = ok(&rita, r#"{"labels":["Plain"]}"#);
+        assert!(!text.to_lowercase().contains("series"), "{text}");
+        assert!(ok(&rita, r#"{"labels":["Mixed"]}"#).contains(r#""series":{"v""#));
+        drop(server);
+
+        // Too big to show whole.
+        let small = McpConfig {
+            max_result_bytes: 1024,
+            ..McpConfig::default()
+        };
+        let server = start_on(Arc::clone(&mgr), Arc::clone(&users), small);
+        let (text, err) = call(server.mcp_addr().unwrap(), &rita, "get_schema", "{}");
+        assert!(
+            !err && text.len() <= 1024 && text.contains("Stock"),
+            "{text}"
+        );
+        assert!(
+            !text.to_lowercase().contains("series") && text.contains("pass `labels`"),
+            "{text}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// An agent that knows nothing gets rows to chart from a long series in two calls.
+#[test]
+fn a_chart_in_two_calls() {
+    let users = users();
+    let (rita, _) = users
+        .create_token("rita", "t", TokenAccess::Read, &[], None)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("graphbuff-mcp-chart-{}", std::process::id()));
+    for mgr in managers(&dir) {
+        let params = BTreeMap::from([("s".to_string(), series(50_000, None).into())]);
+        let db = mgr.database("graphbuff").unwrap();
+        db.execute_with_params("CREATE (:Stock {ticker: 'ACME', prices: $s})", &params)
+            .unwrap();
+        let server = start_on(mgr, Arc::clone(&users), McpConfig::default());
+        let addr = server.mcp_addr().unwrap();
+
+        let schema = obj_of(&call(addr, &rita, "get_schema", "{}").0);
+        let Json::Array(labels) = &schema["labels"] else {
+            panic!()
+        };
+        let Json::Object(label) = &labels[0] else {
+            panic!()
+        };
+        let Json::Object(series) = &label["series"] else {
+            panic!()
+        };
+        let (key, Json::Object(about)) = series.iter().next().unwrap() else {
+            panic!()
+        };
+        let (Json::String(label), Json::String(last)) = (&label["label"], &about["last"]) else {
+            panic!()
+        };
+        let Json::Array(columns) = &about["columns"] else {
+            panic!()
+        };
+        let Json::String(column) = &columns[0] else {
+            panic!()
+        };
+        let query = format!(
+            "MATCH (s:{label}) UNWIND ts.toRows(ts.resample(ts.range(s, '{key}', datetime('{last}') - duration('P30D')), \
+             '1d')) AS row RETURN row.time, row.{column}"
+        );
+        let (text, err) = call(addr, &rita, "read_cypher", &q(&query, ""));
+        assert!(!err, "{text}");
+        let Json::Array(rows) = &obj_of(&text)["rows"] else {
+            panic!()
+        };
+        assert!(
+            (30..=31).contains(&rows.len()) && text.len() < 2000,
+            "{} rows: {text}",
+            rows.len()
+        );
+        assert!(
+            text.contains(r#"["1970-02-04T00:00Z",48960.0]"#) && !text.contains("$type"),
+            "{text}"
+        );
+
+        // The whole series is a summary, which says once how to get points.
+        let (text, _) = call(
+            addr,
+            &rita,
+            "read_cypher",
+            &q("MATCH (s:Stock) UNWIND [1, 2] AS i RETURN s, s.prices", ""),
+        );
+        assert_eq!(
+            (
+                text.matches("seriesHint").count(),
+                text.matches(r#""$type":"series""#).count()
+            ),
+            (1, 4),
+            "{text}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The query and the statements in the server's instructions run as they are written.
+#[test]
+fn instructions_run() {
+    let users = users();
+    let (ed, _) = users
+        .create_token("ed", "t", TokenAccess::Write, &[], None)
+        .unwrap();
+    let server = start(Arc::clone(&users), McpConfig::default());
+    let addr = server.mcp_addr().unwrap();
+    http_query(
+        &server,
+        "CREATE (:Stock {ticker: 'ACME', prices: ts.create([datetime('2024-01-02T09:00Z')], {close: [1]})})",
+    );
+    let init = legacy(
+        addr,
+        &ed,
+        "initialize",
+        r#""protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}"#,
+    );
+    let Json::String(text) = &init.result()["instructions"] else {
+        panic!()
+    };
+    let between = |start: &str, end: &str| {
+        let from = text.find(start).unwrap_or_else(|| panic!("no {start}"));
+        let len = text[from..].find(end).unwrap_or_else(|| panic!("no {end}")) + end.len();
+        text[from..from + len].to_string()
+    };
+    let read = between("MATCH (s:Stock", "row.close");
+    let append = between("CALL ts.append(", "}])");
+    let functions = between("CALL dbms.functions()", "'ts.'");
+    for (tool, query, holds) in [
+        ("read_cypher", read, r#"["2024-01-02T00:00Z",1.0]"#),
+        (
+            "write_cypher",
+            format!("MATCH (s:Stock) {append} YIELD added RETURN added"),
+            "[[1]]",
+        ),
+        ("read_cypher", functions, "ts.resample(series"),
+    ] {
+        let (text, err) = call(addr, &ed, tool, &q(&query, ""));
+        assert!(
+            !err && text.contains(holds) && !text.contains("truncated"),
+            "{query}: {text}"
+        );
+    }
+}
