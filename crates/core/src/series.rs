@@ -31,6 +31,7 @@ mod join;
 pub(crate) mod merge;
 mod resample;
 mod reshape;
+mod periods;
 mod rolling;
 
 pub use aggregate::{Aggregate, percentile_cont, stdev};

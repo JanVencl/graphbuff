@@ -18,6 +18,7 @@ use crate::Result;
 use crate::interrupt::{CHECK_EVERY, Check, room};
 use crate::period::Before;
 use crate::temporal::Duration;
+use crate::tz::Tz;
 
 /// Which points a window has. It ends with the point that it is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +34,7 @@ pub enum Window {
 }
 
 /// Where the window of each point starts. Never before that of an earlier point.
-enum Starts {
+pub(super) enum Starts {
     Points(usize),
     At(Vec<usize>),
 }
@@ -58,13 +59,26 @@ impl Series {
         min: usize,
         check: Check<'_>,
     ) -> Result<Series> {
-        let names: Arc<[Arc<str>]> = columns.iter().map(|(.., name)| name.clone()).collect();
-        check_names(&names)?;
         let starts = match window {
             Window::Points(n) => Starts::Points(n),
             Window::All => Starts::Points(usize::MAX),
             Window::Time(step) => Starts::At(self.starts(step, check)?),
         };
+        self.windows(&starts, columns, min, self.zone, check)
+    }
+
+    /// As [`Series::rolling`], with windows that start at `starts`. `zone` is that of the new
+    /// series.
+    pub(super) fn windows(
+        &self,
+        starts: &Starts,
+        columns: Vec<(usize, Aggregate, Arc<str>)>,
+        min: usize,
+        zone: Option<Tz>,
+        check: Check<'_>,
+    ) -> Result<Series> {
+        let names: Arc<[Arc<str>]> = columns.iter().map(|(.., name)| name.clone()).collect();
+        check_names(&names)?;
         let mut made: Vec<_> = columns.iter().map(|_| Vec::new().into_iter()).collect();
         // Column by column, so that the values of only one are copied at a time.
         for c in 0..self.names.len() {
@@ -80,18 +94,18 @@ impl Series {
                 let min = min.max(1);
                 let new = match aggregate {
                     Aggregate::First => {
-                        self.roll(values, &starts, min, Parts::<First>::new(), check)
+                        self.roll(values, starts, min, Parts::<First>::new(), check)
                     }
-                    Aggregate::Last => self.roll(values, &starts, min, Parts::<Last>::new(), check),
-                    Aggregate::Min => self.roll(values, &starts, min, Parts::<Min>::new(), check),
-                    Aggregate::Max => self.roll(values, &starts, min, Parts::<Max>::new(), check),
-                    Aggregate::Sum => self.roll(values, &starts, min, Parts::<Sum>::new(), check),
-                    Aggregate::Avg => self.roll(values, &starts, min, Parts::<Avg>::new(), check),
+                    Aggregate::Last => self.roll(values, starts, min, Parts::<Last>::new(), check),
+                    Aggregate::Min => self.roll(values, starts, min, Parts::<Min>::new(), check),
+                    Aggregate::Max => self.roll(values, starts, min, Parts::<Max>::new(), check),
+                    Aggregate::Sum => self.roll(values, starts, min, Parts::<Sum>::new(), check),
+                    Aggregate::Avg => self.roll(values, starts, min, Parts::<Avg>::new(), check),
                     Aggregate::Stdev => {
-                        self.roll(values, &starts, min, Parts::<Spread>::new(), check)
+                        self.roll(values, starts, min, Parts::<Spread>::new(), check)
                     }
-                    Aggregate::Median => self.roll(values, &starts, min, Middle::default(), check),
-                    Aggregate::Count => self.roll(values, &starts, 0, Count, check),
+                    Aggregate::Median => self.roll(values, starts, min, Middle::default(), check),
+                    Aggregate::Count => self.roll(values, starts, 0, Count, check),
                 };
                 *made = new?.into_iter();
             }
@@ -103,7 +117,7 @@ impl Series {
                 columns,
             })
         });
-        Ok(Series::from_chunks(names, self.zone, chunks.collect()))
+        Ok(Series::from_chunks(names, zone, chunks.collect()))
     }
 
     /// The first point of the window of each point that goes back by `step`.

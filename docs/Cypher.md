@@ -1237,6 +1237,60 @@ RETURN {
   grows slowly
 * **Null** as the series or the window gives null
 
+### Comparing periods
+
+`ts.periodToDate(s, period, options)` gives at each point the bar of its [period](#periods) so far, such as the
+highest price since the start of the year. `ts.samePeriod(s, period, options)` gives at each point the values
+one period earlier, such as at the same time a year before:
+
+```cypher
+WITH ts.create(
+  [date('2023-01-31'), date('2023-02-28'), date('2024-01-31'), date('2024-02-29')],
+  {close: [100, 110, 130, 121], volume: [5, 7, 6, 8]}
+) AS s
+WITH s, ts.select(s, 'close') AS close
+RETURN {
+  so_far: ts.last(ts.periodToDate(s, '1y', {agg: {close: ['first', 'max'], volume: 'sum'}})),
+  since_january: ts.values(ts.round(close / ts.periodToDate(close, '1y', {agg: 'first'}) - 1, 3)),
+  year_before: ts.values(ts.samePeriod(close, '1y')),
+  since_year_before: ts.values(ts.round(close / ts.samePeriod(close, '1y') - 1, 3))
+}
+```
+```json
+{"since_january":[0.0,0.1,0.0,-0.069],
+ "since_year_before":[null,null,0.3,0.1],
+ "so_far":{"close_first":130.0,"close_max":130.0,"time":"2024-02-29T00:00Z","volume":14.0},
+ "year_before":[null,null,100.0,110.0]}
+```
+
+Both have a point at the same time as every point of `s`, so arithmetic and `ts.join` match them.
+
+`ts.periodToDate`:
+
+* **The result** at a point is an aggregate over the points from the start of its period up to and including
+  it, not the change since then, which the example shows. At the last point of each period, it is what
+  [`ts.resample`](#resampling-time-series) makes of the whole period, up to the last digit of sums
+* **Options** `agg`, `timezone`, `offset` and `closed` are those of `ts.resample`, and so are the periods and the
+  names of columns. Without `agg`, open, high, low and volume get first, max, min and sum, and all other columns
+  last, which is their own value or the one before a gap
+* **Gaps** do not count. Before the first value of a period, the result is a gap, and 0 for `'count'`
+* **The value before the period** has no part in it. For the change since the last price of the year before,
+  resample to years with `'last'`
+
+`ts.samePeriod`:
+
+* **The time** is that of the point minus the period, as with a `duration`: in the time zone of the series, 12:00
+  goes back to 12:00 also if the clocks changed between, 29 February to 28 February a year before, and
+  29, 30 and 31 March to the last day of February. 30 April goes back to 30 March, not to the last day. So
+  for months on their last days, use a series with points at the starts of months, which `ts.resample` makes
+* **The period** may be any that is longer than zero, also a mix such as `duration('P1M1D')`
+* **Without a point** at exactly that time, the values are gaps. Option `tolerance`, such as `'5d'`, takes the
+  last point before it instead, if it is no more than that older. That helps with days without trading
+* **Gaps** of the point found stay gaps
+* **Option `timezone`** is the time zone for the period, and of the new series
+
+**Null** as the series or the period gives null. An empty series gives an empty one.
+
 ## Not supported
 
 What is missing fails rather than giving a wrong result. Features graphbuff knows about

@@ -29,6 +29,8 @@ the same notes.
   - **Windows:** `ts.rolling` gives moving averages and other aggregates over the last points or time, and
     `ts.expanding` over all so far. The time per point does not grow with the window, except a little
     for the median.
+  - **Comparing periods:** `ts.periodToDate` gives the highest price since the start of the year, and other
+    aggregates over each period so far. `ts.samePeriod` gives the values at the same time a period before.
   - **Arithmetic:** `+`, `-`, `*`, `/`, `%` and `^` between a series and a number or another series, as in
     `s.prices * 1.1` or `a - b`, and `ts.abs`, `ts.log`, `ts.round` and `ts.clip`.
   - **Several series:** `ts.merge` puts their points into one, and `ts.join` puts their columns side by

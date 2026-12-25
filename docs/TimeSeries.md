@@ -372,6 +372,28 @@ RETURN ts.toRows(ts.tail(both, 2))
 The first points, with fewer than 3 before them, have a gap. More under
 [Rolling windows](Cypher.md#rolling-windows).
 
+### Compared with earlier
+
+`ts.periodToDate` gives the bar so far in each week, month or year, and `ts.samePeriod` the values one period
+earlier:
+
+```cypher
+MATCH (s:Stock {symbol: 'ACME'})
+WITH ts.select(s.prices, 'close') AS close
+WITH ts.join([close, ts.periodToDate(close, '1w', {agg: 'max'}), ts.samePeriod(close, '1w')],
+  {prefixes: ['', 'week_high_', 'week_before_']}) AS all
+RETURN ts.toRows(ts.tail(all, 2))
+```
+```json
+[{"close": 110.0, "time": "2024-01-08T00:00Z", "week_before_close": null, "week_high_close": 110.0},
+ {"close": 108.0, "time": "2024-01-09T00:00Z", "week_before_close": 100.0, "week_high_close": 110.0}]
+```
+
+8 January is a Monday, so its week is new. The Monday before has no price: without a point at exactly the same
+time there is a gap, unless the option `tolerance` allows an older one. `close / ts.samePeriod(close, '1y') - 1`
+is the change over a year. More under
+[Comparing periods](Cypher.md#comparing-periods).
+
 ### Several series
 
 `ts.join` matches points by their time, and `ts.merge` puts points of all series into one. For two

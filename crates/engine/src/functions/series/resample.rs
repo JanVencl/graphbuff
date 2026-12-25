@@ -26,6 +26,9 @@ const AGGREGATES: &[(&str, Aggregate)] = &[
     ("stdev", Aggregate::Stdev),
 ];
 
+/// The choices of the options `label` and `closed`: whether it is the end of a bucket.
+pub(super) const SIDES: &[(&str, bool)] = &[("start", false), ("end", true)];
+
 /// A column to make: of which one, how, and its name.
 pub(super) type Made = (usize, Aggregate, Arc<str>);
 
@@ -100,19 +103,25 @@ pub(super) fn agg_columns(function: &str, s: &Series, agg: &Value) -> Result<Vec
     Ok(columns.into_iter().flatten().collect())
 }
 
+/// The columns that the option `agg` asks for, or without it one each, made as usual for its
+/// name.
+pub(super) fn agg_option(function: &str, s: &Series, options: &Options<'_>) -> Result<Vec<Made>> {
+    match options.get("agg") {
+        Some(agg) => agg_columns(function, s, agg),
+        None => {
+            let usual = |(c, name): (usize, &Arc<str>)| (c, usual(name), name.clone());
+            Ok(s.names().iter().enumerate().map(usual).collect())
+        }
+    }
+}
+
 /// `ts.resample(series, period, options)`.
 pub(super) fn resample(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
     const NAME: &str = "ts.resample";
     const OPTIONS: &[&str] = &["agg", "timezone", "offset", "label", "closed", "partial"];
     arity(NAME, args, 2, 3)?;
     let options = Options::new(NAME, OPTIONS, args.get(2))?;
-    let columns = |s: &Series| match options.get("agg") {
-        Some(agg) => agg_columns(NAME, s, agg),
-        None => {
-            let usual = |(c, name): (usize, &Arc<str>)| (c, usual(name), name.clone());
-            Ok(s.names().iter().enumerate().map(usual).collect())
-        }
-    };
+    let columns = |s: &Series| agg_option(NAME, s, &options);
     points(NAME, args, &options, columns, interrupt)
 }
 
@@ -196,7 +205,6 @@ fn points(
     columns: impl Fn(&Series) -> Result<Vec<Made>>,
     interrupt: Check<'_>,
 ) -> Result<Value> {
-    const SIDES: &[(&str, bool)] = &[("start", false), ("end", true)];
     let borders = Borders {
         label_end: options.choice("label", SIDES)?.unwrap_or_default(),
         closed_end: options.choice("closed", SIDES)?.unwrap_or_default(),
