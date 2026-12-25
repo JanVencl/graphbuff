@@ -23,7 +23,7 @@ docker run --rm -p 127.0.0.1:7475:7475 -p 127.0.0.1:7476:7476 \
 Restart the server; it says where the endpoint is:
 
 ```text
-graphbuff-server 0.7.1 listening on http://127.0.0.1:7475 and bolt://127.0.0.1:7687, MCP on http://127.0.0.1:7476/mcp (…)
+graphbuff-server 0.8.0 listening on http://127.0.0.1:7475 and bolt://127.0.0.1:7687, MCP on http://127.0.0.1:7476/mcp (…)
 ```
 
 Agents log in with an [API token](Users.md), never a password. Create one for the user the
