@@ -143,6 +143,11 @@ dry_run: true first when you are not sure of it; it reports the update counts an
 - Pass values as params ({\"name\": \"Ann\"} for $name), never pasted into the query text.
 - Results are capped (100 rows by default; ask with max_rows). A cut result says so: then use LIMIT, \
 count(*), collect() or return fewer properties. Long number lists are shown as \"<vector N>\".
+- A property of type Series is a time series, often long. Read a part with ts.range, make fewer points with \
+ts.resample or ts.ohlc, and get rows with ts.toRows: MATCH (s:Stock {ticker: 'ACME'}) UNWIND \
+ts.toRows(ts.resample(ts.range(s, 'prices', date('2024-01-01')), '1d')) AS row RETURN row.time, row.close. \
+Add points with CALL ts.append(s, 'prices', [{time: datetime(), close: 1.5}]), not with SET. All functions: \
+CALL dbms.functions() YIELD name, signature, description WHERE name STARTS WITH 'ts.'
 - Cypher that is not supported: quantified path patterns ((a)-[:R]->{1,3}(b)); write (a)-[:R*1..3]->(b). \
 SHORTEST k, ALL SHORTEST and ANY selectors; use shortestPath() or allShortestPaths(). LOAD CSV and \
 administration (users, roles, databases) are not available here.

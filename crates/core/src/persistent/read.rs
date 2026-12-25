@@ -1,6 +1,7 @@
 //! Read access to records and blobs ([`Rd`]).
 
 use super::*;
+use crate::Entity;
 
 /// Read access: the page cache (held by the writer, or a [`PageReader`]) and the metadata.
 pub(super) struct Rd<'a, P = Pager> {
@@ -266,6 +267,20 @@ impl<P: PageRead> Rd<'_, P> {
             }
             decode_props(&mut Decoder::numbered(bytes, "relationship blob", rec.blob), &m.keys)
         })
+    }
+
+    /// Property `key` of a node or relationship, a long series without its points.
+    pub(super) fn stored_property(&mut self, entity: Entity, key: Token) -> Result<Option<Stored>> {
+        match entity {
+            Entity::Node(id) => match self.node(id)? {
+                Some(rec) => self.stored_node_property(&rec, key),
+                None => Ok(None),
+            },
+            Entity::Relationship(id) => match self.rel(id)? {
+                Some(rec) => self.stored_rel_property(&rec, key),
+                None => Ok(None),
+            },
+        }
     }
 
     /// Stored properties by their names, with all of their values.

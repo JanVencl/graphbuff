@@ -18,6 +18,7 @@ function and option is in the [reference](Cypher.md#creating-time-series).
 - [Series in a graph](#series-in-a-graph)
 - [Moving from JSON strings](#moving-from-json-strings)
 - [Over HTTP and Bolt](#over-http-and-bolt)
+- [For AI agents](#for-ai-agents)
 - [Limits](#limits)
 - [Size and speed](#size-and-speed)
 
@@ -721,6 +722,29 @@ await driver.close()
   `ts.create($p.times, $p.columns, {timezone: $p.zone})`
 * **Ask for what you need.** Whole series can be long, so let the query cut or resample them
 * **Long inputs:** a request may have 16 MB (`server.max_request_mb`). `ts.merge` puts parts together
+
+## For AI agents
+
+Agents that use the database [over MCP](MCP.md) need no help to find series. `get_schema` tells which
+properties are series, with their columns, from when to when they go and how far apart their points are. The
+instructions of the server name the functions to read them. A question such as "how did ACME do since January
+3rd?" then takes one query, with the points of a part of the series, or fewer of them:
+
+```cypher
+MATCH (s:Stock {symbol: 'ACME'})
+UNWIND ts.toRows(ts.resample(ts.range(s, 'prices', date('2024-01-03')), '1w')) AS week
+RETURN toString(date(week.time)), week.close
+```
+```json
+["2024-01-01", 103.0]
+["2024-01-08", 108.0]
+```
+
+* **Whole series** of more than 16 values are shown to agents as a summary, so that a long one does not
+  fill their context
+* **Names help:** an agent knows only what properties and columns are called. `prices` with `close` and
+  `volume` needs no explanation, `d1` with `v` does. If you store prices in different currencies, put the
+  currency in another property of the node
 
 ## Limits
 

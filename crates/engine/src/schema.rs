@@ -3,12 +3,19 @@
 //!
 //! * Counts are exact; properties and patterns come from up to `sample` nodes per label and
 //!   relationships per type.
+//! * Of a series only its outline is read, and of a few a part of the points.
 //! * Used by `db.schema.nodeTypeProperties()`, `db.schema.relTypeProperties()`,
 //!   `db.schema.visualization()` and [`crate::Database::schema`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
-use graphbuff_core::{Direction, GraphStore, NodeId, RelId, Result, Temporal, Value};
+use graphbuff_core::interrupt::Check;
+use graphbuff_core::period::Period;
+use graphbuff_core::{
+    Direction, Entity, GraphStore, NodeId, Outline, RelId, Result, Series, SeriesOutline, Temporal,
+    Tz, Value,
+};
 
 use crate::procedures::{ProcedureContext, ProcedureRows};
 
@@ -18,6 +25,8 @@ pub const DEFAULT_SAMPLE: usize = 1000;
 const PER_NODE: usize = 100;
 /// Relationships scanned in all to find types that the sampled nodes did not reach.
 const SCAN_BUDGET: usize = 1_000_000;
+/// Series of one property whose points are looked at, for the distance between them.
+const EXCERPTS: usize = 3;
 
 /// A graph's schema; see the [module](self).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -60,6 +69,27 @@ pub struct PropertySchema {
     pub types: Vec<&'static str>,
     /// Whether every sampled node or relationship has it.
     pub mandatory: bool,
+    /// What its series have in common, if some values are series.
+    pub series: Option<SeriesSchema>,
+}
+
+/// The series in a property, as far as they were in the sample.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SeriesSchema {
+    /// How many there are.
+    pub count: usize,
+    /// The names of their columns, in the order in which they were seen, and how many series
+    /// have each.
+    pub columns: Vec<(Arc<str>, usize)>,
+    /// Their time zones. `None` if some have none.
+    pub zones: Vec<Option<Tz>>,
+    /// The middle one of their numbers of points.
+    pub points: usize,
+    /// The first and the last time of all, in nanoseconds since 1970 in UTC.
+    pub ends: Option<(i64, i64)>,
+    /// How far apart points are in a part of the first few series, such as `5m`, or `~3s` if
+    /// they are not regular. Not in [`GraphSchema::node_types`].
+    pub every: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -124,24 +154,154 @@ pub fn property_type(v: &Value) -> &'static str {
 #[derive(Default)]
 struct Props {
     seen: usize,
-    keys: BTreeMap<String, (BTreeSet<&'static str>, usize)>,
+    keys: BTreeMap<String, PropertySample>,
 }
 
-impl Props {
-    fn add(&mut self, props: &BTreeMap<String, Value>) {
-        self.seen += 1;
-        for (k, v) in props {
-            let e = self.keys.entry(k.clone()).or_default();
-            e.0.insert(property_type(v));
-            e.1 += 1;
+/// The values of one property.
+#[derive(Default)]
+struct PropertySample {
+    types: BTreeSet<&'static str>,
+    count: usize,
+    series: Option<SeriesSample>,
+}
+
+#[derive(Default)]
+struct SeriesSample {
+    /// All but the numbers of points and the distances between them.
+    schema: SeriesSchema,
+    places: HashMap<Arc<str>, usize>,
+    points: Vec<usize>,
+    /// The first few with points to look at.
+    some: Vec<Entity>,
+}
+
+impl SeriesSample {
+    fn add(&mut self, entity: Entity, s: &SeriesOutline) {
+        let schema = &mut self.schema;
+        schema.count += 1;
+        for name in s.names.iter() {
+            let place = *self
+                .places
+                .entry(name.clone())
+                .or_insert(schema.columns.len());
+            if place == schema.columns.len() {
+                schema.columns.push((name.clone(), 0));
+            }
+            schema.columns[place].1 += 1;
+        }
+        if !schema.zones.contains(&s.zone) {
+            schema.zones.push(s.zone);
+        }
+        if let Some((first, last)) = s.ends {
+            schema.ends = Some(
+                schema
+                    .ends
+                    .map_or((first, last), |(f, l)| (f.min(first), l.max(last))),
+            );
+        }
+        self.points.push(s.points);
+        if s.points > 1 && self.some.len() < EXCERPTS {
+            self.some.push(entity);
         }
     }
 
-    fn finish(self) -> Vec<PropertySchema> {
+    /// `store` is where to read points from, to see how far apart they are.
+    fn finish(
+        mut self,
+        key: &str,
+        store: Option<&dyn GraphStore>,
+        check: Check<'_>,
+    ) -> Result<SeriesSchema> {
+        let middle = (self.points.len() - 1) / 2;
+        self.schema.points = *self.points.select_nth_unstable(middle).1;
+        for entity in self.some {
+            let Some(store) = store else { break };
+            check()?;
+            let Some(s) = store.series_excerpt(entity, key)? else {
+                continue;
+            };
+            if let Some(every) = distance(&s, check)?
+                && !self.schema.every.contains(&every)
+            {
+                self.schema.every.push(every);
+            }
+        }
+        Ok(self.schema)
+    }
+}
+
+/// How far apart the points of `s` are: its period, or `~` and about the middle distance.
+fn distance(s: &Series, check: Check<'_>) -> Result<Option<String>> {
+    if let Some(period) = s.period(check)? {
+        return Ok(Some(period.to_string()));
+    }
+    let times: Vec<i64> = s.times().collect();
+    let mut apart: Vec<i64> = times
+        .windows(2)
+        .map(|t| t[1].saturating_sub(t[0]))
+        .collect();
+    if apart.is_empty() {
+        return Ok(None);
+    }
+    let middle = (apart.len() - 1) / 2;
+    let step = *apart.select_nth_unstable(middle).1;
+    const SECOND: i64 = 1_000_000_000;
+    const DAY: i64 = 86_400 * SECOND;
+    let units = [
+        DAY,
+        3600 * SECOND,
+        60 * SECOND,
+        SECOND,
+        SECOND / 1000,
+        SECOND / 1_000_000,
+        1,
+    ];
+    let unit = units.into_iter().find(|&unit| step >= unit).unwrap_or(1);
+    let count = (step / unit + i64::from(step % unit >= unit - unit / 2)).max(1);
+    let period = match (unit, count) {
+        (DAY, days) => Period::Days(days),
+        (_, count) if count * unit == DAY => Period::Days(1),
+        _ => Period::Clock(count * unit),
+    };
+    Ok(Some(format!("~{period}")))
+}
+
+impl Props {
+    fn add(&mut self, entity: Entity, props: &BTreeMap<String, Outline>) {
+        self.seen += 1;
+        for (k, v) in props {
+            let e = match self.keys.get_mut(k) {
+                Some(e) => e,
+                None => self.keys.entry(k.clone()).or_default(),
+            };
+            e.count += 1;
+            match v {
+                Outline::Value(v) => e.types.insert(property_type(v)),
+                Outline::Series(s) => {
+                    e.series.get_or_insert_default().add(entity, s);
+                    e.types.insert("Series")
+                }
+            };
+        }
+    }
+
+    /// `store` is as for [`SeriesSample::finish`].
+    fn finish(
+        self,
+        store: Option<&dyn GraphStore>,
+        check: Check<'_>,
+    ) -> Result<Vec<PropertySchema>> {
         let seen = self.seen;
         self.keys
             .into_iter()
-            .map(|(name, (types, n))| PropertySchema { name, types: types.into_iter().collect(), mandatory: n == seen })
+            .map(|(name, p)| {
+                Ok(PropertySchema {
+                    types: p.types.into_iter().collect(),
+                    mandatory: p.count == seen,
+                    series: p.series.map(|s| s.finish(&name, store, check)).transpose()?,
+                    name,
+                })
+            })
             .collect()
     }
 }
@@ -166,7 +326,11 @@ impl Labels<'_> {
 /// The schema of `store`, from up to `sample` nodes per label and relationships per
 /// type (`0`: all of them). `check` is called now and then, and stops the work when it
 /// fails (a timeout, a cancel).
-pub(crate) fn sample(store: &dyn GraphStore, sample: usize, check: &dyn Fn() -> Result<()>) -> Result<GraphSchema> {
+pub(crate) fn sample(
+    store: &dyn GraphStore,
+    sample: usize,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<GraphSchema> {
     let sample = if sample == 0 { usize::MAX } else { sample };
     let mut ticks = 0usize;
     let mut tick = || -> Result<()> {
@@ -188,10 +352,10 @@ pub(crate) fn sample(store: &dyn GraphStore, sample: usize, check: &dyn Fn() -> 
         for n in store.nodes_with_label(name).take(sample) {
             let n = n?;
             tick()?;
-            let p = store.node_properties(n)?;
-            props.add(&p);
+            let p = store.outlines(Entity::Node(n))?;
+            props.add(Entity::Node(n), &p);
             if typed.insert(n) {
-                by_type.entry(labels.of(n)?.to_vec()).or_default().add(&p);
+                by_type.entry(labels.of(n)?.to_vec()).or_default().add(Entity::Node(n), &p);
                 sampled_nodes.push(n);
             }
         }
@@ -199,7 +363,7 @@ pub(crate) fn sample(store: &dyn GraphStore, sample: usize, check: &dyn Fn() -> 
             name: name.clone(),
             count: store.label_count(name),
             sampled: props.seen,
-            properties: props.finish(),
+            properties: props.finish(Some(store), check)?,
         });
     }
 
@@ -212,13 +376,17 @@ pub(crate) fn sample(store: &dyn GraphStore, sample: usize, check: &dyn Fn() -> 
     let mut rels: BTreeMap<String, Props> = types.iter().map(|t| (t.clone(), Props::default())).collect();
     let mut seen: HashSet<RelId> = HashSet::new();
     let mut patterns: BTreeSet<Pattern> = BTreeSet::new();
-    let mut add = |r: RelId, labels: &mut Labels<'_>, rels: &mut BTreeMap<String, Props>| -> Result<()> {
+    let mut add = |r: RelId,
+                   labels: &mut Labels<'_>,
+                   rels: &mut BTreeMap<String, Props>|
+     -> Result<()> {
         let Some(t) = store.relationship_type(r)? else { return Ok(()) };
         let Some(props) = rels.get_mut(&t) else { return Ok(()) };
         if props.seen >= sample || !seen.insert(r) {
             return Ok(());
         }
-        props.add(&store.relationship_properties(r)?);
+        let entity = Entity::Relationship(r);
+        props.add(entity, &store.outlines(entity)?);
         if let Some((a, b)) = store.relationship_endpoints(r)? {
             let start = labels.of(a)?.to_vec();
             for s in &start {
@@ -247,16 +415,21 @@ pub(crate) fn sample(store: &dyn GraphStore, sample: usize, check: &dyn Fn() -> 
     check()?;
     let relationship_types = rels
         .into_iter()
-        .map(|(name, p)| EntitySchema {
-            count: store.relationship_type_count(&name),
-            name,
-            sampled: p.seen,
-            properties: p.finish(),
+        .map(|(name, p)| {
+            Ok(EntitySchema {
+                count: store.relationship_type_count(&name),
+                name,
+                sampled: p.seen,
+                properties: p.finish(Some(store), check)?,
+            })
         })
-        .collect();
+        .collect::<Result<_>>()?;
     Ok(GraphSchema {
         labels: by_label,
-        node_types: by_type.into_iter().map(|(labels, p)| NodeTypeSchema { labels, properties: p.finish() }).collect(),
+        node_types: by_type
+            .into_iter()
+            .map(|(labels, p)| Ok(NodeTypeSchema { labels, properties: p.finish(None, check)? }))
+            .collect::<Result<_>>()?,
         relationship_types,
         patterns: patterns.into_iter().collect(),
     })

@@ -1,8 +1,9 @@
 //! The [`GraphStore`] implementations of [`PersistentGraph`] and [`PersistentSnapshot`].
 
 use super::*;
-use crate::Appended;
 use crate::series::append::part;
+use crate::store::excerpt;
+use crate::{Appended, Outline};
 
 /// The read methods of [`GraphStore`], shared by [`PersistentGraph`] and
 /// [`PersistentSnapshot`]: both have `meta`, `pager`, `reader`, `type_filter` and `at`.
@@ -89,6 +90,30 @@ macro_rules! persistent_reads {
         })
     }
 
+    fn outlines(&self, entity: Entity) -> Result<BTreeMap<String, Outline>> {
+        self.reader(|r| {
+            let props = match entity {
+                Entity::Node(id) => r.entity_props(IndexEntity::Node, id.0)?,
+                Entity::Relationship(id) => r.entity_props(IndexEntity::Relationship, id.0)?,
+            };
+            let props = props.unwrap_or_default().into_iter();
+            Ok(props
+                .map(|(k, v)| (r.m.keys.name(k).to_string(), v.outline()))
+                .collect())
+        })
+    }
+
+    fn series_excerpt(&self, entity: Entity, key: &str) -> Result<Option<Arc<Series>>> {
+        let Some(k) = self.meta.keys.get(key) else {
+            return Ok(None);
+        };
+        self.reader(|r| match r.stored_property(entity, k)? {
+            Some(Stored::Long(s)) => r.series_excerpt(&s).map(Arc::new).map(Some),
+            Some(Stored::Value(v)) => Ok(excerpt(v)),
+            None => Ok(None),
+        })
+    }
+
     fn series_range(
         &self,
         entity: Entity,
@@ -100,17 +125,7 @@ macro_rules! persistent_reads {
             return Ok(None);
         };
         self.reader(|r| {
-            let stored = match entity {
-                Entity::Node(id) => match r.node(id)? {
-                    Some(rec) => r.stored_node_property(&rec, k)?,
-                    None => None,
-                },
-                Entity::Relationship(id) => match r.rel(id)? {
-                    Some(rec) => r.stored_rel_property(&rec, k)?,
-                    None => None,
-                },
-            };
-            match stored {
+            match r.stored_property(entity, k)? {
                 None => Ok(None),
                 Some(Stored::Long(s)) => Ok(Some(Arc::new(r.series_between(&s, from, to)?))),
                 Some(Stored::Value(v)) => part(v, from, to, || entity.property(key)).map(Some),

@@ -15,6 +15,9 @@ use super::rpc::{encode, string};
 const MAX_NUMBERS: usize = 16;
 /// Series of more values than this (points times columns) are shown as a summary.
 const MAX_SERIES_VALUES: usize = 16;
+/// Goes once with a result that has such summaries.
+const SERIES_HINT: &str = "long series are shown as summaries; for points, take a part with ts.range or fewer with \
+                           ts.resample, and return ts.toRows of it";
 /// Strings longer than this (in bytes) are cut.
 const MAX_STRING: usize = 4096;
 
@@ -34,6 +37,8 @@ pub(crate) struct Capped {
     stop_when_full: bool,
     /// The query was stopped by this sink, not by an error of its own.
     pub stopped: bool,
+    /// A series is shown as a summary.
+    summaries: bool,
 }
 
 impl Capped {
@@ -48,6 +53,7 @@ impl Capped {
             truncated: false,
             stop_when_full,
             stopped: false,
+            summaries: false,
         }
     }
 
@@ -64,7 +70,12 @@ impl Capped {
     /// The text for the model: `{"columns","rows"}`, with `"truncated"` and a hint when
     /// rows were left out, the update counts that are not zero, and the plan of `EXPLAIN`
     /// and `PROFILE`. `extra` fields come first.
-    pub(crate) fn render(self, stats: Option<&QueryStats>, plan: Option<&PlanDescription>, extra: Vec<(&str, Json)>) -> String {
+    pub(crate) fn render(
+        self,
+        stats: Option<&QueryStats>,
+        plan: Option<&PlanDescription>,
+        extra: Vec<(&str, Json)>,
+    ) -> String {
         let mut out: Vec<(&str, Json)> = extra;
         out.push(("columns", Json::Array(self.columns.into_iter().map(Json::String).collect())));
         let shown = self.rows.len();
@@ -84,6 +95,9 @@ impl Capped {
                     self.max_bytes / 1024
                 )),
             ));
+        }
+        if self.summaries {
+            out.push(("seriesHint", string(SERIES_HINT)));
         }
         let (stats, plan) = stats_and_plan(stats, plan);
         if let Some(s) = stats {
@@ -116,7 +130,7 @@ impl RowSink for Capped {
     fn row(&mut self, mut row: Vec<ResultValue>) -> graphbuff::Result<()> {
         self.total += 1;
         if !self.truncated {
-            row.iter_mut().for_each(summarize);
+            let summaries = row.iter_mut().fold(false, |any, v| summarize(v) | any);
             let mut text = String::new();
             json::write_row_checked(&mut text, &row)?;
             let value = compact(json::parse(&text).unwrap_or(Json::Null));
@@ -126,6 +140,7 @@ impl RowSink for Capped {
             } else {
                 self.bytes += len;
                 self.rows.push(value);
+                self.summaries |= summaries;
             }
         }
         if self.truncated && self.stop_when_full {
@@ -136,19 +151,24 @@ impl RowSink for Capped {
     }
 }
 
-/// Replaces every long series in `v` by its [`summary`]. Done on the values, not on their
-/// JSON: a long series is never written out, and a map that looks like one is left alone.
-fn summarize(v: &mut ResultValue) {
+/// Replaces every long series in `v` by its [`summary`], and tells whether there are any.
+/// Done on the values, not on their JSON: a long series is never written out, and a map that
+/// looks like one is left alone.
+fn summarize(v: &mut ResultValue) -> bool {
     // Series are stored as properties, but never in a list or map there.
     let properties = |m: &mut BTreeMap<String, Value>| {
+        let mut any = false;
         for v in m.values_mut() {
             if let Value::Series(s) = v
                 && is_long(s)
             {
                 *v = summary(s, Value::string, Value::Int, Value::list, Value::map);
+                any = true;
             }
         }
+        any
     };
+    let mut any = false;
     match v {
         ResultValue::Series(s) if is_long(s) => {
             *v = summary(
@@ -158,21 +178,23 @@ fn summarize(v: &mut ResultValue) {
                 ResultValue::List,
                 ResultValue::Map,
             );
+            any = true;
         }
-        ResultValue::List(items) => items.iter_mut().for_each(summarize),
-        ResultValue::Map(m) => m.values_mut().for_each(summarize),
-        ResultValue::Node(n) => properties(&mut n.properties),
-        ResultValue::Relationship(r) => properties(&mut r.properties),
+        ResultValue::List(items) => items.iter_mut().for_each(|v| any |= summarize(v)),
+        ResultValue::Map(m) => m.values_mut().for_each(|v| any |= summarize(v)),
+        ResultValue::Node(n) => any = properties(&mut n.properties),
+        ResultValue::Relationship(r) => any = properties(&mut r.properties),
         ResultValue::Path(p) => {
             p.nodes
                 .iter_mut()
-                .for_each(|n| properties(&mut n.properties));
+                .for_each(|n| any |= properties(&mut n.properties));
             p.relationships
                 .iter_mut()
-                .for_each(|r| properties(&mut r.properties));
+                .for_each(|r| any |= properties(&mut r.properties));
         }
         _ => {}
     }
+    any
 }
 
 fn is_long(s: &Series) -> bool {
@@ -281,10 +303,13 @@ mod tests {
         let mut c = Capped::new(10, 1 << 20, true);
         c.feed(&["v".into()], vec![vec![v]]);
         let text = c.render(None, None, Vec::new());
-        let rows = text
-            .strip_prefix(r#"{"columns":["v"],"rows":[["#)
-            .and_then(|t| t.strip_suffix("]]}"));
-        rows.unwrap_or_else(|| panic!("{text}")).to_string()
+        let hint = format!(r#"]],"seriesHint":"{SERIES_HINT}"}}"#);
+        let rows = text.strip_prefix(r#"{"columns":["v"],"rows":[["#);
+        let rows = rows.and_then(|t| t.strip_suffix(&hint).or(t.strip_suffix("]]}")));
+        let rows = rows.unwrap_or_else(|| panic!("{text}")).to_string();
+        let summary = rows.contains(r#""points":"#);
+        assert_eq!(text.contains("seriesHint"), summary, "{text}");
+        rows
     }
 
     #[test]

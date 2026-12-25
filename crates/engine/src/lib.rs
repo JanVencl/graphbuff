@@ -114,10 +114,10 @@ pub use graphbuff_core::{
     Aggregate, Appended, BackupInfo, Borders, BoxedStore, BulkLoader, CheckReport,
     CommunityWeights, Crs, Csr, CsrAdjacency, DEFAULT_MAX_TRANSACTION_BYTES, Direction, Duplicates,
     Entity, Error, Fill, Gather, Gathering, GraphStore, HybridGraph, HybridOptions, IndexDef,
-    IndexEntity, IndexKind, Join, MemoryGraph, Missing, NodeId, Overlap, Path, PersistentGraph,
-    PersistentOptions, Point, RelId, RelWeights, Result, Scan, Series, SeriesBuilder, SeriesPoint,
-    Snapshot, StorageMode, SyncPolicy, Temporal, Total, UndirectedGraph, Value, ValueRange, Window,
-    open_store, temporal, tz, tz::Tz,
+    IndexEntity, IndexKind, Join, MemoryGraph, Missing, NodeId, Outline, Overlap, Path,
+    PersistentGraph, PersistentOptions, Point, RelId, RelWeights, Result, Scan, Series,
+    SeriesBuilder, SeriesOutline, SeriesPoint, Snapshot, StorageMode, SyncPolicy, Temporal, Total,
+    UndirectedGraph, Value, ValueRange, Window, open_store, temporal, tz, tz::Tz,
 };
 pub use graphbuff_cypher as cypher;
 pub use graphbuff_cypher::ast::{ExistingDatabase, QueryMode};
@@ -131,7 +131,7 @@ pub use procedures::{
     ProcedureSignature, ProcedureType, Procedures,
 };
 pub use schema::{
-    EntitySchema, GraphSchema, NodeTypeSchema, Pattern, PropertySchema, property_type,
+    EntitySchema, GraphSchema, NodeTypeSchema, Pattern, PropertySchema, SeriesSchema, property_type,
 };
 pub use transaction::Transaction;
 

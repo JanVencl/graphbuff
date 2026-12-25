@@ -1,10 +1,11 @@
 //! `get_schema`: what a model needs to write Cypher for a graph, in one call.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use graphbuff::{GraphSchema, PropertySchema, QueryOptions};
+use graphbuff::{GraphSchema, PropertySchema, QueryOptions, SeriesSchema, Temporal};
 
 use crate::json::{self, Json};
 use crate::users::Access;
@@ -17,6 +18,13 @@ use super::tools::{Input, Output};
 const TTL: Duration = Duration::from_secs(60);
 /// Nodes per label and relationships per type the properties are learnt from.
 const SAMPLE: usize = 1000;
+/// Columns of the series in a property that are named, those of all and those of some
+/// together.
+const MAX_COLUMNS: usize = 30;
+/// Time zones of the series in a property that are named.
+const MAX_ZONES: usize = 5;
+/// Names of columns longer than this (in characters) are cut.
+const MAX_NAME: usize = 60;
 
 /// What a database's schema was learnt from, and when.
 struct Entry {
@@ -90,6 +98,67 @@ fn properties(props: &[PropertySchema]) -> Json {
     )
 }
 
+/// What the series in a property have in common, and what only some have.
+fn series(s: &SeriesSchema) -> Json {
+    let mut o = BTreeMap::from([("points".to_string(), Json::Int(s.points as i64))]);
+    let mut left = MAX_COLUMNS;
+    let mut columns = |key: &str, of_all: bool| {
+        let names = s
+            .columns
+            .iter()
+            .filter(|(_, n)| (*n == s.count) == of_all)
+            .take(left);
+        let names: Vec<Json> = names.map(|(name, _)| string(cut(name))).collect();
+        left -= names.len();
+        if of_all || !names.is_empty() {
+            o.insert(key.into(), Json::Array(names));
+        }
+    };
+    columns("columns", true);
+    columns("otherColumns", false);
+    if s.columns.len() > MAX_COLUMNS {
+        o.insert(
+            "columnsLeftOut".into(),
+            Json::Int((s.columns.len() - MAX_COLUMNS) as i64),
+        );
+    }
+    if let Some((first, last)) = s.ends {
+        for (key, time) in [("first", first), ("last", last)] {
+            // Every `i64` of nanoseconds is a date-time.
+            if let Ok(t) = Temporal::from_epoch_nanos(time.into()) {
+                o.insert(key.into(), string(t.to_string()));
+            }
+        }
+    }
+    if !s.every.is_empty() {
+        o.insert("every".into(), string(s.every.join("|")));
+    }
+    // Without a zone, the calendar is that of UTC.
+    let mut zones: Vec<&str> = s
+        .zones
+        .iter()
+        .map(|z| z.map_or("UTC", |z| z.name()))
+        .collect();
+    zones.sort_unstable();
+    zones.dedup();
+    let more = zones.len() > MAX_ZONES;
+    zones.truncate(MAX_ZONES);
+    if more {
+        zones.push("…");
+    }
+    if s.zones != [None] {
+        o.insert("zone".into(), string(zones.join("|")));
+    }
+    Json::Object(o)
+}
+
+fn cut(name: &str) -> String {
+    match name.char_indices().nth(MAX_NAME) {
+        Some((end, _)) => format!("{}…", &name[..end]),
+        None => name.into(),
+    }
+}
+
 fn quote(name: &str) -> String {
     if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') && !name.starts_with(|c: char| c.is_ascii_digit()) {
         name.to_string()
@@ -98,17 +167,24 @@ fn quote(name: &str) -> String {
     }
 }
 
-/// The text for the model. `with_properties: false` leaves the properties out (for a
+/// The text for the model. `with_properties: false` leaves properties and series out (for a
 /// schema too big to show whole).
 fn render(db: &str, e: &Entry, labels: Option<&[String]>, with_properties: bool) -> String {
     let s = &e.schema;
     let wanted = |l: &str| labels.is_none_or(|ls| ls.iter().any(|x| x == l));
     let patterns: Vec<_> = s.patterns.iter().filter(|p| wanted(&p.start) || wanted(&p.end)).collect();
     let types: Vec<&str> = patterns.iter().map(|p| p.rel_type.as_str()).collect();
+    let has_series = Cell::new(false);
     let entity = |name: &str, key: &str, count: usize, props: &[PropertySchema]| {
         let mut o = BTreeMap::from([(key.to_string(), string(name)), ("count".to_string(), Json::Int(count as i64))]);
         if with_properties {
             o.insert("properties".into(), properties(props));
+            let of_series: BTreeMap<String, Json> =
+                props.iter().filter_map(|p| Some((p.name.clone(), series(p.series.as_ref()?)))).collect();
+            if !of_series.is_empty() {
+                has_series.set(true);
+                o.insert("series".into(), Json::Object(of_series));
+            }
         }
         Json::Object(o)
     };
@@ -159,6 +235,14 @@ fn render(db: &str, e: &Entry, labels: Option<&[String]>, with_properties: bool)
         ));
         if partial {
             notes.push(format!("properties and patterns come from up to {SAMPLE} nodes per label and relationships per type; counts are exact"));
+        }
+        if has_series.get() {
+            notes.push(format!(
+                "series: `first` and `last` are the ends over all nodes or relationships{}, up to a minute old; `points` is \
+                 the usual number in one, `every` how far apart they are (`~`: not regular), and `otherColumns` are only in \
+                 some. Read them with ts functions such as ts.range, not whole",
+                if partial { " looked at" } else { "" }
+            ));
         }
     } else {
         notes.push("the schema is too big to show whole: properties are left out; pass `labels` to see theirs".into());
@@ -252,5 +336,40 @@ mod tests {
         assert_eq!(super::quote("ACTED_IN"), "ACTED_IN");
         assert_eq!(super::quote("my label"), "`my label`");
         assert_eq!(super::quote("1x"), "`1x`");
+    }
+
+    #[test]
+    fn what_users_name_is_bounded() {
+        let long = "é".repeat(5000);
+        let mut s = super::SeriesSchema {
+            count: 2,
+            columns: (0..200)
+                .map(|i| (format!("{i}{long}").into(), 1 + i % 2))
+                .collect(),
+            zones: [
+                "Europe/Prague",
+                "Asia/Tokyo",
+                "America/New_York",
+                "Asia/Seoul",
+                "Asia/Dubai",
+                "Asia/Manila",
+            ]
+            .map(graphbuff::Tz::find)
+            .to_vec(),
+            ..Default::default()
+        };
+        let text = super::super::rpc::encode(&super::series(&s));
+        assert!(text.len() < 6000, "{}", text.len());
+        assert!(
+            text.contains(r#""columnsLeftOut":170"#) && text.contains(r#"Seoul|Asia/Tokyo|…""#),
+            "{text}"
+        );
+        assert!(!text.contains("otherColumns"), "{text}");
+        s.columns = vec![("a".into(), 2), ("b".into(), 1)];
+        s.zones = vec![None, graphbuff::Tz::find("Asia/Tokyo")];
+        assert_eq!(
+            super::super::rpc::encode(&super::series(&s)),
+            r#"{"columns":["a"],"otherColumns":["b"],"points":0,"zone":"Asia/Tokyo|UTC"}"#
+        );
     }
 }

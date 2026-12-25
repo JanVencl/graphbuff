@@ -51,6 +51,10 @@ the same notes.
   - HTTP and Bolt return their times and columns. Over MCP series of more than 16 values are shown as
     summaries, and in the tables of `graphbuff-cli` all are; its `plain`, `csv` and `json` output keeps every
     point. See [MCP](docs/MCP.md) and [Command-line client](docs/CLI.md).
+  - `get_schema` of [MCP](docs/MCP.md) tells agents which columns the series in a property have, from when to
+    when they go and how far apart their points are, and its instructions say how to read them. Rust programs
+    find the same in `PropertySchema::series`. Neither this nor `db.schema.nodeTypeProperties()` reads the
+    points of long series in persistent storage, except for a few pages.
   - They are stored compressed: one-minute prices with two decimals (open, high, low, close, volume)
     take about 9 bytes per point instead of 48. Series stored uncompressed by earlier development builds are still read. See
     [Storage modes](docs/Storage.md#time-series).
@@ -71,6 +75,8 @@ the same notes.
     times only, and persistent storage frees the pages between them.
   - `GraphStore::series_range` gives the points between two times. Persistent storage reads only the
     pages that have some of them.
+  - `GraphStore::outlines` gives the properties of a node or relationship, series without their points, and
+    `GraphStore::series_excerpt` some points of a series. Persistent storage reads at most two pages of it.
 - **Upgrading hybrid and persistent databases:** both have a new format, 10 and 13. Databases of version
   0.7.1 (formats 9 and 12) are converted when they are opened, safely against a crash. There is no
   way back: older versions refuse the converted files (their message

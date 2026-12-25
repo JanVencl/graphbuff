@@ -29,7 +29,7 @@ use crate::interrupt;
 use crate::series::append::{appended, cut};
 use crate::series::merge::Points;
 use crate::series::{CHUNK_POINTS, Chunk};
-use crate::store::Appended;
+use crate::store::{Appended, Outline, SeriesOutline};
 use crate::tz::Tz;
 use crate::{Entity, Series};
 
@@ -63,6 +63,19 @@ impl Stored {
         match self {
             Stored::Value(v) => Some(v),
             Stored::Long(_) => None,
+        }
+    }
+
+    /// What [`GraphStore::outlines`] gives.
+    pub(super) fn outline(self) -> Outline {
+        match self {
+            Stored::Value(v) => v.into(),
+            Stored::Long(s) => Outline::Series(SeriesOutline {
+                names: s.names,
+                zone: s.zone,
+                points: s.points as usize,
+                ends: Some((s.first, s.tail.last)),
+            }),
         }
     }
 
@@ -416,6 +429,24 @@ impl<P: PageRead> Rd<'_, P> {
             )));
         }
         Ok(series)
+    }
+
+    /// The points in the tail of `s`, or those in its first page if they are more (see
+    /// [`GraphStore::series_excerpt`]).
+    pub(super) fn series_excerpt(&mut self, s: &LongSeries) -> Result<Series> {
+        let mut chunks = Vec::new();
+        for page in [Some(s.tail), self.closed_page_for(s, s.first)?] {
+            let Some(page) = page else { continue };
+            let more = self.series_page(page, s.names.len())?.chunks;
+            let points = |chunks: &[(Arc<Chunk>, usize)]| -> usize {
+                chunks.iter().map(|(c, _)| c.len()).sum()
+            };
+            if points(&more) > points(&chunks) {
+                chunks = more;
+            }
+        }
+        let chunks = chunks.into_iter().map(|(c, _)| c).collect();
+        Ok(Series::from_chunks(s.names.clone(), s.zone, chunks))
     }
 
     /// The pages of `s` with points from `from` (inclusive) up to `to` (exclusive), in order.
