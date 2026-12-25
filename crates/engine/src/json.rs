@@ -406,7 +406,7 @@ fn write_stats(out: &mut String, s: &QueryStats) {
 }
 
 /// Property values (scalars and lists) as plain JSON.
-fn write_value(out: &mut String, v: &Value, check: Check<'_>) -> Result<(), Error> {
+pub(crate) fn write_value(out: &mut String, v: &Value, check: Check<'_>) -> Result<(), Error> {
     match v {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),

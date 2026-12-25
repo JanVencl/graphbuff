@@ -7,6 +7,7 @@
 //! * [`asof`]: `ts.asof`, which puts the nearest points of another series beside one.
 //! * [`changes`]: changes between points and totals so far, such as `ts.diff`.
 //! * [`combine`]: the functions that make one series of several, `ts.merge` and `ts.join`.
+//! * [`compare`]: `ts.periodToDate` and `ts.samePeriod`, which compare a series with its own periods.
 //! * [`gaps`]: the functions about gaps, such as `ts.fill`.
 //! * [`gather`]: the aggregates that make one series of many, such as `ts.sumAll`.
 //! * [`grid`]: `ts.asFreq` and `ts.inferPeriod`, for series with a point at every step of a period.
@@ -16,6 +17,7 @@
 //! * [`resample`]: `ts.resample` and `ts.ohlc`, which give one point per period.
 //! * [`reshape`]: the functions that make a series of another, such as `ts.slice`.
 //! * [`rolling`]: `ts.rolling` and `ts.expanding`, over the points up to each one.
+//! * [`rollup`]: resampled series that are kept up to date.
 //! * [`reader`]: the options, times and values that all functions making a series read alike.
 
 use std::collections::BTreeSet;
@@ -32,6 +34,7 @@ mod asof;
 mod changes;
 mod collect;
 mod combine;
+mod compare;
 mod edit;
 mod gaps;
 mod gather;
@@ -44,6 +47,7 @@ mod reader;
 mod resample;
 mod reshape;
 mod rolling;
+mod rollup;
 
 pub(crate) use arithmetic::{arithmetic, negated};
 pub(crate) use collect::Collector;
@@ -51,6 +55,9 @@ pub(crate) use edit::{append, delete_range};
 pub(crate) use gather::{GatherKind, Gatherer};
 #[cfg(feature = "fuzzing")]
 pub(crate) use json::fuzz as fuzz_json;
+pub(crate) use rollup::{
+    Rollups, create as create_rollup, drop as drop_rollup, list as list_rollups,
+};
 
 /// The column of a series made from a single list of values.
 const VALUE_COLUMN: &str = "value";
@@ -100,6 +107,8 @@ pub(super) fn series_function(
         "ts.ohlc" => resample::ohlc(args, interrupt).map(Some),
         "ts.rolling" => rolling::rolling(args, interrupt).map(Some),
         "ts.expanding" => rolling::expanding(args, interrupt).map(Some),
+        "ts.periodtodate" => compare::period_to_date(args, interrupt).map(Some),
+        "ts.sameperiod" => compare::same_period(args, interrupt).map(Some),
         "ts.merge" => combine::merge(args, interrupt).map(Some),
         "ts.join" => combine::join(args, interrupt).map(Some),
         "ts.asof" => asof::asof(args, interrupt).map(Some),
@@ -356,6 +365,8 @@ mod tests {
                 8,
             ),
             ("ts.expanding", vec![series.clone(), "median".into()], 4),
+            ("ts.periodtodate", vec![series.clone(), "1d".into()], 8),
+            ("ts.sameperiod", vec![series.clone(), "1d".into()], 3),
             ("ts.diff", vec![series.clone()], 3),
             ("ts.cumsum", vec![series.clone()], 3),
             ("ts.fill", vec![series.clone(), "linear".into()], 3),

@@ -84,13 +84,15 @@ the call; a null value counts as left out.
 | `algo.kmeans(config)` | `node, communityId, distanceFromCentroid, silhouette` | k-means clusters of a vector property; `nodeProperty` (required), `k` (10), `maxIterations` (10), `deltaThreshold` (0.05), `numberOfRestarts` (1), `initialSampler` (`'uniform'`), `seedCentroids` (none), `similarity` (`'EUCLIDEAN'`), `computeSilhouette` (false), `randomSeed` (0), `consecutiveIds` (false); no relationships, below |
 | `algo.hdbscan(config)` | `node, label` | density-based clusters of a vector property, -1 for noise; `nodeProperty` (required), `minClusterSize` (5), `samples` (10), `similarity` (`'EUCLIDEAN'`), `consecutiveIds` (false); no relationships, below |
 | `algo.knn(config)` | `node1, node2, similarity` | the exact k-nearest-neighbour graph of a vector property; `nodeProperty` (required), `topK` (10), `similarityCutoff` (0), `similarity` (`'COSINE'`); no relationships, below |
+| `algo.correlate(label, key, config)` | `node1, node2, correlation, points` | the pairs of nodes whose time series in property `key` move together; `column`, `period`, `window`, `timezone` (none), `values` (`'pctChange'`), `minPoints` (10), `minCorrelation` (0), `topK` (10); no relationships, below |
 | `algo.modularity(config)` | `communityId, modularity` | each community's share of the modularity of the communities in `communityProperty` (required); `relationshipWeightProperty` (none: weight 1), below |
 | `algo.conductance(config)` | `community, conductance` | each community's conductance; `communityProperty` (required), `relationshipWeightProperty` (none: weight 1), below |
 | `algo.bfs(sourceNode, config)` | `node, depth` | from a node or a list (those outside `nodeLabels` left out); `maxDepth` (-1 = none); nearest first |
 
 Every algorithm but `algo.bfs`, `algo.modularity` and `algo.conductance` also has a
 `.stats` and a `.write` form ([Stats and write forms](#stats-and-write-forms)).
-`algo.knn.write` creates relationships; the others set a node property.
+`algo.knn.write` and `algo.correlate.write` create relationships; the others set a node
+property.
 
 Every `algo.*` procedure returns the same result on any number of CPU threads, and the
 same on the GPU backend as on the CPU (PageRank scores bit for bit). A component is
@@ -487,6 +489,61 @@ YIELD node1, node2, similarity
 RETURN node1.title, node2.title, similarity
 ```
 
+`algo.correlate` yields the pairs of nodes with label `label` whose time series in property
+`key` move together, by Pearson's correlation. It reads no relationships, and takes one label
+as an argument: `nodeLabels`, `relationshipTypes` and `orientation` are unknown settings.
+
+* `values`: what is compared. By default the changes, `'pctChange'`: the difference as a
+  fraction of the value before. `'logReturn'` is the natural logarithm of the ratio, and
+  `'diff'` the difference, for values that can be 0 or negative, such as temperatures.
+  `'level'` compares the values themselves: two prices that both rose over the years then
+  correlate, even if they never move on the same days.
+* Times: a pair is compared at the times that both series have a value. A change goes from one
+  such time to the next, so that both changes cover the same time, whatever points are missing
+  in one of them. A change that does not exist, such as a fraction of 0, is left out.
+* `period`, such as `'1d'` or `'1h'`: takes the last value of each such
+  [period](Cypher.md#periods) first, as `ts.resample` does. Needed for series whose points are
+  not at the same instants.
+* `window`, such as `'90d'` or `'1y'`: only the points later than that long before the last
+  point of all the series, as in `ts.rolling`.
+* `timezone`: whose calendar `period` and `window` follow. Without it, that is the time zone of
+  the series. If they have different ones, it must be given.
+* `column`: the column to compare. Without it, that is the only one, or the one called close in
+  any case. A series without the column fails the call.
+* `minPoints`, at least 2: the fewest changes (values for `'level'`) that a pair must have in
+  common. Pairs with fewer have no correlation, as two or three points nearly always seem to
+  move together. `points` tells how many there were.
+* `minCorrelation`, from -1 to 1, leaves out pairs of lower correlation; equal is kept. The
+  default leaves out those that move against each other, and suits `algo.louvain`, which takes
+  no negative weights.
+* `topK`, at least 1: a pair is kept if it is among so many of the highest correlations of
+  either node, the smaller node id first on a tie. So a node can have more than `topK` pairs.
+* A constant series, or one that always changes by the same, has no correlation with any other,
+  and is in no pair. Nodes without the property are left out. A value that is not a time series
+  fails the call.
+* Each pair is computed and yielded once, with the smaller node id in `node1`. Rows come by
+  `node1` in node-id order, then by correlation, highest first, then by `node2`. The result is
+  the same on any number of threads.
+* Cost: the series are read one after the other, in persistent storage only the pages in the
+  window. What stays in memory is one column, 8 bytes per point (per period with `period`), and
+  8 more for the times unless other series have the same ones. Every pair is then compared on
+  every core, fastest where series have the same times and no gaps. Time limits, cancelling and
+  the memory limit stop both parts.
+* `algo.correlate.write` leaves one relationship of type `writeRelationshipType` per pair, from
+  `node1` to `node2`, with the correlation in property `writeProperty`. It can run again:
+  * a relationship of the type between the two nodes, in either direction, that has a number in
+    the property is updated, and further ones are deleted;
+  * those between nodes with the label whose pair is no longer found are deleted. So use a type
+    for these relationships alone;
+  * relationships without a number in the property, and those to other nodes, stay as they are.
+
+```cypher
+CALL algo.correlate.write('Stock', 'prices', {period: '1d', window: '1y', minCorrelation: 0.6,
+  writeRelationshipType: 'MOVES_WITH', writeProperty: 'correlation'}) YIELD relationshipsWritten;
+CALL algo.louvain.write({nodeLabels: 'Stock', relationshipTypes: 'MOVES_WITH',
+  relationshipWeightProperty: 'correlation', writeProperty: 'group'}) YIELD communityCount;
+```
+
 `algo.hdbscan` clusters the nodes by the density of the vectors in property
 `nodeProperty`, with HDBSCAN; nodes in no dense region are noise. It reads no
 relationships: `relationshipTypes` and `orientation` are unknown settings.
@@ -604,16 +661,17 @@ The graph algorithms (all of the above but `algo.bfs`, `algo.modularity` and
 `algo.conductance`) come in three forms, as in Neo4j GDS:
 
 * `algo.<name>(config)`: the stream form above, one row per node (per neighbour for
-  `algo.knn`).
+  `algo.knn`, per pair for `algo.correlate`).
 * `algo.<name>.stats(config)`: runs the same computation and changes nothing. It yields
   one row: a summary of the result, then `computeMillis`.
 * `algo.<name>.write(config)`: runs it and sets node property `writeProperty` of every
   node it covered. It yields the stats row, then `writeMillis` and
   `nodePropertiesWritten`. `algo.knn.write` creates relationships instead (below) and
-  yields `relationshipsWritten` in place of `nodePropertiesWritten`.
+  yields `relationshipsWritten` in place of `nodePropertiesWritten`, and so does
+  `algo.correlate.write`, with `relationshipsDeleted`.
 
 All three take the same configuration. The write form also takes `writeProperty`, and
-`algo.knn.write` `writeRelationshipType` too: non-empty strings, which it requires; for
+`algo.knn.write` and `algo.correlate.write` `writeRelationshipType` too: non-empty strings, which it requires; for
 the stream and stats forms they are unknown settings.
 
 | Procedure | `.stats` columns before `computeMillis` | `.write` stores |
@@ -626,6 +684,7 @@ the stream and stats forms they are unknown settings.
 | `algo.kmeans` | `communityDistribution, centroids, averageDistanceToCentroid, averageSilhouette` | `communityId` |
 | `algo.hdbscan` | `nodeCount, numberOfClusters, numberOfNoisePoints, clusterDistribution` | `label`, -1 for noise |
 | `algo.knn` | `nodesCompared, nodePairsConsidered, similarityPairs, similarityDistribution` | a relationship per row, with its `similarity` |
+| `algo.correlate` | `nodesCompared, nodePairsConsidered, correlatedPairs, correlationDistribution` | a relationship per pair, with its `correlation` |
 | `algo.k1coloring` | `nodeCount, colorCount, ranIterations, didConverge` | `color` |
 | `algo.kcore` | `degeneracy` | `coreValue` |
 | `algo.triangleCount` | `globalTriangleCount, nodeCount` | `triangleCount` |
@@ -671,6 +730,9 @@ The columns:
   pairs of distinct nodes scored, `n(n - 1)`. `similarityPairs`: the rows of the stream
   form, the relationships the write form creates. `similarityDistribution`: their
   similarities, with the keys of `centralityDistribution`.
+* For `algo.correlate`, `nodesCompared` are the nodes that have a series, `n`, and
+  `nodePairsConsidered` are `n(n - 1) / 2`. `correlatedPairs` are the rows of the stream form,
+  and `correlationDistribution` their correlations.
 * `computeMillis`: the time from the start of the call to the end of the computation.
   `writeMillis`: the time to hand the values over for writing.
 
@@ -681,7 +743,7 @@ Percentiles and means:
   `ceil(0.999 × n)`). The rank is worked out in integers, so it is exact.
 * Means and `stdDev` (the population standard deviation) add the values in ascending
   order.
-* Without nodes (for k-NN, without pairs), every entry of a distribution map is `null`, as is
+* Without nodes (for k-NN and correlation, without pairs), every entry of a distribution map is `null`, as is
   `averageClusteringCoefficient`; `degeneracy` is 0.
 * Like the stream results, the stats are the same on every run and on any number of
   threads; only `computeMillis` and `writeMillis` vary.

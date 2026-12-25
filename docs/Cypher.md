@@ -55,7 +55,8 @@ feature are in [`integration-tests/tck`](../integration-tests/tck/README.md).
   `db.create.setRelationshipVectorProperty(relationship, key, vector)` (the vector checked:
   1 to 4096 finite numbers, stored as floats), and `ts.append(entity, key, points, options?)` and
   `ts.deleteRange(entity, key, from, to, options?)`
-  ([Changing stored time series](#changing-stored-time-series)); `SHOW PROCEDURES` lists them, with their
+  ([Changing stored time series](#changing-stored-time-series)), and `ts.createRollup`, `ts.dropRollup`
+  and the reading `ts.rollups` ([Rollups](#rollups)); `SHOW PROCEDURES` lists them, with their
   `mode` (`READ` or `WRITE`). A query that calls a write procedure is a writing query (it
   needs the editor role), and may end with a call to a `VOID` procedure. `OPTIONAL CALL proc(…) YIELD …` and `OPTIONAL CALL { … }` keep
   an input row the call returns nothing for, with the new variables null (no `YIELD … WHERE`
@@ -984,6 +985,44 @@ For both procedures:
 * **They write** like `SET`: with its rights, constraints and rollback. In the query's statistics, a call that
   changes a series counts as one property set
 
+### Rollups
+
+A rollup is a resampled series that is stored and follows every change of the series that it is made from:
+
+```cypher
+CALL ts.createRollup('Stock', 'prices', 'daily', '1d', {timezone: 'Europe/Prague'}) YIELD created
+RETURN created
+```
+```json
+true
+```
+
+| Procedure | |
+|-----------|---|
+| `ts.createRollup(label, key, target, period, options?)` | keeps `ts.resample(n[key], period, options)` in property `target` of every node with the label. Yields `created`: false if the same rollup is there already |
+| `ts.dropRollup(label, target, options?)` | removes the rollup and the series that it keeps, or with `{keep: true}` leaves them, as properties like any other. Yields `dropped`: false if there is none |
+| `ts.rollups()` | lists them: `label`, `key`, `target`, `period`, `options` |
+
+* **Options** are those of [`ts.resample`](#resampling-time-series), but for `partial`: `agg`, `timezone`, `offset`,
+  `label` and `closed`. The last period is in the rollup from its first point on
+* **When:** at the end of each statement, in its transaction. The next statement sees the new values, and a
+  rollback takes them back. Within a statement, `target` still has the old ones
+* **What it follows:** all that changes a series, a label or a node: `ts.append` and `ts.deleteRange` (also
+  late and corrected points), `SET`, `REMOVE`, `CREATE`, `MERGE` and `DELETE`
+* **Cost:** `ts.append` and `ts.deleteRange` compute only the periods with points that changed, unless there
+  is a new column. `SET` of the series, a new label and a new rollup compute all
+* **`target`** belongs to the rollup. What a query writes there is replaced at the end of the statement.
+  A node without a series in `key` has no `target`. `ts.createRollup` fails if a node with the label has the
+  property already
+* **Several rollups** of one series are fine. Not allowed are two in the same `target`, even for different
+  labels, and one made from another
+* **Errors:** when a series does not fit, as without a column that `agg` names, the statement that
+  writes it fails
+* **Relationships** have no rollups
+* **Stored as nodes:** each rollup is a node with the label `TsRollup`, so backups and copies have it.
+  `MATCH (n)` and counts of all nodes include it, and deleting all nodes deletes the rollups as well. To change
+  one, drop it and create it again
+
 ### Periods
 
 A period is a string with a whole number and a unit, or a duration with only months, only days or only
@@ -1236,6 +1275,60 @@ RETURN {
 * **Speed:** a point takes the same time however long the window is, except for `'median'`, where it
   grows slowly
 * **Null** as the series or the window gives null
+
+### Comparing periods
+
+`ts.periodToDate(s, period, options)` gives at each point the bar of its [period](#periods) so far, such as the
+highest price since the start of the year. `ts.samePeriod(s, period, options)` gives at each point the values
+one period earlier, such as at the same time a year before:
+
+```cypher
+WITH ts.create(
+  [date('2023-01-31'), date('2023-02-28'), date('2024-01-31'), date('2024-02-29')],
+  {close: [100, 110, 130, 121], volume: [5, 7, 6, 8]}
+) AS s
+WITH s, ts.select(s, 'close') AS close
+RETURN {
+  so_far: ts.last(ts.periodToDate(s, '1y', {agg: {close: ['first', 'max'], volume: 'sum'}})),
+  since_january: ts.values(ts.round(close / ts.periodToDate(close, '1y', {agg: 'first'}) - 1, 3)),
+  year_before: ts.values(ts.samePeriod(close, '1y')),
+  since_year_before: ts.values(ts.round(close / ts.samePeriod(close, '1y') - 1, 3))
+}
+```
+```json
+{"since_january":[0.0,0.1,0.0,-0.069],
+ "since_year_before":[null,null,0.3,0.1],
+ "so_far":{"close_first":130.0,"close_max":130.0,"time":"2024-02-29T00:00Z","volume":14.0},
+ "year_before":[null,null,100.0,110.0]}
+```
+
+Both have a point at the same time as every point of `s`, so arithmetic and `ts.join` match them.
+
+`ts.periodToDate`:
+
+* **The result** at a point is an aggregate over the points from the start of its period up to and including
+  it, not the change since then, which the example shows. At the last point of each period, it is what
+  [`ts.resample`](#resampling-time-series) makes of the whole period, up to the last digit of sums
+* **Options** `agg`, `timezone`, `offset` and `closed` are those of `ts.resample`, and so are the periods and the
+  names of columns. Without `agg`, open, high, low and volume get first, max, min and sum, and all other columns
+  last, which is their own value or the one before a gap
+* **Gaps** do not count. Before the first value of a period, the result is a gap, and 0 for `'count'`
+* **The value before the period** has no part in it. For the change since the last price of the year before,
+  resample to years with `'last'`
+
+`ts.samePeriod`:
+
+* **The time** is that of the point minus the period, as with a `duration`: in the time zone of the series, 12:00
+  goes back to 12:00 also if the clocks changed between, 29 February to 28 February a year before, and
+  29, 30 and 31 March to the last day of February. 30 April goes back to 30 March, not to the last day. So
+  for months on their last days, use a series with points at the starts of months, which `ts.resample` makes
+* **The period** may be any that is longer than zero, also a mix such as `duration('P1M1D')`
+* **Without a point** at exactly that time, the values are gaps. Option `tolerance`, such as `'5d'`, takes the
+  last point before it instead, if it is no more than that older. That helps with days without trading
+* **Gaps** of the point found stay gaps
+* **Option `timezone`** is the time zone for the period, and of the new series
+
+**Null** as the series or the period gives null. An empty series gives an empty one.
 
 ## Not supported
 

@@ -372,6 +372,77 @@ RETURN ts.toRows(ts.tail(both, 2))
 The first points, with fewer than 3 before them, have a gap. More under
 [Rolling windows](Cypher.md#rolling-windows).
 
+### Compared with earlier
+
+`ts.periodToDate` gives the bar so far in each week, month or year, and `ts.samePeriod` the values one period
+earlier:
+
+```cypher
+MATCH (s:Stock {symbol: 'ACME'})
+WITH ts.select(s.prices, 'close') AS close
+WITH ts.join([close, ts.periodToDate(close, '1w', {agg: 'max'}), ts.samePeriod(close, '1w')],
+  {prefixes: ['', 'week_high_', 'week_before_']}) AS all
+RETURN ts.toRows(ts.tail(all, 2))
+```
+```json
+[{"close": 110.0, "time": "2024-01-08T00:00Z", "week_before_close": null, "week_high_close": 110.0},
+ {"close": 108.0, "time": "2024-01-09T00:00Z", "week_before_close": 100.0, "week_high_close": 110.0}]
+```
+
+8 January is a Monday, so its week is new. The Monday before has no price: without a point at exactly the same
+time there is a gap, unless the option `tolerance` allows an older one. `close / ts.samePeriod(close, '1y') - 1`
+is the change over a year. More under
+[Comparing periods](Cypher.md#comparing-periods).
+
+### Kept resampled series
+
+`ts.createRollup` keeps a resampled series beside the first one and updates it with every change. Here, all
+`:Stock` nodes get weekly prices in the property `weekly`, made from `prices`:
+
+```cypher
+CALL ts.createRollup('Stock', 'prices', 'weekly', '1w')
+```
+```json
+true
+```
+
+```cypher
+MATCH (s:Stock {symbol: 'ACME'})
+CALL ts.append(s, 'prices', {time: date('2024-01-10'), close: 111, volume: 80}) YIELD added
+RETURN added
+```
+```json
+1
+```
+
+```cypher
+MATCH (s:Stock {symbol: 'ACME'}) RETURN ts.toRows(ts.select(s.weekly, 'close'))
+```
+```json
+[{"close": 103.0, "time": "2024-01-01T00:00Z"}, {"close": 111.0, "time": "2024-01-08T00:00Z"}]
+```
+
+A new point changes only its own week, however long the series is. So a chart over years reads a short series.
+`ts.rollups` lists the rollups, and `ts.dropRollup` removes one with the series that it keeps:
+
+```cypher
+CALL ts.dropRollup('Stock', 'weekly')
+```
+```json
+true
+```
+
+```cypher
+MATCH (s:Stock {symbol: 'ACME'})
+CALL ts.deleteRange(s, 'prices', date('2024-01-10'), null) YIELD removed
+RETURN removed, s.weekly IS NULL
+```
+```json
+[1, true]
+```
+
+More under [Rollups](Cypher.md#rollups).
+
 ### Several series
 
 `ts.join` matches points by their time, and `ts.merge` puts points of all series into one. For two
@@ -507,6 +578,23 @@ RETURN sector.name, [x IN ts.values(moves) | round(x * 100, 2)] AS percent ORDER
 ```
 
 The last value of Technology is that of ACME alone, as INIT has no price on 9 January.
+
+`algo.correlate` compares the changes of every pair of series. Its `.write` form makes the pairs relationships,
+which graph algorithms such as `algo.louvain` can use:
+
+```cypher
+CALL algo.correlate.write('Stock', 'prices', {minPoints: 3, minCorrelation: 0.5,
+  writeRelationshipType: 'MOVES_WITH', writeProperty: 'correlation'})
+YIELD nodesCompared, relationshipsWritten
+MATCH (a:Stock)-[r:MOVES_WITH]->(b:Stock)
+RETURN nodesCompared, a.symbol, b.symbol, round(r.correlation, 2) AS correlation
+```
+```json
+[3, "ACME", "NOVA", 0.92]
+```
+
+Real data has more days, and should not need `minPoints`. With `period: '1d'`, series are compared by the day even
+if their points are at different times. More under [Kernels](Kernels.md#graph-algorithms).
 
 ## Moving from JSON strings
 
@@ -742,6 +830,7 @@ RETURN toString(date(week.time)), week.close
 
 * **Whole series** of more than 16 values are shown to agents as a summary, so that a long one does not
   fill their context
+* **A rollup** is a property as any other in the schema. With one per day, agents read a long history cheaply
 * **Names help:** an agent knows only what properties and columns are called. `prices` with `close` and
   `volume` needs no explanation, `d1` with `v` does. If you store prices in different currencies, put the
   currency in another property of the node

@@ -19,7 +19,8 @@ mod string;
 mod temporal;
 
 pub(crate) use series::{
-    Collector, GatherKind, Gatherer, append, arithmetic, delete_range, negated,
+    Collector, GatherKind, Gatherer, Rollups, append, arithmetic, create_rollup, delete_range,
+    drop_rollup, list_rollups, negated,
 };
 use temporal::temporal_kind;
 

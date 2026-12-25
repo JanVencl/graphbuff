@@ -29,6 +29,11 @@ the same notes.
   - **Windows:** `ts.rolling` gives moving averages and other aggregates over the last points or time, and
     `ts.expanding` over all so far. The time per point does not grow with the window, except a little
     for the median.
+  - **Comparing periods:** `ts.periodToDate` gives the highest price since the start of the year, and other
+    aggregates over each period so far. `ts.samePeriod` gives the values at the same time a period before.
+  - **Correlation:** `algo.correlate` finds the pairs of nodes whose series move together, by their changes
+    rather than their values, over a window and by the day or another period. `algo.correlate.write` keeps one
+    relationship per pair up to date, for `algo.louvain` and others.
   - **Arithmetic:** `+`, `-`, `*`, `/`, `%` and `^` between a series and a number or another series, as in
     `s.prices * 1.1` or `a - b`, and `ts.abs`, `ts.log`, `ts.round` and `ts.clip`.
   - **Several series:** `ts.merge` puts their points into one, and `ts.join` puts their columns side by
@@ -42,6 +47,9 @@ the same notes.
     `ts.deleteRange` (removes those between two times) do not write the whole series, so their cost does
     not grow with its length. Adding a point to a million takes 0.05 ms in hybrid storage and 0.3 ms
     in persistent, without waiting for the disk, instead of 85 ms and more with `SET`.
+  - **Rollups:** `ts.createRollup('Stock', 'prices', 'daily', '1d')` keeps a resampled series on each node,
+    which follows every change of the first one. A new point computes only its own period again.
+    `ts.rollups` lists them, and `ts.dropRollup` removes one.
   - **Reading a part of a stored series:** `ts.range` gives the points between two times, and persistent
     storage reads only the pages that have some of them: 100 points out of a million in 0.1 ms instead
     of 36 ms. `ts.slice` of a property does the same.

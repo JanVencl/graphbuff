@@ -26,6 +26,9 @@ const AGGREGATES: &[(&str, Aggregate)] = &[
     ("stdev", Aggregate::Stdev),
 ];
 
+/// The choices of the options `label` and `closed`: whether it is the end of a bucket.
+pub(super) const SIDES: &[(&str, bool)] = &[("start", false), ("end", true)];
+
 /// A column to make: of which one, how, and its name.
 pub(super) type Made = (usize, Aggregate, Arc<str>);
 
@@ -100,19 +103,25 @@ pub(super) fn agg_columns(function: &str, s: &Series, agg: &Value) -> Result<Vec
     Ok(columns.into_iter().flatten().collect())
 }
 
+/// The columns that the option `agg` asks for, or without it one each, made as usual for its
+/// name.
+pub(super) fn agg_option(function: &str, s: &Series, agg: Option<&Value>) -> Result<Vec<Made>> {
+    match agg {
+        Some(agg) => agg_columns(function, s, agg),
+        None => {
+            let usual = |(c, name): (usize, &Arc<str>)| (c, usual(name), name.clone());
+            Ok(s.names().iter().enumerate().map(usual).collect())
+        }
+    }
+}
+
 /// `ts.resample(series, period, options)`.
 pub(super) fn resample(args: &[Value], interrupt: Check<'_>) -> Result<Value> {
     const NAME: &str = "ts.resample";
     const OPTIONS: &[&str] = &["agg", "timezone", "offset", "label", "closed", "partial"];
     arity(NAME, args, 2, 3)?;
     let options = Options::new(NAME, OPTIONS, args.get(2))?;
-    let columns = |s: &Series| match options.get("agg") {
-        Some(agg) => agg_columns(NAME, s, agg),
-        None => {
-            let usual = |(c, name): (usize, &Arc<str>)| (c, usual(name), name.clone());
-            Ok(s.names().iter().enumerate().map(usual).collect())
-        }
-    };
+    let columns = |s: &Series| agg_option(NAME, s, options.get("agg"));
     points(NAME, args, &options, columns, interrupt)
 }
 
@@ -187,6 +196,15 @@ fn price_and_volume(
     Ok((price, volume))
 }
 
+/// The options `label` and `closed`.
+pub(super) fn sides(options: &Options<'_>) -> Result<Borders> {
+    Ok(Borders {
+        label_end: options.choice("label", SIDES)?.unwrap_or_default(),
+        closed_end: options.choice("closed", SIDES)?.unwrap_or_default(),
+        whole: false,
+    })
+}
+
 /// The series that `function` gives for its arguments `(series, period, options)`, with the
 /// columns that `columns` tells.
 fn points(
@@ -196,11 +214,9 @@ fn points(
     columns: impl Fn(&Series) -> Result<Vec<Made>>,
     interrupt: Check<'_>,
 ) -> Result<Value> {
-    const SIDES: &[(&str, bool)] = &[("start", false), ("end", true)];
     let borders = Borders {
-        label_end: options.choice("label", SIDES)?.unwrap_or_default(),
-        closed_end: options.choice("closed", SIDES)?.unwrap_or_default(),
         whole: !options.boolean("partial")?.unwrap_or(true),
+        ..sides(options)?
     };
     let zone = zone_option(options)?;
     let series = series_arg(function, &args[0])?;

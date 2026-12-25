@@ -145,7 +145,7 @@ impl Series {
     }
 
     /// Adds the values at `places` to `columns`, one after the other, and gaps for `None`.
-    fn values_at(&self, places: &[Option<At>], columns: &mut Vec<Arc<Vec<f64>>>) {
+    pub(super) fn values_at(&self, places: &[Option<At>], columns: &mut Vec<Arc<Vec<f64>>>) {
         let width = self.names.len();
         if places.iter().all(Option::is_none) {
             let gaps = Arc::new(vec![f64::NAN; places.len()]);

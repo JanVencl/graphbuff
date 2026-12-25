@@ -198,6 +198,8 @@ pub(crate) struct Executor<'s> {
     /// reading their properties or labels afterwards fails, `type(r)` still answers.
     pub deleted_nodes: std::collections::HashSet<NodeId>,
     pub deleted_rels: HashMap<RelId, String>,
+    /// The rollups, and what this statement changed that they must follow.
+    pub rollups: crate::functions::Rollups,
     /// The database is read-only: [`Executor::store_mut`] fails.
     pub read_only: bool,
     /// The statement being run, when it was prepared, and the id of the database it runs
@@ -274,10 +276,14 @@ impl<'s> Executor<'s> {
             embedder: None,
             deleted_nodes: Default::default(),
             deleted_rels: HashMap::new(),
+            rollups: Default::default(),
             read_only: false,
             prepared: None,
             planning: RefCell::new(None),
         };
+        if let StoreRef::Write(store) = &ex.store {
+            ex.rollups = crate::functions::Rollups::of(&**store);
+        }
         if !ex.store().constraints().is_empty() {
             ex.touched = Some(BTreeSet::new());
             ex.touched_rels = Some(BTreeSet::new());
@@ -356,6 +362,11 @@ impl<'s> Executor<'s> {
             StoreRef::Read(s) => *s,
             StoreRef::Write(s) => &**s,
         }
+    }
+
+    /// Whether the query runs in a transaction that can change the store.
+    pub fn is_writing(&self) -> bool {
+        matches!(self.store, StoreRef::Write(_))
     }
 
     pub fn store_mut(&mut self) -> Result<&mut dyn GraphStore> {

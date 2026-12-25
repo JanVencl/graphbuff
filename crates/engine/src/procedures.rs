@@ -24,17 +24,21 @@
 //!   procedures, `db.indexes()`, `db.constraints()`, `db.awaitIndexes()`;
 //! * `dbms.procedures()`, `dbms.components()`;
 //! * writing: `db.create.setNodeVectorProperty()`,
-//!   `db.create.setRelationshipVectorProperty()`, `ts.append()`, `ts.deleteRange()`;
+//!   `db.create.setRelationshipVectorProperty()`, `ts.append()`, `ts.deleteRange()`,
+//!   `ts.createRollup()`, `ts.dropRollup()`;
+//! * `ts.rollups()`;
 //! * graph algorithms: `algo.pageRank`, `algo.wcc`, `algo.scc`, `algo.triangleCount`,
 //!   `algo.localClusteringCoefficient`, `algo.k1coloring`, `algo.kcore`, `algo.bfs`;
 //! * community detection: `algo.labelPropagation`, `algo.louvain`, `algo.leiden`;
 //!   overlapping: `algo.sllpa`;
 //! * node vectors: `algo.kmeans` (clusters), `algo.hdbscan` (density-based clusters),
 //!   `algo.knn` (a k-nearest-neighbour graph);
+//! * time series: `algo.correlate` (pairs of nodes whose series move together);
 //! * community quality: `algo.modularity`, `algo.conductance`;
 //! * the `.stats` and writing `.write` forms of every graph algorithm above but `algo.bfs`
 //!   and the community quality ones, such as `algo.wcc.stats` and `algo.wcc.write`;
-//!   `algo.knn.write` creates relationships, the others set node properties.
+//!   `algo.knn.write` and `algo.correlate.write` create relationships, the others set node
+//!   properties.
 //!
 //! ## Graph algorithms
 //!
@@ -80,6 +84,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+mod correlate;
 mod hdbscan;
 mod kmeans;
 mod knn;
@@ -90,7 +95,7 @@ use modes::{NodeAlgorithm, NodeOutput};
 
 use graphbuff_core::{
     Bits, Column, CommunityWeights, CpuKernels, Csr, Direction, Entity, Error, GraphStore, Kernels,
-    LeidenSettings, Levels, LouvainSettings, NodeId, Num, RelWeights, Result, Series,
+    LeidenSettings, Levels, LouvainSettings, NodeId, Num, RelId, RelWeights, Result, Series,
     SllpaSettings, UndirectedGraph, Value, color_classes, label_mask, leiden, louvain, sllpa,
 };
 
@@ -357,6 +362,14 @@ pub(crate) enum ProcedureWrite {
         rel_type: String,
         props: BTreeMap<String, Value>,
     },
+    DeleteRelationship(RelId),
+    /// Creates a node.
+    Node {
+        label: String,
+        props: BTreeMap<String, Value>,
+    },
+    /// Deletes a node and its relationships.
+    DeleteNode(NodeId),
     /// Changes the series in a property. What the store says of it is a row of the call, which
     /// follows those that the procedure returns.
     Series {
@@ -412,6 +425,23 @@ impl<'a> ProcedureContext<'a> {
             return Err(Error::Semantic("a relationship type must not be empty".into()));
         }
         self.write(ProcedureWrite::Relationship { start, end, rel_type: rel_type.to_string(), props })
+    }
+
+    /// Creates a node. Only for [`ProcedureMode::Write`] procedures; done when the call returns.
+    pub(crate) fn create_node(&self, label: &str, props: BTreeMap<String, Value>) -> Result<()> {
+        self.write(ProcedureWrite::Node { label: label.to_string(), props })
+    }
+
+    /// Deletes a node and its relationships. Only for [`ProcedureMode::Write`] procedures; done
+    /// when the call returns.
+    pub(crate) fn delete_node(&self, id: NodeId) -> Result<()> {
+        self.write(ProcedureWrite::DeleteNode(id))
+    }
+
+    /// Deletes a relationship. Only for [`ProcedureMode::Write`] procedures; done when the call
+    /// returns.
+    pub(crate) fn delete_relationship(&self, id: RelId) -> Result<()> {
+        self.write(ProcedureWrite::DeleteRelationship(id))
     }
 
     /// Changes the series in property `key` of `entity` when the call returns, and adds a row
@@ -711,16 +741,16 @@ struct AlgoConfig {
 
 impl AlgoConfig {
     fn parse(proc_name: &str, v: &Value, settings: &[Setting]) -> Result<AlgoConfig> {
-        AlgoConfig::parse_with(proc_name, v, settings, true)
+        AlgoConfig::parse_with(proc_name, v, settings, &["nodeLabels", "relationshipTypes", "orientation"])
     }
 
     /// [`parse`](Self::parse) for an algorithm over nodes alone: `relationshipTypes` and
     /// `orientation` are unknown settings.
     fn parse_nodes(proc_name: &str, v: &Value, settings: &[Setting]) -> Result<AlgoConfig> {
-        AlgoConfig::parse_with(proc_name, v, settings, false)
+        AlgoConfig::parse_with(proc_name, v, settings, &["nodeLabels"])
     }
 
-    fn parse_with(proc_name: &str, v: &Value, settings: &[Setting], graph: bool) -> Result<AlgoConfig> {
+    fn parse_with(proc_name: &str, v: &Value, settings: &[Setting], shared: &[&str]) -> Result<AlgoConfig> {
         let bad = |m: String| Error::Semantic(format!("{proc_name}: {m}"));
         let empty = BTreeMap::new();
         let map = match v {
@@ -737,13 +767,13 @@ impl AlgoConfig {
         for (key, v) in map {
             match (key.as_str(), v) {
                 (_, Value::Null) => {}
-                ("nodeLabels", v) => {
+                ("nodeLabels", v) if shared.contains(&"nodeLabels") => {
                     cfg.labels = names(key, v).map_err(bad)?;
                     cfg.labels.sort_unstable();
                     cfg.labels.dedup();
                 }
-                ("relationshipTypes", v) if graph => cfg.types = names(key, v).map_err(bad)?,
-                ("orientation", Value::String(o)) if graph => {
+                ("relationshipTypes", v) if shared.contains(&"relationshipTypes") => cfg.types = names(key, v).map_err(bad)?,
+                ("orientation", Value::String(o)) if shared.contains(&"orientation") => {
                     cfg.dir = match o.to_ascii_uppercase().as_str() {
                         "NATURAL" => Direction::Outgoing,
                         "REVERSE" => Direction::Incoming,
@@ -751,15 +781,12 @@ impl AlgoConfig {
                         _ => return Err(bad(format!("orientation must be NATURAL, REVERSE or UNDIRECTED, not '{o}'"))),
                     }
                 }
-                ("orientation", o) if graph => {
+                ("orientation", o) if shared.contains(&"orientation") => {
                     return Err(bad(format!("`orientation` must be a string, not {}", o.type_name())));
                 }
                 (key, v) => {
                     let Some((name, ty, _)) = settings.iter().find(|(name, _, _)| *name == key) else {
-                        let mut known = vec!["nodeLabels"];
-                        if graph {
-                            known.extend(["relationshipTypes", "orientation"]);
-                        }
+                        let mut known = shared.to_vec();
                         known.extend(settings.iter().map(|(name, _, _)| *name));
                         return Err(bad(format!("unknown setting `{key}` (known: {})", known.join(", "))));
                     };
@@ -1582,6 +1609,40 @@ fn register_builtins(p: &mut Procedures) {
         crate::functions::append,
     );
     add(
+        ProcedureSignature::new("ts.createRollup", ["label", "key", "target", "period"], ["created"])
+            .optional("options", Value::Null)
+            .input_types([
+                ProcedureType::String,
+                ProcedureType::String,
+                ProcedureType::String,
+                ProcedureType::Any,
+                ProcedureType::Map,
+            ])
+            .writes()
+            .description(
+                "Keeps in property target of all nodes with a label what ts.resample makes of the time series in \
+                 property key, whenever that changes. The options agg, timezone, offset, label and closed are those of \
+                 ts.resample. Yields false if there is the same rollup already.",
+            ),
+        crate::functions::create_rollup,
+    );
+    add(
+        ProcedureSignature::new("ts.dropRollup", ["label", "target"], ["dropped"])
+            .optional("options", Value::Null)
+            .input_types([ProcedureType::String, ProcedureType::String, ProcedureType::Map])
+            .writes()
+            .description(
+                "Drops a rollup and the series that it keeps, or with the option keep: true leaves them as they are. \
+                 Yields false if there is none.",
+            ),
+        crate::functions::drop_rollup,
+    );
+    add(
+        ProcedureSignature::new("ts.rollups", NONE, ["label", "key", "target", "period", "options"])
+            .description("The rollups that ts.createRollup made."),
+        crate::functions::list_rollups,
+    );
+    add(
         ProcedureSignature::new("ts.deleteRange", ["entity", "key", "from", "to"], ["removed"])
             .optional("options", Value::Null)
             .input_types([ProcedureType::Any, ProcedureType::String, ProcedureType::Any, ProcedureType::Any, ProcedureType::Map])
@@ -1885,6 +1946,7 @@ fn register_builtins(p: &mut Procedures) {
         },
     );
     knn::register(p);
+    correlate::register(p);
 }
 
 #[cfg(test)]
